@@ -141,6 +141,7 @@ test("a request target that isn't a URL gets 400, and the daemon keeps answering
   const reply = await raw(port, `GET http://[bad HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${SECRET}\r\nConnection: close\r\n\r\n`);
 
   assert.match(reply, /^HTTP\/1\.1 400 /);
+  assert.match(reply, /\{"error":"bad_request"\}/);
   assert.equal((await call("/status", SECRET)).status, 200);
 });
 
