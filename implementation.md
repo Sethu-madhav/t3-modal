@@ -460,7 +460,13 @@ base = (modal.Image.debian_slim(python_version="3.12")
 
 The daemon stops T3 by the PID the loop records, never by matching command text. In Phase 0, `pkill -f 't3 serve'` also matched the sandbox's own start command and ended the sandbox.
 
-T3 never gets `ANTHROPIC_API_KEY`, even if a Secret sets it, because it outranks `CLAUDE_CODE_OAUTH_TOKEN` in Claude Code.
+T3 never gets `ANTHROPIC_API_KEY`, even if a Secret sets it, because it outranks `CLAUDE_CODE_OAUTH_TOKEN` in Claude Code. `init.sh` sets `LANG=C.UTF-8`, which Debian ships, for T3 and the daemon. Without it, T3 would have no locale, because it gets none of the supervisor's variables but the token.
+
+A disk sleep, a checkpoint (§9.7) and the disk snapshot before a memory sleep all save the filesystem while `dockerd` and the daemon still run. A fresh boot can start from any of these images. The work that adds fresh boots from a snapshot must handle 4 things:
+- `/var/run/docker.pid` names a process that no longer exists, or another process with the same PID. `init.sh` removes it before it starts `dockerd`.
+- Logs in `/var/log/t3modal` grow across every snapshot. `init.sh` keeps the last 1 MB of each log at boot.
+- A PID file written in place can be read empty. The loops write it to a temporary file and rename it.
+- A loop may start its process just before the quiesce step creates the hold file. The quiesce step checks the PID again after it creates the hold file.
 
 ### 7.3 The daemon: `apps/daemon`
 

@@ -311,7 +311,10 @@ def test_a_machine_created_through_the_controller_serves_t3_through_its_connect_
     names = set(run("tr '\\0' '\\n' </proc/$(cat /home/t3/.t3modal/t3.pid)/environ | cut -d= -f1").split())
     log(f"T3's environment holds {sorted(names)}")
     assert "CLAUDE_CODE_OAUTH_TOKEN" in names
-    assert names <= {"CLAUDE_CODE_OAUTH_TOKEN", "HOME", "USER", "LOGNAME", "SHELL", "PATH", "PWD", "_"}
+    assert names <= {"CLAUDE_CODE_OAUTH_TOKEN", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "PATH", "PWD", "_"}
+    lang = run("tr '\\0' '\\n' </proc/$(cat /home/t3/.t3modal/t3.pid)/environ | sed -n 's/^LANG=//p'").strip()
+    log(f"T3's LANG is {lang!r}")
+    assert lang == "C.UTF-8"
     digest = run(f'tok="{t3_token}"; printf %s "$tok" | sha256sum').split()[0]
     log(f"T3's token matches the one set: {digest == hashlib.sha256(claude_token.encode()).hexdigest()}")
     assert digest == hashlib.sha256(claude_token.encode()).hexdigest()
