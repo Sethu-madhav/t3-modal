@@ -864,3 +864,52 @@ def test_putting_a_credential_again_replaces_it(client, cloud):
     put_claude(client, {"values": {"CLAUDE_CODE_OAUTH_TOKEN": TOKEN + "2"}})
 
     assert cloud.secrets["claude"]["values"] == {"CLAUDE_CODE_OAUTH_TOKEN": TOKEN + "2"}
+
+
+def test_a_write_that_cannot_get_the_lease_answers_503_state_locked(tmp_path, cloud):
+    from test_lease import FakeClock, FakeDict, a_lease
+
+    leases, lease_clock = FakeDict(), FakeClock()
+    store = StateStore(tmp_path, FakeVolume(), lease=a_lease(leases, lease_clock))
+    client = TestClient(api_with(store=store, cloud=cloud))
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    assert client.post(f"/machines/{machine_id}/terminate", headers=AUTH).status_code == 200
+    path = f"/machines/{machine_id}/heartbeat"
+    body = heartbeat_body(sandbox_id)
+    requests = [
+        lambda: client.post(f"/machines/{machine_id}/wake", json={}, headers=AUTH),
+        lambda: client.post(path, content=body, headers=signed_headers(machine_id, secret, "POST", path, body)),
+        lambda: client.post(f"/machines/{machine_id}/terminate", headers=AUTH),
+        lambda: client.delete(f"/machines/{machine_id}", headers=AUTH),
+    ]
+
+    for request in requests:
+        # Each wait moves the fake clock 30 s, so another container takes the lease afresh each time.
+        leases.data[f"lock:{machine_id}"] = {"owner": "another-container", "at": lease_clock.now_ms}
+        r = request()
+        assert (r.status_code, r.json().get("error"), r.headers.get("retry-after")) == (503, "state_locked", "2"), (r.request.method, r.request.url.path, r.json())
+    assert client.get(f"/machines/{machine_id}", headers=AUTH).json()["power"] == "stopped"
+    assert len(cloud.created) == 1
+    assert cloud.deleted_images == []
+
+
+def test_an_operation_whose_write_cannot_get_the_lease_fails_like_any_failed_write(tmp_path, cloud):
+    from test_lease import FakeClock, FakeDict, a_lease
+
+    leases, lease_clock = FakeDict(), FakeClock()
+    store = StateStore(tmp_path, FakeVolume(), lease=a_lease(leases, lease_clock))
+    ops = {}
+
+    def run_op_while_another_container_writes(op_id):
+        leases.data[f"lock:{ops[op_id]['machineId']}"] = {"owner": "another-container", "at": lease_clock.now_ms}
+        Controller(
+            store=store, ops=ops, cloud=cloud, clock_ms=lambda: NOW_MS, hmac_key=HMAC_KEY, controller_url=CONTROLLER_URL
+        ).perform(op_id)
+
+    client = TestClient(api_with(store=store, cloud=cloud, ops=ops, run_op=run_op_while_another_container_writes))
+
+    op = client.get(f"/ops/{create(client).json()['opId']}", headers=AUTH).json()
+
+    assert op["status"] == "failed"
+    assert "StateLocked" in op["error"]
+    assert cloud.terminated == ["sb-1"]

@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from .controller import Cloud, Controller, InvalidCredential, InvalidName, InvalidT3Version, UnknownCredentialKind, credential_keys
 from .machines import Busy, NotRunning, StaleSandbox
+from .lease import StateLocked
 from .signing import Nonces, Refused, check
 from .sizes import UnknownSize
 from .store import StateStore
@@ -157,6 +158,11 @@ def create_api(
     async def forbidden(_request: Request, _exc: Forbidden):
         return JSONResponse({"error": "forbidden"}, status_code=403)
 
+    @api.exception_handler(StateLocked)
+    async def state_locked(_request: Request, exc: StateLocked):
+        # Another container held the machine's lease for 30 s, so the caller tries again (§6.2).
+        return JSONResponse({"error": "state_locked", "message": str(exc)}, status_code=503, headers={"Retry-After": "2"})
+
     @api.get("/version")
     def version():
         return {"revision": revision, "modal": modal_version}
@@ -244,6 +250,8 @@ def create_api(
             m = controller.terminate(machine_id)
         except Busy as e:
             return JSONResponse({"error": "busy", "message": str(e)}, status_code=409)
+        except StateLocked:
+            raise
         except Exception as e:
             return JSONResponse({"error": "terminate_failed", "message": f"{type(e).__name__}: {e}"}, status_code=502)
         if m is None:
@@ -256,6 +264,8 @@ def create_api(
             found = controller.delete(machine_id)
         except Busy as e:
             return JSONResponse({"error": "busy", "message": str(e)}, status_code=409)
+        except StateLocked:
+            raise
         except Exception as e:
             return JSONResponse({"error": "delete_failed", "message": f"{type(e).__name__}: {e}"}, status_code=502)
         if not found:

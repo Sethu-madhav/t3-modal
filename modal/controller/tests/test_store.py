@@ -8,8 +8,10 @@ from dataclasses import replace
 
 import pytest
 
+from t3modal_controller.lease import Lease, StateLocked
 from t3modal_controller.machines import new_machine
 from t3modal_controller.store import StateStore
+from test_lease import FakeClock, FakeDict, a_lease
 
 
 class FakeVolume:
@@ -149,6 +151,50 @@ def test_update_holds_the_lock_from_read_to_write(tmp_path):
         t.join()
 
     assert store.get("m_1").last_heartbeat_at == 100
+
+
+def test_stores_in_two_containers_lose_no_update_while_they_share_the_lease(tmp_path):
+    """Each container has its own process lock, so only the lease keeps their writes apart (§6.2)."""
+    leases = FakeDict()
+
+    def a_container():
+        lease = Lease(leases, clock_ms=lambda: time.time_ns() // 1_000_000, sleep=time.sleep)
+        return StateStore(tmp_path, FakeVolume(tmp_path), lock=threading.Lock(), lease=lease)
+
+    first, second = a_container(), a_container()
+    first.put(a_machine(last_heartbeat_at=0))
+
+    def slow_bump(m):
+        time.sleep(0.001)  # the other container could read the old count now
+        return replace(m, last_heartbeat_at=m.last_heartbeat_at + 1)
+
+    def bump(store):
+        for _ in range(20):
+            store.update("m_1", slow_bump)
+
+    threads = [threading.Thread(target=bump, args=(store,)) for store in (first, second)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert first.get("m_1").last_heartbeat_at == 40
+    assert leases.data == {}
+
+
+@pytest.mark.parametrize("write", ["put", "update", "delete"])
+def test_no_write_happens_while_another_container_holds_the_lease(tmp_path, write):
+    leases, clock = FakeDict(), FakeClock()
+    store = StateStore(tmp_path, FakeVolume(tmp_path), lease=a_lease(leases, clock))
+    store.put(a_machine())
+    leases.data["lock:m_1"] = {"owner": "another-container", "at": clock.now_ms}
+    changed = a_machine(name="changed")
+    calls = {"put": lambda: store.put(changed), "update": lambda: store.update("m_1", lambda m: changed), "delete": lambda: store.delete("m_1")}
+
+    with pytest.raises(StateLocked):
+        calls[write]()
+
+    assert store.get("m_1") == a_machine()
 
 
 def test_update_of_an_unknown_machine_writes_nothing(tmp_path):
