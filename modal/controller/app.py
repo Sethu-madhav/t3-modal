@@ -22,7 +22,7 @@ if SUFFIX not in ("", "-it"):
 
 APP_NAME = f"t3modal-controller{SUFFIX}"
 SNAPSHOT_TIMEOUT_S = 600
-REVISION = "6"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
+REVISION = "7"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
 CLAUDE_CODE_VERSION = "2.1.329"  # pinned per release (§7.1)
 NODE_VERSION = "22.23.5"  # pinned per release (§7.1), as NodeSource's nodejs package NODE_VERSION-1nodesource1
 STATE_ROOT = "/state"

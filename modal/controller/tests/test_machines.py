@@ -119,3 +119,14 @@ def test_a_sleeping_machines_images_round_trip_as_records_with_the_plans_field_n
         {"id": "im-1", "kind": "sleep", "takenAt": 5_000},
     ]
     assert Machine.from_json(doc) == m
+
+
+def test_a_checkpoint_in_progress_round_trips_with_the_plans_field_name():
+    m = Machine(id="m_1", name="dev", size="default", t3_version="0.1.10", power="running", checkpointing_since=7_000)
+
+    doc = m.to_json()
+
+    assert doc["checkpointingSince"] == 7_000
+    assert Machine.from_json(doc) == m
+    del doc["checkpointingSince"]
+    assert Machine.from_json(doc).checkpointing_since is None  # a file written before PR 2 still loads

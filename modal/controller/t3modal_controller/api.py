@@ -16,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from .controller import Cloud, Controller, InvalidCredential, InvalidName, InvalidT3Version, UnknownCredentialKind, credential_keys
-from .machines import Busy, StaleSandbox
+from .machines import Busy, NotRunning, StaleSandbox
 from .signing import Nonces, Refused, check
 from .sizes import UnknownSize
 from .store import StateStore
@@ -210,6 +210,18 @@ def create_api(
             return JSONResponse({"error": "not_found"}, status_code=404)
         return launch(op_id) or {"opId": op_id}
 
+    @api.post("/machines/{machine_id}/checkpoint", status_code=202)
+    def checkpoint(machine_id: str):
+        try:
+            op_id = controller.begin_checkpoint(machine_id)
+        except Busy as e:
+            return JSONResponse({"error": "busy", "message": str(e)}, status_code=409)
+        except NotRunning as e:
+            return JSONResponse({"error": "not_running", "message": str(e)}, status_code=409)
+        if op_id is None:
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        return launch(op_id) or {"opId": op_id}
+
     @api.post("/machines/{machine_id}/sleep", status_code=202)
     def sleep(machine_id: str, body: Sleep, request: Request):
         if request.state.caller.machine_id != machine_id:
@@ -225,6 +237,30 @@ def create_api(
         if op_id is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
         return launch(op_id) or {"opId": op_id}
+
+    @api.post("/machines/{machine_id}/terminate")
+    def terminate(machine_id: str):
+        try:
+            m = controller.terminate(machine_id)
+        except Busy as e:
+            return JSONResponse({"error": "busy", "message": str(e)}, status_code=409)
+        except Exception as e:
+            return JSONResponse({"error": "terminate_failed", "message": f"{type(e).__name__}: {e}"}, status_code=502)
+        if m is None:
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        return machine_view(m)
+
+    @api.delete("/machines/{machine_id}")
+    def delete_machine(machine_id: str):
+        try:
+            found = controller.delete(machine_id)
+        except Busy as e:
+            return JSONResponse({"error": "busy", "message": str(e)}, status_code=409)
+        except Exception as e:
+            return JSONResponse({"error": "delete_failed", "message": f"{type(e).__name__}: {e}"}, status_code=502)
+        if not found:
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        return {}
 
     @api.get("/credentials")
     def list_credentials():

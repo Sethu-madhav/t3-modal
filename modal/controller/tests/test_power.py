@@ -266,9 +266,10 @@ def test_a_machine_that_is_stopping_is_busy(tmp_path, cloud):
     hold.on = True
     assert sleep(client, machine_id, secret, sandbox_id).status_code == 202
 
-    for r in (sleep(client, machine_id, secret, sandbox_id), wake(client, machine_id)):
+    for r in (sleep(client, machine_id, secret, sandbox_id), wake(client, machine_id), terminate(client, machine_id), delete(client, machine_id)):
         assert r.status_code == 409
         assert r.json()["error"] == "busy"
+    assert cloud.terminated == []
     assert machine(client, machine_id)["power"] == "stopping"
 
 
@@ -280,9 +281,10 @@ def test_a_machine_that_is_starting_is_busy(tmp_path, cloud):
     hold.on = True
     assert wake(client, machine_id).status_code == 202
 
-    for r in (sleep(client, machine_id, secret, sandbox_id), wake(client, machine_id)):
+    for r in (sleep(client, machine_id, secret, sandbox_id), wake(client, machine_id), terminate(client, machine_id), delete(client, machine_id)):
         assert r.status_code == 409
         assert r.json()["error"] == "busy"
+    assert cloud.terminated == [sandbox_id]  # by the sleep before the wake
     assert machine(client, machine_id)["power"] == "starting"
 
 
@@ -371,3 +373,269 @@ def test_running_a_failed_sleep_again_takes_no_snapshot_of_the_running_machine(t
     assert cloud.snapshots == []
     assert client.get(f"/ops/{op_id}", headers=AUTH).json()["status"] == "failed"
     assert machine(client, machine_id)["power"] == "running"
+
+
+def checkpoint(client, machine_id):
+    return client.post(f"/machines/{machine_id}/checkpoint", json={}, headers=AUTH)
+
+
+def test_a_checkpoint_saves_the_disk_and_leaves_the_sandbox_running(client, cloud):
+    machine_id, _, sandbox_id, _ = a_running_machine(client)
+
+    r = checkpoint(client, machine_id)
+
+    assert r.status_code == 202
+    assert client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()["status"] == "done"
+    m = machine(client, machine_id)
+    assert (m["power"], m["sandboxId"]) == ("running", sandbox_id)
+    assert m["endpoints"] is not None
+    assert m["images"] == [{"id": "im-1", "kind": "checkpoint", "takenAt": NOW_MS}]
+    assert cloud.snapshots == [sandbox_id]
+    assert cloud.terminated == []
+
+
+def test_a_new_checkpoint_replaces_the_old_checkpoint_and_never_the_last_sleeps_image(client, cloud):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    sleep(client, machine_id, secret, sandbox_id)
+    wake(client, machine_id)
+    checkpoint(client, machine_id)
+
+    checkpoint(client, machine_id)
+
+    m = machine(client, machine_id)
+    assert [(i["id"], i["kind"]) for i in m["images"]] == [("im-3", "checkpoint"), ("im-1", "sleep")]
+    assert cloud.deleted_images == ["im-2"]
+
+
+def test_with_two_checkpoints_and_no_sleep_image_a_third_checkpoint_drops_the_oldest(client, cloud):
+    machine_id, _, _, _ = a_running_machine(client)
+    checkpoint(client, machine_id)
+    checkpoint(client, machine_id)
+
+    checkpoint(client, machine_id)
+
+    assert [i["id"] for i in machine(client, machine_id)["images"]] == ["im-3", "im-2"]
+    assert cloud.deleted_images == ["im-1"]
+
+
+def test_a_machine_with_a_checkpoint_in_progress_is_busy_but_a_wake_still_returns_its_urls(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    hold.on = True
+    assert checkpoint(client, machine_id).status_code == 202
+
+    for r in (checkpoint(client, machine_id), sleep(client, machine_id, secret, sandbox_id), terminate(client, machine_id), delete(client, machine_id)):
+        assert r.status_code == 409
+        assert r.json()["error"] == "busy"
+    assert cloud.terminated == []
+    r = wake(client, machine_id)
+    assert r.status_code == 200
+    assert r.json()["sandboxId"] == sandbox_id
+    assert machine(client, machine_id)["power"] == "running"
+
+
+def test_a_checkpoint_of_a_stopped_machine_is_refused(client, cloud):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    sleep(client, machine_id, secret, sandbox_id)
+
+    r = checkpoint(client, machine_id)
+
+    assert r.status_code == 409
+    assert r.json()["error"] == "not_running"
+    assert cloud.snapshots == ["sb-1"]
+    assert machine(client, machine_id)["power"] == "stopped"
+
+
+def test_a_failed_checkpoint_snapshot_fails_the_operation_and_frees_the_machine(client, cloud):
+    machine_id, _, sandbox_id, _ = a_running_machine(client)
+    cloud.snapshot_error = RuntimeError("snapshot timed out")
+
+    r = checkpoint(client, machine_id)
+
+    assert r.status_code == 202
+    op = client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()
+    assert op["status"] == "failed"
+    assert "snapshot timed out" in op["error"]
+    m = machine(client, machine_id)
+    assert (m["power"], m["sandboxId"], m["images"]) == ("running", sandbox_id, [])
+    assert cloud.terminated == []
+    cloud.snapshot_error = None
+    assert checkpoint(client, machine_id).status_code == 202
+
+
+def test_a_checkpoint_that_cannot_start_frees_the_machine(tmp_path, cloud):
+    client, state = a_client_whose_operations_cannot_start(tmp_path, cloud)
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    state["broken"] = True
+
+    r = checkpoint(client, machine_id)
+
+    assert r.status_code == 503
+    assert client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()["status"] == "failed"
+    state["broken"] = False
+    assert sleep(client, machine_id, secret, sandbox_id).status_code == 202
+
+
+def test_a_checkpoint_whose_state_write_fails_reports_the_image(tmp_path):
+    cloud = FakeCloud()
+    # The create writes twice and the start of the checkpoint once, so the write after the snapshot fails.
+    client = TestClient(api_with(store=StoreThatFailsAfter(tmp_path, writes_allowed=3), cloud=cloud))
+    machine_id, _, _, _ = a_running_machine(client)
+
+    r = checkpoint(client, machine_id)
+
+    assert r.status_code == 202
+    op = client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()
+    assert op["status"] == "failed"
+    assert "Volume commit failed" in op["error"]
+    assert op["imageId"] == "im-1"
+    assert cloud.terminated == []
+    assert cloud.deleted_images == []
+
+
+def test_a_checkpoint_whose_worker_died_stops_making_the_machine_busy_after_20_minutes(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    hold.on = True
+    checkpoint(client, machine_id)
+
+    hold.now_ms = NOW_MS + 19 * 60_000
+    assert sleep(client, machine_id, secret, sandbox_id, now_ms=hold.now_ms).status_code == 409
+
+    hold.now_ms = NOW_MS + 21 * 60_000
+    assert sleep(client, machine_id, secret, sandbox_id, now_ms=hold.now_ms).status_code == 202
+
+
+def test_running_a_finished_checkpoint_again_takes_no_second_snapshot(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, _, _, _ = a_running_machine(client)
+    op_id = checkpoint(client, machine_id).json()["opId"]
+
+    hold.perform(op_id)
+
+    assert cloud.snapshots == ["sb-1"]
+    assert client.get(f"/ops/{op_id}", headers=AUTH).json()["status"] == "done"
+    assert [i["id"] for i in machine(client, machine_id)["images"]] == ["im-1"]
+
+
+def terminate(client, machine_id):
+    return client.post(f"/machines/{machine_id}/terminate", json={}, headers=AUTH)
+
+
+def test_terminate_ends_the_sandbox_without_a_snapshot_and_keeps_the_images(client, cloud):
+    machine_id, _, sandbox_id, _ = a_running_machine(client)
+    checkpoint(client, machine_id)
+
+    r = terminate(client, machine_id)
+
+    assert r.status_code == 200
+    assert (r.json()["power"], r.json()["sandboxId"], r.json()["endpoints"]) == ("stopped", None, None)
+    assert cloud.terminated == [sandbox_id]
+    assert cloud.snapshots == [sandbox_id]
+    m = machine(client, machine_id)
+    assert m["power"] == "stopped"
+    assert [i["id"] for i in m["images"]] == ["im-1"]
+    assert cloud.deleted_images == []
+
+
+def a_cloud_whose_sandboxes_will_not_end(cloud):
+    def will_not_end(sandbox_id):
+        raise RuntimeError("terminate timed out")
+
+    cloud.terminate = will_not_end
+
+
+def test_terminate_of_a_sandbox_that_will_not_end_answers_502_and_changes_nothing(client, cloud):
+    machine_id, _, sandbox_id, _ = a_running_machine(client)
+    a_cloud_whose_sandboxes_will_not_end(cloud)
+
+    r = terminate(client, machine_id)
+
+    assert r.status_code == 502
+    assert r.json()["error"] == "terminate_failed"
+    assert "terminate timed out" in r.json()["message"]
+    m = machine(client, machine_id)
+    assert (m["power"], m["sandboxId"]) == ("running", sandbox_id)
+
+
+def test_terminate_of_a_stopped_machine_changes_nothing(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    sleep(client, machine_id, secret, sandbox_id)
+    hold.now_ms = NOW_MS + 60_000
+
+    r = terminate(client, machine_id)
+
+    assert r.status_code == 200
+    assert (r.json()["power"], r.json()["stoppedAt"]) == ("stopped", NOW_MS)
+    assert cloud.terminated == [sandbox_id]
+
+
+def delete(client, machine_id):
+    return client.delete(f"/machines/{machine_id}", headers=AUTH)
+
+
+def test_delete_ends_the_sandbox_and_removes_the_images_the_failed_images_and_the_state(client, cloud):
+    machine_id, _ = a_machine_with_two_sleep_images(client)
+    cloud.silent_images.add("im-2")
+    wake(client, machine_id)
+    sandbox_id = machine(client, machine_id)["sandboxId"]
+
+    r = delete(client, machine_id)
+
+    assert r.status_code == 200
+    assert cloud.terminated[-1] == sandbox_id
+    assert sorted(cloud.deleted_images) == ["im-1", "im-2"]
+    assert client.get(f"/machines/{machine_id}", headers=AUTH).status_code == 404
+    assert delete(client, machine_id).status_code == 404
+
+
+def test_delete_of_a_sandbox_that_will_not_end_answers_502_and_deletes_nothing(client, cloud):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    checkpoint(client, machine_id)
+    a_cloud_whose_sandboxes_will_not_end(cloud)
+
+    r = delete(client, machine_id)
+
+    assert r.status_code == 502
+    assert r.json()["error"] == "delete_failed"
+    assert cloud.deleted_images == []
+    m = machine(client, machine_id)
+    assert (m["power"], m["sandboxId"], [i["id"] for i in m["images"]]) == ("running", sandbox_id, ["im-1"])
+
+
+def test_delete_skips_an_image_that_will_not_delete_and_still_removes_the_rest(client, cloud):
+    machine_id, _ = a_machine_with_two_sleep_images(client)
+
+    def delete_image(image_id):
+        if image_id == "im-2":
+            raise RuntimeError("image not found")
+        cloud.deleted_images.append(image_id)
+
+    cloud.delete_image = delete_image
+
+    r = delete(client, machine_id)
+
+    assert r.status_code == 200
+    assert cloud.deleted_images == ["im-1"]
+    assert client.get(f"/machines/{machine_id}", headers=AUTH).status_code == 404
+
+
+def test_a_checkpoint_whose_machine_stopped_before_it_ran_saves_nothing_and_fails(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, _, _, _ = a_running_machine(client)
+    hold.on = True
+    op_id = checkpoint(client, machine_id).json()["opId"]
+    hold.now_ms = NOW_MS + 21 * 60_000
+    assert terminate(client, machine_id).status_code == 200
+
+    hold.perform(op_id)
+
+    assert cloud.snapshots == []
+    op = client.get(f"/ops/{op_id}", headers=AUTH).json()
+    assert (op["status"], op["error"]) == ("failed", "no checkpoint in progress")
