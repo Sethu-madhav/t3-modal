@@ -295,7 +295,7 @@ This needs a T3 token with terminal write access. Phase 2 finds the scope name. 
 
 ### 6.1 Deployment
 
-- `t3modal setup` runs `modal deploy modal/controller/app.py --name t3modal-controller` from the managed Python environment. It runs it again whenever the bundled `CONTROLLER_REVISION` differs from `GET /version`.
+- `t3modal setup` runs `modal deploy modal/controller/app.py --name t3modal-controller` from the managed Python environment. It runs it again whenever the bundled `CONTROLLER_REVISION` differs from `GET /version`. The revision goes up by 1 with every change to what the deploy carries. That includes the daemon bundle, `init.sh` and the machine image's build, because the image copies `modal/sandbox` in at deploy.
 - The controller source ships inside the `t3modal` binary. Deploying never downloads controller code.
 - Setup creates these resources, only if absent:
   - The Secret `t3modal-admin`, holding `ADMIN_TOKEN`, 32 random bytes. The laptop keeps a copy in the Keychain.
