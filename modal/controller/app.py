@@ -18,8 +18,9 @@ if SUFFIX not in ("", "-it"):
     raise ValueError(f"T3MODAL_NAME_SUFFIX must be empty or -it, not {SUFFIX!r}")
 
 APP_NAME = f"t3modal-controller{SUFFIX}"
-REVISION = "4"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
+REVISION = "5"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
 CLAUDE_CODE_VERSION = "2.1.329"  # pinned per release (§7.1)
+NODE_VERSION = "22.23.5"  # pinned per release (§7.1), as NodeSource's nodejs package NODE_VERSION-1nodesource1
 STATE_ROOT = "/state"
 # The sandbox scripts sit next to this folder in the repo. Inside the controller's container, the
 # image copies them to /root/sandbox and sets T3MODAL_SANDBOX_DIR, so machine images build there too.
@@ -42,25 +43,35 @@ admin_secret = modal.Secret.from_name(f"t3modal-admin{SUFFIX}", required_keys=["
 hmac_secret = modal.Secret.from_name(f"t3modal-hmac{SUFFIX}", required_keys=["HMAC_KEY"])  # machine secrets (§6.7)
 
 
-def machine_image(t3_version: str) -> modal.Image:
-    """The base image for machines (§7.1). Modal caches it by its definition, so one T3 version builds once."""
+def machine_setup_commands(t3_version: str) -> list[str]:
+    """The shell commands that build a machine image after its apt packages (§7.1)."""
     from t3modal_controller.controller import check_t3_version
 
     check_t3_version(t3_version)  # it goes into a shell command below
+    # Each download goes to a file before a shell runs it. Piped into a shell, a failed download
+    # runs an empty or partial script, which can exit 0 and leave the image without Node or T3.
+    # Each step then checks that it installed the pinned version.
+    return [
+        "curl -fsSL -o /tmp/nodesource.sh https://deb.nodesource.com/setup_22.x && bash /tmp/nodesource.sh && rm /tmp/nodesource.sh",
+        f'apt-get install -y nodejs={NODE_VERSION}-1nodesource1 && test "$(node --version)" = v{NODE_VERSION}',
+        "useradd -m -s /bin/bash t3 && echo 't3 ALL=(ALL) NOPASSWD:ALL' >/etc/sudoers.d/t3",
+        "usermod -aG docker t3",  # docker without sudo; docker.io created the group above
+        "su - t3 -c 'curl -fsSL -o /tmp/t3-install.sh https://t3.codes/install.sh'",
+        f"su - t3 -c 'T3CODE_VERSION={t3_version} sh /tmp/t3-install.sh && rm /tmp/t3-install.sh && ~/.local/bin/t3 --version'",
+        f"npm i -g @anthropic-ai/claude-code@{CLAUDE_CODE_VERSION}",
+        "git config --system user.name t3modal && git config --system user.email t3modal@localhost",
+    ]
+
+
+def machine_image(t3_version: str) -> modal.Image:
+    """The base image for machines (§7.1). Modal caches it by its definition, so one T3 version builds once."""
     return (
         modal.Image.debian_slim(python_version="3.12")
         .apt_install(
             "git", "curl", "ca-certificates", "build-essential", "sqlite3", "ripgrep", "jq", "unzip",
             "openssh-client", "tini", "sudo", "procps", "gh", "docker.io",
         )
-        .run_commands(
-            "curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y nodejs",
-            "useradd -m -s /bin/bash t3 && echo 't3 ALL=(ALL) NOPASSWD:ALL' >/etc/sudoers.d/t3",
-            "usermod -aG docker t3",  # docker without sudo; docker.io created the group above
-            f"su - t3 -c 'curl -fsSL https://t3.codes/install.sh | T3CODE_VERSION={t3_version} sh'",
-            f"npm i -g @anthropic-ai/claude-code@{CLAUDE_CODE_VERSION}",
-            "git config --system user.name t3modal && git config --system user.email t3modal@localhost",
-        )
+        .run_commands(*machine_setup_commands(t3_version))
         .add_local_dir(SANDBOX_DIR, "/opt/t3modal", copy=True)
     )
 

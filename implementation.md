@@ -424,10 +424,12 @@ base = (modal.Image.debian_slim(python_version="3.12")
   .apt_install("git", "curl", "ca-certificates", "build-essential", "sqlite3", "ripgrep", "jq",
                "unzip", "openssh-client", "tini", "sudo", "procps", "gh", "docker.io")
   .run_commands(
-     "curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y nodejs",  # node:sqlite needs 22.5 or later
+     "curl -fsSL -o /tmp/nodesource.sh https://deb.nodesource.com/setup_22.x && bash /tmp/nodesource.sh && rm /tmp/nodesource.sh",
+     f'apt-get install -y nodejs={node_version}-1nodesource1 && test "$(node --version)" = v{node_version}',  # node:sqlite needs 22.5 or later
      "useradd -m -s /bin/bash t3 && echo 't3 ALL=(ALL) NOPASSWD:ALL' >/etc/sudoers.d/t3",
      "usermod -aG docker t3",                     # docker without sudo
-     f"su - t3 -c 'curl -fsSL https://t3.codes/install.sh | T3CODE_VERSION={t3_version} sh'",
+     "su - t3 -c 'curl -fsSL -o /tmp/t3-install.sh https://t3.codes/install.sh'",
+     f"su - t3 -c 'T3CODE_VERSION={t3_version} sh /tmp/t3-install.sh && rm /tmp/t3-install.sh && ~/.local/bin/t3 --version'",
      f"npm i -g @anthropic-ai/claude-code@{claude_version}",
      "git config --system user.name t3modal && git config --system user.email t3modal@localhost")
   .add_local_dir("sandbox/", "/opt/t3modal", copy=True))   # init.sh, daemon.mjs, provision.sh
@@ -438,6 +440,7 @@ base = (modal.Image.debian_slim(python_version="3.12")
 - The image sets a placeholder git identity in the system git config, because T3 can't make a project's first commit without one. `init.sh` replaces it at every boot (§12.2).
 - The image includes Docker, and `init.sh` starts `dockerd` at boot (§7.2). An idle `dockerd` uses about 40 MB and almost no CPU, which fits inside the 1 GiB request that Modal bills anyway.
 - Each t3modal release pins the versions of Node, T3 and Claude Code. The image is keyed by T3 version and provisioning revision.
+- Every download goes to a file before a shell runs it. A failed download piped into `sh` gives it an empty or partial script, which can exit 0 and leave an image with Debian's older Node or no T3. The build also checks the Node version and runs `t3 --version`, so a broken install fails the build.
 
 ### 7.2 `init.sh`, the supervisor
 
