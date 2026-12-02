@@ -1,7 +1,7 @@
 """The t3modal controller: the API and timer deployed to the user's Modal workspace (implementation.md §6).
 
 The logic lives in t3modal_controller, which pytest runs without Modal. This file connects it to Modal:
-the images, the Volume, the Secret, the operations Dict, and ModalCloud, the real Cloud.
+the images, the Volume, the Secrets, the Dicts, and ModalCloud, the real Cloud.
 
 Deploy: modal deploy app.py. With T3MODAL_NAME_SUFFIX=-it, every name gets the suffix, so the
 real-Modal test suite never touches the real controller, its state or its admin token.
@@ -23,7 +23,7 @@ if SUFFIX not in ("", "-it"):
 
 APP_NAME = f"t3modal-controller{SUFFIX}"
 SNAPSHOT_TIMEOUT_S = 600
-REVISION = "8"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
+REVISION = "9"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
 CLAUDE_CODE_VERSION = "2.1.329"  # pinned per release (§7.1)
 NODE_VERSION = "22.23.5"  # pinned per release (§7.1), as NodeSource's nodejs package NODE_VERSION-1nodesource1
 STATE_ROOT = "/state"
@@ -44,6 +44,7 @@ controller_image = (
 state_volume = modal.Volume.from_name(f"t3modal-state{SUFFIX}", create_if_missing=True, version=2)
 ops_dict = modal.Dict.from_name(f"t3modal-ops{SUFFIX}", create_if_missing=True)
 nonces_dict = modal.Dict.from_name(f"t3modal-nonces{SUFFIX}", create_if_missing=True)
+leases_dict = modal.Dict.from_name(f"t3modal-leases{SUFFIX}", create_if_missing=True)  # state writes (§6.2)
 admin_secret = modal.Secret.from_name(f"t3modal-admin{SUFFIX}", required_keys=["ADMIN_TOKEN"])
 hmac_secret = modal.Secret.from_name(f"t3modal-hmac{SUFFIX}", required_keys=["HMAC_KEY"])  # machine secrets (§6.7)
 
@@ -174,9 +175,10 @@ def now_ms() -> int:
 
 
 def store():
+    from t3modal_controller.lease import Lease
     from t3modal_controller.store import StateStore
 
-    return StateStore(Path(STATE_ROOT), state_volume)
+    return StateStore(Path(STATE_ROOT), state_volume, lease=Lease(leases_dict, clock_ms=now_ms, sleep=time.sleep))
 
 
 @app.function(image=controller_image, volumes={STATE_ROOT: state_volume}, secrets=[hmac_secret], timeout=15 * 60)

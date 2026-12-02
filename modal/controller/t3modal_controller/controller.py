@@ -448,8 +448,22 @@ class Controller:
             return
         except Exception:
             traceback.print_exc()
+            # The write failed, often because another run holds the lease after starting the
+            # machine on this same sandbox. A read doesn't take the lease, so it can still tell.
+            seen = self._read_or_none(op["machineId"])
+            if seen is not None and seen.power != "starting":
+                self._end_unless_current(sandbox_id, seen)
+                self._report_end(op_id, seen)
+                return
         self._end_unless_current(sandbox_id, None)
         self._end_op(op_id, "failed", error=error)
+
+    def _read_or_none(self, machine_id: str) -> Machine | None:
+        try:
+            return self.store.get(machine_id)
+        except Exception:
+            traceback.print_exc()
+            return None
 
     def terminate(self, machine_id: str) -> Machine | None:
         """Ends the machine's sandbox without a snapshot and marks it stopped. None if the machine

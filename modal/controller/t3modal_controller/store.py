@@ -3,17 +3,20 @@
 Every read reloads the Volume first. Every write goes to a temporary file in the same
 folder, is renamed into place, and is followed by a commit, so a reader never sees half a file.
 The api serves up to 20 requests at once in threads, so one lock per process keeps a reload or
-a commit from running while another thread has a temporary file open.
+a commit from running while another thread has a temporary file open. The api, run_op and the
+timer run in separate containers, so every write also takes the machine's lease (lease.py).
 """
 
 import json
 import os
 import re
 import tempfile
+from contextlib import AbstractContextManager, nullcontext
 import threading
 from pathlib import Path
 from typing import Callable, Protocol
 
+from .lease import Lease
 from .machines import Machine
 
 _lock = threading.Lock()
@@ -28,23 +31,25 @@ class Volume(Protocol):
 
 
 class StateStore:
-    def __init__(self, root: Path, volume: Volume):
+    def __init__(self, root: Path, volume: Volume, *, lock: threading.Lock = _lock, lease: Lease | None = None):
         self._dir = Path(root) / "machines"
         self._volume = volume
+        self._lock = lock
+        self._lease = lease
 
     def get(self, machine_id: str) -> Machine | None:
-        with _lock:
+        with self._lock:
             return self._read(machine_id)
 
     def put(self, machine: Machine) -> None:
-        with _lock:
+        with self._leased(machine.id), self._lock:
             self._write(machine)
 
     def update(self, machine_id: str, change: Callable[[Machine], Machine]) -> Machine | None:
         """Reads the machine, applies change and writes the result, all under the lock, so another
         thread in this process can't write between the read and the write. Returns None and writes
         nothing if the machine doesn't exist. If change raises, nothing is written."""
-        with _lock:
+        with self._leased(machine_id), self._lock:
             m = self._read(machine_id)
             if m is None:
                 return None
@@ -54,7 +59,7 @@ class StateStore:
 
     def delete(self, machine_id: str) -> bool:
         """Removes the machine's file and commits. False if there was none."""
-        with _lock:
+        with self._leased(machine_id), self._lock:
             if not _MACHINE_ID.fullmatch(machine_id):
                 return False
             self._volume.reload()
@@ -64,6 +69,11 @@ class StateStore:
             path.unlink()
             self._volume.commit()
             return True
+
+    def _leased(self, machine_id: str) -> AbstractContextManager[None]:
+        """The lease comes before the process lock, so a thread waiting for another container
+        doesn't stop reads in this one. Raises StateLocked."""
+        return nullcontext() if self._lease is None else self._lease.held(machine_id)
 
     def _read(self, machine_id: str) -> Machine | None:
         if not _MACHINE_ID.fullmatch(machine_id):
