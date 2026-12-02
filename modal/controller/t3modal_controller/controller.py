@@ -6,7 +6,7 @@ import traceback
 from collections.abc import Callable, MutableMapping
 from typing import Any, Protocol
 
-from .machines import Endpoint, IllegalTransition, Image, Machine, check_connectable, checkpoint_failed, checkpointed, checkpointing, end_failed, ending, heartbeat, new_machine, reconnected, sleep_failed, slept, start_failed, started, stopping, terminated, waking, without_dead_marks
+from .machines import Busy, Endpoint, IllegalTransition, Image, Machine, StaleSandbox, check_connectable, check_idle, checkpoint_failed, checkpointed, checkpointing, end_failed, ending, heartbeat, new_machine, reconnected, sleep_failed, slept, start_failed, started, stopping, terminated, waking, without_dead_marks
 from .signing import machine_secret
 from .sizes import Resources, resources
 from .store import StateStore
@@ -30,6 +30,10 @@ class InvalidT3Version(ValueError):
 
 class BootFailed(Exception):
     pass
+
+
+class ConnectFailed(Exception):
+    """Modal wouldn't make a connect token for a sandbox the machine still runs in."""
 
 
 # The CLI takes a machine name as an argument (§8.2), so a name is one word. It has lowercase letters,
@@ -166,19 +170,29 @@ class Controller:
         self.ops[op_id] = {"id": op_id, "kind": "create", "machineId": m.id, "status": "running", "error": None}
         return m.id, op_id
 
-    def begin_wake(self, machine_id: str) -> tuple[str, bool] | None:
-        """Marks a stopped machine starting and records an operation to wake it. Returns the operation
-        and whether it is new, or None if the machine doesn't exist. A machine that is already
-        starting returns its create's or wake's operation, which the caller joins."""
+    def begin_wake(self, machine_id: str) -> tuple[Machine, bool] | None:
+        """Marks a stopped machine starting and records an operation to wake it. Returns the machine
+        and whether this call started its operation, or None if the machine doesn't exist. A machine
+        that is already starting names its create's or wake's operation in start_op_id, which the
+        caller joins. A machine that is running has no operation."""
         now_ms = self.clock_ms()
         op_id = self.new_id("op")
-        m = self.store.update(machine_id, lambda m: waking(m, op_id=op_id, now_ms=now_ms))
-        if m is None:
-            return None
-        if m.start_op_id != op_id:
-            return m.start_op_id, False
+        # The operation goes in first, so a startOpId never names an operation that doesn't exist.
+        # A wake that joins another, or fails, removes it again.
         self.ops[op_id] = {"id": op_id, "kind": "wake", "machineId": machine_id, "status": "running", "error": None}
-        return op_id, True
+        try:
+            m = self.store.update(machine_id, lambda m: waking(m, op_id=op_id, now_ms=now_ms, is_running=self._op_is_running))
+        except BaseException:
+            self.ops.pop(op_id, None)
+            raise
+        if m is None or m.start_op_id != op_id:
+            self.ops.pop(op_id, None)
+            return None if m is None else (m, False)
+        return m, True
+
+    def _op_is_running(self, op_id: str) -> bool:
+        op = self.ops.get(op_id)
+        return op is not None and op["status"] == "running"
 
     def begin_sleep(self, machine_id: str, *, sandbox_id: str) -> str | None:
         """Marks the machine stopping and records an operation to sleep it. None if the machine
@@ -473,27 +487,55 @@ class Controller:
         """Marks the machine stopping, ends its sandbox without a snapshot and marks it stopped. None
         if the machine doesn't exist. Raises Busy, or the Cloud's error if the sandbox won't end."""
         now_ms = self.clock_ms()
-        m = self.store.update(machine_id, lambda current: ending(without_dead_marks(current, now_ms=now_ms), now_ms=now_ms))
+        m = self._end(machine_id, now_ms=now_ms)
         if m is None or m.power == "stopped":
             return m
-        if m.sandbox_id is not None:
-            try:
-                self.cloud.terminate(m.sandbox_id)
-            except Exception:
-                try:
-                    self.store.update(machine_id, end_failed)
-                except Exception:
-                    # The stopping mark expires after 20 minutes instead (§6.2).
-                    traceback.print_exc()
-                raise
         return self.store.update(machine_id, lambda current: terminated(current, now_ms=now_ms))
+
+    def _end(self, machine_id: str, *, now_ms: int) -> Machine | None:
+        """Marks the machine stopping and ends its sandbox. Returns the machine as marked, which is
+        still stopping, or stopped if it was already. None if it doesn't exist."""
+        m = self.store.update(machine_id, lambda current: ending(without_dead_marks(current, now_ms=now_ms), now_ms=now_ms))
+        if m is None or m.power == "stopped" or m.sandbox_id is None:
+            return m
+        try:
+            self.cloud.terminate(m.sandbox_id)
+        except Exception:
+            try:
+                self.store.update(machine_id, end_failed)
+            except Exception:
+                # The stopping mark expires after 20 minutes instead (§6.2).
+                traceback.print_exc()
+            raise
+        return m
 
     def delete(self, machine_id: str) -> bool:
         """Ends the machine's sandbox, deletes its state, then its images and failed images. False if
         the machine doesn't exist. Raises as terminate does, before deleting anything, or if the state
-        won't go, before deleting any image."""
-        m = self.terminate(machine_id)
-        if m is None or not self.store.delete(machine_id):
+        won't go, before deleting any image. The machine stays stopping until its state is gone, so a
+        wake in the meantime is busy and boots nothing."""
+        now_ms = self.clock_ms()
+        m = self._end(machine_id, now_ms=now_ms)
+        if m is None:
+            return False
+
+        def still_ours(current: Machine) -> None:
+            if current.power == "stopped":
+                check_idle(current)
+            elif current.power != "stopping" or current.stopping_since != m.stopping_since:
+                raise Busy(f"machine {machine_id} is {current.power}")
+
+        try:
+            removed = self.store.delete(machine_id, check=still_ours)
+        except Exception:
+            if m.power == "stopping":
+                try:
+                    # The sandbox has ended, so the machine is stopped, not running.
+                    self.store.update(machine_id, lambda current: terminated(current, now_ms=now_ms))
+                except Exception:
+                    traceback.print_exc()
+            raise
+        if not removed:
             return False
         for image in [*m.images, *m.failed_images]:
             # An image that is already gone must not block the delete, so a failure only leaks it.
@@ -509,7 +551,18 @@ class Controller:
             return None
         check_connectable(m)
         sandbox_id = m.sandbox_id
-        endpoints = {"t3": self.cloud.connect(sandbox_id, T3_PORT), "daemon": self.cloud.connect(sandbox_id, DAEMON_PORT)}
+        try:
+            endpoints = {"t3": self.cloud.connect(sandbox_id, T3_PORT), "daemon": self.cloud.connect(sandbox_id, DAEMON_PORT)}
+        except Exception as e:
+            # The sandbox may have ended because the machine slept, ended or moved meanwhile, which
+            # the machine's state now says.
+            seen = self.machine(machine_id)
+            if seen is None:
+                return None
+            check_connectable(seen)
+            if seen.sandbox_id != sandbox_id:
+                raise StaleSandbox(f"machine {machine_id} moved to sandbox {seen.sandbox_id}") from e
+            raise ConnectFailed(f"{type(e).__name__}: {e}") from e
         now_ms = self.clock_ms()
 
         def reconnect(current: Machine) -> Machine:

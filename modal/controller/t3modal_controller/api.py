@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
-from .controller import Cloud, Controller, InvalidCredential, InvalidName, InvalidT3Version, UnknownCredentialKind, credential_keys
+from .controller import Cloud, ConnectFailed, Controller, InvalidCredential, InvalidName, InvalidT3Version, UnknownCredentialKind, credential_keys
 from .machines import Busy, NotRunning, StaleSandbox
 from .lease import StateLocked
 from .signing import Nonces, Refused, check
@@ -214,8 +214,10 @@ def create_api(
             return JSONResponse({"error": "busy", "message": str(e)}, status_code=409)
         if begun is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
-        op_id, new = begun
-        return (new and launch(op_id)) or {"opId": op_id}
+        m, new = begun
+        if m.power == "running":
+            return JSONResponse(machine_view(m), status_code=200)
+        return (new and launch(m.start_op_id)) or {"opId": m.start_op_id}
 
     @api.post("/machines/{machine_id}/endpoints")
     def new_endpoints(machine_id: str):
@@ -226,6 +228,8 @@ def create_api(
             return JSONResponse({"error": "busy", "message": str(e)}, status_code=409)
         except NotRunning as e:
             return JSONResponse({"error": "not_running", "message": str(e)}, status_code=409)
+        except ConnectFailed as e:
+            return JSONResponse({"error": "connect_failed", "message": str(e)}, status_code=502)
         if m is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
         return machine_view(m)

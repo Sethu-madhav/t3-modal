@@ -57,15 +57,18 @@ class StateStore:
             self._write(m)
             return m
 
-    def delete(self, machine_id: str) -> bool:
-        """Removes the machine's file and commits. False if there was none."""
+    def delete(self, machine_id: str, *, check: Callable[[Machine], None] = lambda m: None) -> bool:
+        """Removes the machine's file and commits. False if there was none. check reads the machine
+        under the lock first, and if it raises, nothing is removed."""
         with self._leased(machine_id), self._lock:
             if not _MACHINE_ID.fullmatch(machine_id):
                 return False
             self._volume.reload()
             path = self._dir / f"{machine_id}.json"
-            if not path.exists():
+            m = self._read(machine_id)
+            if m is None or not path.exists():
                 return False
+            check(m)
             path.unlink()
             self._volume.commit()
             return True

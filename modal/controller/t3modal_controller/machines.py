@@ -1,5 +1,6 @@
 """A machine's state file and the transitions the controller makes to it (implementation.md §6.2, §9)."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -293,11 +294,17 @@ def terminated(m: Machine, *, now_ms: int) -> Machine:
     return replace(m, power="stopped", sandbox_id=None, endpoints=None, stopped_at=now_ms, stopping_since=None)
 
 
-def waking(m: Machine, *, op_id: str, now_ms: int) -> Machine:
-    """A machine that is already starting keeps its operation, which this wake joins."""
+def waking(m: Machine, *, op_id: str, now_ms: int, is_running: Callable[[str], bool]) -> Machine:
+    """A machine that is already starting keeps its operation while is_running says that operation
+    still runs, and this wake joins it. If the operation ended without writing the machine, this
+    wake replaces it. A running machine is returned unchanged, since another wake finished first."""
     m = without_dead_marks(m, now_ms=now_ms)
-    if m.power == "starting" and m.start_op_id is not None:
+    if m.power == "running":
         return m
+    if m.power == "starting" and m.start_op_id is not None:
+        if is_running(m.start_op_id):
+            return m
+        return replace(m, error=None, start_op_id=op_id)
     if m.power != "stopped":
         raise Busy(f"machine {m.id} is {m.power}")
     return replace(m, power="starting", error=None, start_op_id=op_id)
