@@ -72,6 +72,7 @@ class Machine:
     failed_images: list[Image] = field(default_factory=list)  # images a wake couldn't boot, kept but never booted
     restored_from_previous: bool = False  # the last wake fell back to an older image
     checkpointing_since: int | None = None  # ms since epoch, while a checkpoint's snapshot runs
+    start_op_id: str | None = None  # the create or wake operation, while starting. A second wake joins it
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -96,6 +97,7 @@ class Machine:
             "failedImages": [i.to_json() for i in self.failed_images],
             "restoredFromPrevious": self.restored_from_previous,
             "checkpointingSince": self.checkpointing_since,
+            "startOpId": self.start_op_id,
         }
 
     @classmethod
@@ -121,11 +123,12 @@ class Machine:
             failed_images=[Image.from_json(i) for i in doc.get("failedImages", [])],
             restored_from_previous=doc.get("restoredFromPrevious", False),
             checkpointing_since=doc.get("checkpointingSince"),
+            start_op_id=doc.get("startOpId"),
         )
 
 
-def new_machine(*, id: str, name: str, size: str, t3_version: str) -> Machine:
-    return Machine(id=id, name=name, size=size, t3_version=t3_version, power="starting")
+def new_machine(*, id: str, name: str, size: str, t3_version: str, start_op_id: str | None = None) -> Machine:
+    return Machine(id=id, name=name, size=size, t3_version=t3_version, power="starting", start_op_id=start_op_id)
 
 
 def started(
@@ -159,13 +162,14 @@ def started(
         images=[i for i in m.images if i not in failed],
         failed_images=[*m.failed_images, *failed],
         restored_from_previous=m.restored_from_previous or bool(failed),
+        start_op_id=None,
     )
 
 
 def start_failed(m: Machine, *, error: str, now_ms: int) -> Machine:
     if m.power != "starting":
         raise IllegalTransition(f"machine {m.id} is {m.power}, not starting")
-    return replace(m, power="stopped", sandbox_id=None, endpoints=None, stopped_at=now_ms, error=error)
+    return replace(m, power="stopped", sandbox_id=None, endpoints=None, stopped_at=now_ms, error=error, start_op_id=None)
 
 
 def heartbeat(m: Machine, *, sandbox_id: str, next_due_at: int | None, keep_awake_until: int, now_ms: int) -> Machine:
@@ -247,16 +251,53 @@ def checkpoint_failed(m: Machine) -> Machine:
     return replace(m, checkpointing_since=None)
 
 
-def terminated(m: Machine, *, now_ms: int) -> Machine:
-    """The sandbox ended without a snapshot. The images stay."""
+def check_connectable(m: Machine) -> None:
+    """Raises Busy while the machine starts or stops, and NotRunning when it is stopped. A checkpoint
+    doesn't change the sandbox, so it doesn't stop new tokens."""
+    if m.power in ("starting", "stopping"):
+        raise Busy(f"machine {m.id} is {m.power}")
+    if m.power != "running":
+        raise NotRunning(f"machine {m.id} is {m.power}")
+
+
+def reconnected(m: Machine, *, sandbox_id: str, endpoints: dict[str, Endpoint]) -> Machine:
+    """New connect tokens for the machine's sandbox. The old ones keep working until they expire."""
+    check_connectable(m)
+    if m.sandbox_id != sandbox_id:
+        raise StaleSandbox(f"machine {m.id} moved from sandbox {sandbox_id} to {m.sandbox_id}")
+    return replace(m, endpoints=endpoints)
+
+
+def ending(m: Machine, *, now_ms: int) -> Machine:
+    """Terminate or delete will end the sandbox without a snapshot. The machine is stopping until it
+    has, so a sleep or wake in the meantime is busy. A stopped machine has no sandbox to end."""
     check_idle(m)
     if m.power == "stopped":
         return m
-    return replace(m, power="stopped", sandbox_id=None, endpoints=None, stopped_at=now_ms)
+    return replace(m, power="stopping", stopping_since=now_ms)
 
 
-def waking(m: Machine, *, now_ms: int) -> Machine:
+def end_failed(m: Machine) -> Machine:
+    """The sandbox wouldn't end, so the machine is running again."""
+    if m.power != "stopping":
+        raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
+    return replace(m, power="running", stopping_since=None)
+
+
+def terminated(m: Machine, *, now_ms: int) -> Machine:
+    """The sandbox ended without a snapshot. The images stay."""
+    if m.power == "stopped":
+        return m
+    if m.power != "stopping":
+        raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
+    return replace(m, power="stopped", sandbox_id=None, endpoints=None, stopped_at=now_ms, stopping_since=None)
+
+
+def waking(m: Machine, *, op_id: str, now_ms: int) -> Machine:
+    """A machine that is already starting keeps its operation, which this wake joins."""
     m = without_dead_marks(m, now_ms=now_ms)
+    if m.power == "starting" and m.start_op_id is not None:
+        return m
     if m.power != "stopped":
         raise Busy(f"machine {m.id} is {m.power}")
-    return replace(m, power="starting", error=None)
+    return replace(m, power="starting", error=None, start_op_id=op_id)

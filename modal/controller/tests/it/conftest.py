@@ -69,7 +69,7 @@ def controller():
     app = modal.App.lookup(APP_NAME)
     app_id = app.app_id
     try:
-        yield {"url": url, "admin": admin, "claude_token": claude_token}
+        yield {"url": url, "admin": admin, "claude_token": claude_token, "app_id": app_id}
     finally:
         try:
             sweep(modal, app, app_id)
