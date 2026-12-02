@@ -23,7 +23,7 @@ if SUFFIX not in ("", "-it"):
 
 APP_NAME = f"t3modal-controller{SUFFIX}"
 SNAPSHOT_TIMEOUT_S = 600
-REVISION = "11"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
+REVISION = "12"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
 CLAUDE_CODE_VERSION = "2.1.329"  # pinned per release (§7.1)
 NODE_VERSION = "22.23.5"  # pinned per release (§7.1), as NodeSource's nodejs package NODE_VERSION-1nodesource1
 STATE_ROOT = "/state"
@@ -165,6 +165,18 @@ class ModalCloud:
         creds = modal.Sandbox.from_id(sandbox_id).create_connect_token(port=port)
         return Endpoint(url=creds.url.rstrip("/"), token=creds.token)
 
+    def list_sandboxes(self) -> dict[str, str]:
+        from t3modal_controller.controller import SANDBOX_TAG
+
+        # Sandbox.list yields only running sandboxes. A tag filter needs the tag's value, so the tag
+        # key is checked here.
+        found = {}
+        for sb in modal.Sandbox.list(app_id=modal.App.lookup(APP_NAME).app_id):
+            machine_id = sb.get_tags().get(SANDBOX_TAG)
+            if machine_id:
+                found[sb.object_id] = machine_id
+        return found
+
     def terminate(self, sandbox_id: str) -> None:
         # A sandbox holds the machine's name until it exits, so a wake's next boot waits for that.
         modal.Sandbox.from_id(sandbox_id).terminate(wait=True)
@@ -210,7 +222,7 @@ def run_op(op_id: str) -> None:
     timeout=5 * 60,
 )
 def timer() -> None:
-    """Wakes machines whose work is due (§6.4)."""
+    """Wakes machines whose work is due, fails stuck operations and ends stray sandboxes (§6.4)."""
     from t3modal_controller.controller import Controller
 
     Controller(

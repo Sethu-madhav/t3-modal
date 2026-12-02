@@ -11,7 +11,8 @@ import json
 import os
 import re
 import tempfile
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 import threading
 from pathlib import Path
 from typing import Callable, Protocol
@@ -48,6 +49,16 @@ class StateStore:
             if not self._dir.exists():
                 return []
             return sorted(p.stem for p in self._dir.glob("*.json") if _MACHINE_ID.fullmatch(p.stem))
+
+    @contextmanager
+    def holding(self, machine_id: str) -> Iterator[Machine | None]:
+        """Holds the machine's lease while the caller acts on the machine read under it, or on None if
+        it doesn't exist. Writes nothing. The process lock covers only the read, so other threads in
+        this container can read meanwhile."""
+        with self._leased(machine_id):
+            with self._lock:
+                m = self._read(machine_id)
+            yield m
 
     def put(self, machine: Machine) -> None:
         with self._leased(machine.id), self._lock:

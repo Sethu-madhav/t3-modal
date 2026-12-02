@@ -228,3 +228,31 @@ def test_the_timer_runs_every_minute_in_the_real_deploy_and_only_when_called_in_
 
     assert timer_schedule("").proto_message == modal.Period(minutes=1).proto_message
     assert timer_schedule("-it") is None
+
+
+def test_cleanup_lists_the_running_sandboxes_of_the_controllers_app_by_their_machine_tag(monkeypatch):
+    import modal
+
+    import app
+
+    class App:
+        app_id = "ap-controller"
+
+    class Sandbox:
+        def __init__(self, object_id, tags):
+            self.object_id, self.tags = object_id, tags
+
+        def get_tags(self):
+            return self.tags
+
+    listed = []
+
+    def list_running(**kwargs):
+        listed.append(kwargs)
+        return iter([Sandbox("sb-1", {"t3modal": "m_a"}), Sandbox("sb-2", {}), Sandbox("sb-3", {"t3modal": "m_b"})])
+
+    monkeypatch.setattr(modal.App, "lookup", staticmethod(lambda name: App() if name == app.APP_NAME else None))
+    monkeypatch.setattr(modal.Sandbox, "list", staticmethod(list_running))
+
+    assert app.ModalCloud().list_sandboxes() == {"sb-1": "m_a", "sb-3": "m_b"}
+    assert listed == [{"app_id": "ap-controller"}]
