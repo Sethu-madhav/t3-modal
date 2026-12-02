@@ -1,5 +1,6 @@
 """What the controller does for each request, with Modal behind the Cloud interface (implementation.md §6, §9)."""
 
+import math
 import re
 import secrets
 from dataclasses import replace
@@ -7,12 +8,13 @@ import traceback
 from collections.abc import Callable, MutableMapping
 from typing import Any, Protocol
 
-from .machines import Busy, Endpoint, IllegalTransition, Image, Machine, NotDue, StaleSandbox, TooSoon, check_connectable, check_idle, checkpoint_failed, checkpointed, checkpointing, due_wake_undone, end_failed, ending, heartbeat, new_machine, reconnected, sleep_failed, slept, start_failed, started, stopping, terminated, waking, without_dead_marks, work_is_due
+from .machines import BudgetExceeded, Busy, Endpoint, IllegalTransition, Image, Machine, NotDue, StaleSandbox, TooSoon, check_connectable, check_idle, checkpoint_failed, checkpointed, checkpointing, due_wake_undone, end_failed, ending, heartbeat, new_machine, reconnected, sleep_failed, slept, start_failed, started, stopping, terminated, waking, without_dead_marks, work_is_due
 from .signing import machine_secret
 from .sizes import Resources, resources
 from .store import StateStore, is_machine_id
 from .usage import DAY_MS, HOUR_MS, SANDBOX_LIMIT_MS, Usage, day_key, day_start, estimate, hour_start, kept_from, month_start, pruned
 
+DEFAULT_BUDGET_USD = 20  # the monthly budget until the user sets one (§6.5)
 SANDBOX_TAG = "t3modal"  # the tag key on every sandbox, with the machine id as its value (§6.4)
 SANDBOX_TIMEOUT_S = SANDBOX_LIMIT_MS // 1000
 T3_PORT = 3773
@@ -57,6 +59,10 @@ class ConnectFailed(Exception):
 # digits and hyphens, and doesn't start with a hyphen. The pattern spells out [0-9a-z], because \w
 # also matches letters from other scripts.
 _NAME = re.compile(r"[0-9a-z][0-9a-z-]{0,39}")
+
+
+class InvalidBudget(ValueError):
+    pass
 
 
 class InvalidName(ValueError):
@@ -188,13 +194,15 @@ class Controller:
             "T3MODAL_CONTROLLER_URL": self.controller_url,
         }
 
-    def begin_create(self, *, name: str, size: str, t3_version: str) -> tuple[str, str]:
-        """Records a new machine and an operation to start it. Raises InvalidName, UnknownSize or
-        InvalidT3Version before writing anything."""
+    def begin_create(self, *, name: str, size: str, t3_version: str, force: bool = False) -> tuple[str, str]:
+        """Records a new machine and an operation to start it. Raises InvalidName, UnknownSize,
+        InvalidT3Version, or BudgetExceeded unless force is set, before writing anything."""
         check_name(name)
         resources(size)
         check_t3_version(t3_version)
         now_ms = self.clock_ms()
+        if not force and (blocked := self._budget_block(now_ms=now_ms)):
+            raise blocked
         op_id = self.new_id("op")
         m = new_machine(id=self.new_id("m"), name=name, size=size, t3_version=t3_version, start_op_id=op_id)
         # The operation goes in first, so the timer never finds a starting machine with no operation.
@@ -206,19 +214,26 @@ class Controller:
             raise
         return m.id, op_id
 
-    def begin_wake(self, machine_id: str, *, due: bool = False) -> tuple[Machine, bool] | None:
+    def begin_wake(self, machine_id: str, *, due: bool = False, force: bool = False) -> tuple[Machine, bool] | None:
         """Marks a stopped machine starting and records an operation to wake it. Returns the machine
         and whether this call started its operation, or None if the machine doesn't exist. A machine
         that is already starting names its create's or wake's operation in start_op_id, which the
         caller joins. A machine that is running has no operation. due marks a wake by the timer for
-        due work, which raises TooSoon within 15 minutes of the last one."""
+        due work, which raises TooSoon within 15 minutes of the last one. A new wake raises
+        BudgetExceeded once the month's spending reaches the budget, unless force is set."""
         now_ms = self.clock_ms()
+        # Spending reads every machine and record, so it is read before the lease, not under it.
+        blocked = None if force else self._budget_block(now_ms=now_ms)
         op_id = self.new_id("op")
         # The operation goes in first, so a startOpId never names an operation that doesn't exist.
         # A wake that joins another, or fails, removes it again.
         self.ops[op_id] = {"id": op_id, "kind": "wake", "machineId": machine_id, "status": "running", "error": None, "startedAt": now_ms}
         try:
-            m = self.store.update(machine_id, lambda m: waking(m, op_id=op_id, now_ms=now_ms, is_running=self._op_is_running, due=due))
+            m = self.store.update(machine_id, lambda m: waking(m, op_id=op_id, now_ms=now_ms, is_running=self._op_is_running, due=due, blocked=blocked))
+        except BudgetExceeded:
+            self.ops.pop(op_id, None)
+            self._record_block(now_ms=now_ms)
+            raise
         except BaseException:
             self.ops.pop(op_id, None)
             raise
@@ -330,6 +345,12 @@ class Controller:
         if since_ms is None:
             since_ms = month_start(now_ms)
         stats_until = (self.store.get_doc("usage") or {}).get("statsUntil")
+        machines = self._spending(since_ms=since_ms, now_ms=now_ms)
+        total = sum(m["reportedUsd"] + m["estimatedUsd"] for m in machines)
+        return {"statsUntil": stats_until, "machines": machines, "totalUsd": total}
+
+    def _spending(self, *, since_ms: int, now_ms: int) -> list[dict[str, Any]]:
+        """Each machine's and record's dollars from since_ms, from one read of them all."""
         first = day_key(since_ms)
         machines = []
         for u in self.store.usages():
@@ -341,8 +362,50 @@ class Controller:
             machines.append(
                 {"id": u.id, "name": u.name, "deleted": u.deleted_at is not None, "costByDay": days, "reportedUsd": reported, "estimatedUsd": estimated}
             )
-        total = sum(m["reportedUsd"] + m["estimatedUsd"] for m in machines)
-        return {"statsUntil": stats_until, "machines": machines, "totalUsd": total}
+        return machines
+
+    def budget(self) -> dict[str, Any]:
+        """The monthly budget, the UTC month's spending, and the time of the month's first refused
+        wake, or None (§6.5)."""
+        now_ms = self.clock_ms()
+        doc = self.store.get_doc("budget") or {}
+        blocked_at = doc.get("blockedAt")
+        return {
+            "monthlyUsd": doc.get("monthlyUsd", DEFAULT_BUDGET_USD),
+            "spentUsd": self._month_spent(now_ms=now_ms),
+            "blockedAt": blocked_at if blocked_at is not None and blocked_at >= month_start(now_ms) else None,
+        }
+
+    def set_budget(self, monthly_usd: Any) -> dict[str, Any]:
+        """Raises InvalidBudget unless monthly_usd is a finite number of dollars from 0."""
+        if isinstance(monthly_usd, bool) or not isinstance(monthly_usd, (int, float)) or not 0 <= monthly_usd < math.inf:
+            raise InvalidBudget("monthlyUsd must be a number of dollars from 0")
+        self.store.update_doc("budget", lambda doc: {**doc, "monthlyUsd": monthly_usd})
+        return self.budget()
+
+    def _month_spent(self, *, now_ms: int) -> float:
+        return sum(m["reportedUsd"] + m["estimatedUsd"] for m in self._spending(since_ms=month_start(now_ms), now_ms=now_ms))
+
+    def _budget_block(self, *, now_ms: int) -> BudgetExceeded | None:
+        """The refusal for a new wake or create, or None while the month's spending is under the budget."""
+        monthly = (self.store.get_doc("budget") or {}).get("monthlyUsd", DEFAULT_BUDGET_USD)
+        spent = self._month_spent(now_ms=now_ms)
+        return BudgetExceeded(spent_usd=spent, monthly_usd=monthly) if spent >= monthly else None
+
+    def _record_block(self, *, now_ms: int) -> None:
+        """Records the month's first refused wake, which the laptop can't see otherwise when the
+        timer's due wake is the one refused."""
+
+        def first_this_month(doc: dict) -> dict:
+            if (doc.get("blockedAt") or 0) >= month_start(now_ms):
+                return doc
+            return {**doc, "blockedAt": now_ms}
+
+        try:
+            self.store.update_doc("budget", first_this_month)
+        except Exception:
+            # The refusal still stands. The next refused wake records it.
+            traceback.print_exc()
 
     def _end_if_stray(self, sandbox_id: str, machine_id: str) -> None:
         m = self.store.get(machine_id)
@@ -395,6 +458,10 @@ class Controller:
         try:
             begun = self.begin_wake(machine_id, due=True)
         except (TooSoon, NotDue):
+            return
+        except BudgetExceeded as e:
+            # The machine stays asleep, and the first tick after the budget is raised wakes it.
+            print(f"the due wake of machine {machine_id} was refused: {e}", flush=True)
             return
         if begun is None or not begun[1]:
             return

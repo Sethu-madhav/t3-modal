@@ -156,6 +156,19 @@ class StateStore:
         with self._lock:
             self._write_json(self._root / f"{name}.json", doc)
 
+    def update_doc(self, name: str, change: Callable[[dict], dict]) -> dict:
+        """Reads the document at the root of the state, or {} if there is none, applies change and
+        writes the result, under a lease named for the document. Writes nothing if change leaves it
+        as it was. Raises StateLocked."""
+        with self._leased(name), self._lock:
+            self._volume.reload()
+            path = self._root / f"{name}.json"
+            before = _load(path) if path.exists() else {}
+            after = change(before)
+            if after != before:
+                self._write_json(path, after)
+            return after
+
     def _leased(self, machine_id: str) -> AbstractContextManager[None]:
         """The lease comes before the process lock, so a thread waiting for another container
         doesn't stop reads in this one. Raises StateLocked."""

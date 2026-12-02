@@ -15,8 +15,8 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
-from .controller import Cloud, ConnectFailed, Controller, InvalidCredential, InvalidName, InvalidT3Version, UnknownCredentialKind, credential_keys
-from .machines import Busy, NotRunning, StaleSandbox
+from .controller import Cloud, ConnectFailed, Controller, InvalidBudget, InvalidCredential, InvalidName, InvalidT3Version, UnknownCredentialKind, credential_keys
+from .machines import BudgetExceeded, Busy, NotRunning, StaleSandbox
 from .lease import StateLocked
 from .signing import Nonces, Refused, check
 from .sizes import UnknownSize
@@ -62,6 +62,11 @@ class CreateMachine(BaseModel):
     name: str
     size: str
     t3Version: str
+    force: bool = False  # boots over the budget (§6.5). Only the admin token reaches this route
+
+
+class WakeMachine(BaseModel):
+    force: bool = False  # as for a create
 
 
 def signed_path(scope: dict[str, Any]) -> str:
@@ -160,6 +165,11 @@ def create_api(
     async def forbidden(_request: Request, _exc: Forbidden):
         return JSONResponse({"error": "forbidden"}, status_code=403)
 
+    @api.exception_handler(BudgetExceeded)
+    async def budget_exceeded(_request: Request, exc: BudgetExceeded):
+        # A wake or create that would boot a sandbox once the month's spending reached the budget (§6.5).
+        return JSONResponse({"error": "budget_exceeded", "message": str(exc), "spentUsd": exc.spent_usd, "monthlyUsd": exc.monthly_usd}, status_code=402)
+
     @api.exception_handler(StateLocked)
     async def state_locked(_request: Request, exc: StateLocked):
         # Another container held the machine's lease for 30 s, so the caller tries again (§6.2).
@@ -172,7 +182,7 @@ def create_api(
     @api.post("/machines", status_code=202)
     def create_machine(body: CreateMachine):
         try:
-            machine_id, op_id = controller.begin_create(name=body.name, size=body.size, t3_version=body.t3Version)
+            machine_id, op_id = controller.begin_create(name=body.name, size=body.size, t3_version=body.t3Version, force=body.force)
         except InvalidName as e:
             return JSONResponse({"error": "invalid_name", "message": str(e)}, status_code=400)
         except UnknownSize as e:
@@ -206,12 +216,12 @@ def create_api(
         return {}
 
     @api.post("/machines/{machine_id}/wake", status_code=202)
-    def wake(machine_id: str):
+    def wake(machine_id: str, body: WakeMachine | None = None):
         m = controller.machine(machine_id)
         if m is not None and m.power == "running":
             return JSONResponse(machine_view(m), status_code=200)
         try:
-            begun = controller.begin_wake(machine_id)
+            begun = controller.begin_wake(machine_id, force=body is not None and body.force)
         except Busy as e:
             return JSONResponse({"error": "busy", "message": str(e)}, status_code=409)
         if begun is None:
@@ -297,6 +307,23 @@ def create_api(
         if since is not None and not 0 <= since <= LAST_UNIX_TIME_S:
             return JSONResponse({"error": "invalid_since", "message": f"since must be a unix time from 0 to {LAST_UNIX_TIME_S}"}, status_code=400)
         return controller.usage(since_ms=None if since is None else since * 1000)
+
+    @api.get("/budget")
+    def get_budget():
+        return controller.budget()
+
+    @api.put("/budget")
+    async def put_budget(request: Request):
+        try:
+            body = json.loads(await request.body())
+        except ValueError:
+            return JSONResponse({"error": "invalid_budget", "message": "the body is not JSON"}, status_code=400)
+        try:
+            if not isinstance(body, dict):
+                raise InvalidBudget('the body must be {"monthlyUsd": <dollars>}')
+            return await run_in_threadpool(controller.set_budget, body.get("monthlyUsd"))
+        except InvalidBudget as e:
+            return JSONResponse({"error": "invalid_budget", "message": str(e)}, status_code=400)
 
     @api.get("/credentials")
     def list_credentials():
