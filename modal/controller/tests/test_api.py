@@ -234,6 +234,20 @@ def test_release_and_nightly_t3_versions_are_accepted(client, t3_version):
     assert create(client, t3Version=t3_version).status_code == 202
 
 
+@pytest.mark.parametrize("name", ["", "Dev", "-dev", "dev box", "dev\n", "a" * 41, "../dev", "dév"])
+def test_a_machine_name_outside_the_cli_form_is_refused(client, cloud, name):
+    r = create(client, name=name)
+
+    assert r.status_code == 400
+    assert r.json()["error"] == "invalid_name"
+    assert cloud.created == []
+
+
+@pytest.mark.parametrize("name", ["dev", "0", "api-2", "a" * 40])
+def test_lowercase_names_with_digits_and_hyphens_are_accepted(client, name):
+    assert create(client, name=name).status_code == 202
+
+
 def test_an_unknown_machine_or_operation_is_404(client):
     assert client.get("/machines/m_nope", headers=AUTH).status_code == 404
     assert client.get("/ops/op_nope", headers=AUTH).status_code == 404

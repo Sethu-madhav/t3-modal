@@ -27,6 +27,16 @@ class InvalidT3Version(ValueError):
     pass
 
 
+# The CLI takes a machine name as an argument (§8.2), so a name is one word. It has lowercase letters,
+# digits and hyphens, and doesn't start with a hyphen. The pattern spells out [0-9a-z], because \w
+# also matches letters from other scripts.
+_NAME = re.compile(r"[0-9a-z][0-9a-z-]{0,39}")
+
+
+class InvalidName(ValueError):
+    pass
+
+
 # A token is printable ASCII with no spaces. A token copied from a wrapped terminal line holds
 # spaces, and Anthropic refuses it.
 _TOKEN = re.compile(r"[!-~]+")
@@ -42,6 +52,11 @@ class UnknownCredentialKind(KeyError):
 
 class InvalidCredential(ValueError):
     """The message never repeats the values, since they are secrets."""
+
+
+def check_name(name: str) -> None:
+    if not _NAME.fullmatch(name):
+        raise InvalidName(f"name {name!r} must be 1 to 40 lowercase letters, digits and hyphens, not starting with a hyphen")
 
 
 def check_t3_version(t3_version: str) -> None:
@@ -123,7 +138,9 @@ class Controller:
         }
 
     def begin_create(self, *, name: str, size: str, t3_version: str) -> tuple[str, str]:
-        """Records a new machine and an operation to start it. Raises UnknownSize or InvalidT3Version before writing anything."""
+        """Records a new machine and an operation to start it. Raises InvalidName, UnknownSize or
+        InvalidT3Version before writing anything."""
+        check_name(name)
         resources(size)
         check_t3_version(t3_version)
         m = new_machine(id=self.new_id("m"), name=name, size=size, t3_version=t3_version)

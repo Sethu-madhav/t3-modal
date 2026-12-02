@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
-from .controller import Cloud, Controller, InvalidCredential, InvalidT3Version, UnknownCredentialKind, credential_keys
+from .controller import Cloud, Controller, InvalidCredential, InvalidName, InvalidT3Version, UnknownCredentialKind, credential_keys
 from .machines import StaleSandbox
 from .signing import Nonces, Refused, check
 from .sizes import UnknownSize
@@ -146,6 +146,8 @@ def create_api(
     def create_machine(body: CreateMachine):
         try:
             machine_id, op_id = controller.begin_create(name=body.name, size=body.size, t3_version=body.t3Version)
+        except InvalidName as e:
+            return JSONResponse({"error": "invalid_name", "message": str(e)}, status_code=400)
         except UnknownSize as e:
             return JSONResponse({"error": "unknown_size", "message": str(e)}, status_code=400)
         except InvalidT3Version as e:

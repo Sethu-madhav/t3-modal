@@ -523,7 +523,7 @@ State that isn't secret lives in `~/.t3modal/state.json`, written atomically.
 
 The local API listens on `127.0.0.1` only. Every request needs a token from `~/.t3modal/api-token`, mode 0600. Requests with a browser `Origin` header are rejected, so web pages can't call it.
 
-The `t3modal` binary is both the service and the CLI. Commands:
+The `t3modal` binary is both the service and the CLI. A machine name is one word, because commands take it as an argument. It has 1 to 40 lowercase letters, digits and hyphens, and doesn't start with a hyphen. The controller refuses any other name with 400 `invalid_name`. Commands:
 
 | Command | What it does |
 |---|---|
