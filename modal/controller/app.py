@@ -10,6 +10,7 @@ real-Modal test suite never touches the real controller, its state or its admin 
 import http.client
 import os
 import time
+import traceback
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -172,7 +173,12 @@ class ModalCloud:
         # key is checked here.
         found = {}
         for sb in modal.Sandbox.list(app_id=modal.App.lookup(APP_NAME).app_id):
-            machine_id = sb.get_tags().get(SANDBOX_TAG)
+            try:
+                machine_id = sb.get_tags().get(SANDBOX_TAG)
+            except Exception:
+                # Often a sandbox that exited after the list. The next run sees it if it still runs.
+                traceback.print_exc()
+                continue
             if machine_id:
                 found[sb.object_id] = machine_id
         return found

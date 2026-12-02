@@ -603,3 +603,144 @@ def test_a_wake_that_marks_the_machine_starting_before_cleanup_takes_the_lease_k
 
     assert c.machine(machine_id)["power"] == "starting"
     assert stray not in c.cloud.terminated
+
+
+@pytest.mark.parametrize("kind", ["sleep", "checkpoint"])
+def test_a_stuck_operation_leaves_the_mark_a_newer_operation_took_after_its_own_expired(tmp_path, capsys, kind):
+    c = Controllers(tmp_path)
+    machine_id, secret, sandbox_id, _ = a_running_machine(c.client)
+    held = c.held()
+    begin_again = {
+        "sleep": lambda client: sleep(client, machine_id, secret, sandbox_id, now_ms=c.now_ms),
+        "checkpoint": lambda client: checkpoint(client, machine_id),
+    }[kind]
+    dead = begin_again(held.client).json()["opId"]
+
+    # Its mark expired at 20 minutes, and a new operation took the machine before the timer ran.
+    c.now_ms = held.now_ms = NOW_MS + 20 * MINUTE + 5_000
+    newer = begin_again(held.client).json()["opId"]
+    c.now_ms = NOW_MS + 20 * MINUTE + 30_000
+    c.tick()
+
+    assert c.client.get(f"/ops/{dead}", headers=AUTH).json()["status"] == "failed"
+    assert "Traceback" not in capsys.readouterr().err  # an expected outcome, not an error
+    c.controller.perform(newer)
+    assert c.client.get(f"/ops/{newer}", headers=AUTH).json()["status"] == "done"
+
+
+def test_a_stuck_start_operation_the_machine_no_longer_names_leaves_its_current_wake(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id = c.a_sleeping_machine(next_due_at=None)
+    # An API container recorded this wake's operation, then died before it marked the machine.
+    c.ops["op_orphan"] = {"id": "op_orphan", "kind": "wake", "machineId": machine_id, "status": "running", "error": None, "startedAt": NOW_MS}
+    c.now_ms = NOW_MS + 20 * MINUTE
+    current = c.held().client.post(f"/machines/{machine_id}/wake", headers=AUTH).json()["opId"]
+
+    c.now_ms = NOW_MS + 21 * MINUTE
+    c.tick()
+
+    assert c.client.get("/ops/op_orphan", headers=AUTH).json()["status"] == "failed"
+    assert c.machine(machine_id)["power"] == "starting"
+    c.controller.perform(current)
+    assert c.machine(machine_id)["power"] == "running"
+
+
+def test_a_due_wake_boots_a_fresh_sandbox_rather_than_adopt_one_a_failed_sleep_left_running(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id, secret, left, _ = a_running_machine(c.client)
+    assert heartbeat_as(c.client, machine_id, secret, left, body=heartbeat_body(left, nextDueAt=NOW_MS + MINUTE)).status_code == 200
+    end = c.cloud.terminate
+
+    def will_not_end(sandbox_id):
+        raise RuntimeError("terminate timed out")
+
+    c.cloud.terminate = will_not_end
+    assert sleep(c.client, machine_id, secret, left).status_code == 202
+    c.cloud.terminate = end
+
+    c.tick()
+
+    m = c.machine(machine_id)
+    assert c.cloud.terminated == [left]
+    assert m["power"] == "running"
+    assert m["sandboxId"] not in (None, left)
+
+
+def test_a_running_operation_recorded_before_operations_had_a_start_time_fails_at_the_first_run(tmp_path):
+    c = Controllers(tmp_path)
+    r = create(c.held().client).json()
+    c.ops[r["opId"]] = {k: v for k, v in c.ops[r["opId"]].items() if k != "startedAt"}  # as an older controller wrote it
+
+    c.tick()
+
+    assert c.client.get(f"/ops/{r['opId']}", headers=AUTH).json()["status"] == "failed"
+    assert c.machine(r["id"])["power"] == "stopped"
+
+
+def test_a_heartbeat_while_the_timer_ends_an_older_sandbox_of_a_running_machine_does_not_wait(tmp_path):
+    cloud, leases, ops = FakeCloud(), FakeDict(), {}
+
+    def container_store():
+        lease = Lease(leases, clock_ms=lambda: time.time_ns() // 1_000_000, sleep=time.sleep)
+        return StateStore(tmp_path, FakeVolume(), lock=threading.Lock(), lease=lease)
+
+    api = TestClient(api_with(store=container_store(), cloud=cloud, ops=ops))
+    timer = Controller(store=container_store(), ops=ops, cloud=cloud, clock_ms=lambda: NOW_MS, hmac_key=HMAC_KEY, controller_url=CONTROLLER_URL)
+    machine_id, secret, current, _ = a_running_machine(api)
+    cloud.created.append({"tags": {"t3modal": machine_id}})
+    cloud.running["m-older"] = older = "sb-2"
+    end, seen = cloud.terminate, {}
+
+    def end_while_a_heartbeat_arrives(sandbox_id):
+        beat = threading.Thread(target=lambda: seen.setdefault("r", heartbeat_as(api, machine_id, secret, current, body=heartbeat_body(current))))
+        beat.start()
+        beat.join(timeout=0.5)
+        seen["thread"], seen["waited"] = beat, beat.is_alive()
+        end(sandbox_id)
+
+    cloud.terminate = end_while_a_heartbeat_arrives
+
+    timer.tick(start=timer.perform)
+    seen["thread"].join(timeout=30)
+
+    assert cloud.terminated == [older]
+    assert not seen["waited"]
+    assert seen["r"].status_code == 200
+
+
+def test_an_operation_is_removed_a_day_after_it_ended(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOW_MS + 5 * MINUTE
+    _, _, _, op_id = a_running_machine(c.client)
+
+    c.now_ms = NOW_MS + 5 * MINUTE + 24 * 60 * MINUTE
+    c.tick()
+    assert c.client.get(f"/ops/{op_id}", headers=AUTH).status_code == 200
+
+    c.now_ms += MINUTE
+    c.tick()
+    assert c.client.get(f"/ops/{op_id}", headers=AUTH).status_code == 404
+
+
+def test_a_create_whose_machine_cannot_be_written_leaves_no_running_operation(tmp_path):
+    class StoreThatWillNotPut(StateStore):
+        def put(self, m):
+            raise RuntimeError("the Volume refused the write")
+
+    c = Controllers(tmp_path, store=StoreThatWillNotPut(tmp_path, FakeVolume()))
+    client = TestClient(c.client.app, raise_server_exceptions=False)
+
+    assert create(client).status_code == 500
+    assert [op for op in c.ops.values() if op["status"] == "running"] == []
+
+
+def test_a_stuck_sleep_recorded_before_operations_had_a_start_time_returns_its_machine_to_running(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id, secret, sandbox_id, _ = a_running_machine(c.client)
+    op_id = sleep(c.held().client, machine_id, secret, sandbox_id).json()["opId"]
+    c.ops[op_id] = {k: v for k, v in c.ops[op_id].items() if k != "startedAt"}  # as an older controller wrote it
+
+    c.tick()
+
+    assert c.client.get(f"/ops/{op_id}", headers=AUTH).json()["status"] == "failed"
+    assert c.machine(machine_id)["power"] == "running"

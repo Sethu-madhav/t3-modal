@@ -16,6 +16,7 @@ SANDBOX_TIMEOUT_S = 24 * 3600
 T3_PORT = 3773
 DAEMON_PORT = 3774
 SILENT_MS = 15 * 60_000  # the timer logs a running machine with no heartbeat for this long (§6.4)
+ENDED_OP_KEPT_MS = 24 * 3600_000  # the timer removes an operation this long after it ended (§6.4)
 STUCK_OP_MS = 20 * 60_000  # run_op stops at 15 minutes, so an operation still running after this lost its worker (§6.4)
 BOOT_LIMIT_S = 60  # a wake whose daemon hasn't answered by then failed to boot (§6.6)
 
@@ -32,6 +33,16 @@ class InvalidT3Version(ValueError):
 
 class BootFailed(Exception):
     pass
+
+
+class TakenOver(Exception):
+    """A newer operation holds the machine's mark, so an older one that fails must leave the machine alone."""
+
+
+def _owns(mark: int | None, op: dict[str, Any]) -> bool:
+    """Whether a sleep's or checkpoint's mark is this operation's. begin_sleep and begin_checkpoint
+    stamp both with the same time. An operation recorded before startedAt existed owns any mark."""
+    return op.get("startedAt") is None or mark == op["startedAt"]
 
 
 class ConnectFailed(Exception):
@@ -180,7 +191,11 @@ class Controller:
         m = new_machine(id=self.new_id("m"), name=name, size=size, t3_version=t3_version, start_op_id=op_id)
         # The operation goes in first, so the timer never finds a starting machine with no operation.
         self.ops[op_id] = {"id": op_id, "kind": "create", "machineId": m.id, "status": "running", "error": None, "startedAt": now_ms}
-        self.store.put(m)
+        try:
+            self.store.put(m)
+        except BaseException:
+            self.ops.pop(op_id, None)
+            raise
         return m.id, op_id
 
     def begin_wake(self, machine_id: str, *, due: bool = False) -> tuple[Machine, bool] | None:
@@ -205,36 +220,54 @@ class Controller:
         return m, True
 
     def _op_is_running(self, op_id: str | None) -> bool:
-        op = self.ops.get(op_id)
+        op = None if op_id is None else self.ops.get(op_id)
         return op is not None and op["status"] == "running"
 
     def tick(self, *, start: Callable[[str], None]) -> None:
         """The timer's run every minute (§6.4). start runs an operation, as run_op does."""
         now_ms = self.clock_ms()
-        # Before Cleanup, so it ends a failed start's sandbox in this same run.
+        # Before Cleanup, so it ends a failed start's sandbox in this same run. An operation recorded
+        # before operations had a start time counts as stuck, since nothing else can end it.
         for op_id, op in list(self.ops.items()):
-            if op["status"] == "running" and now_ms - op.get("startedAt", now_ms) > STUCK_OP_MS:
+            if op["status"] != "running" and now_ms - op.get("endedAt", 0) > ENDED_OP_KEPT_MS:
+                # Reading an entry may keep it from expiring, so the scan would otherwise grow forever.
+                self.ops.pop(op_id, None)
+            elif op["status"] == "running" and now_ms - op.get("startedAt", 0) > STUCK_OP_MS:
                 try:
                     self.fail(op_id, f"the operation ran for more than {STUCK_OP_MS // 60_000} minutes")
                 except Exception:
                     traceback.print_exc()
-        for machine_id in self.store.ids():
+        machine_ids = self.store.ids()
+        for machine_id in machine_ids:
             try:
                 self._stop_if_start_ended(machine_id, now_ms=now_ms)
-                self._wake_if_due(machine_id, now_ms=now_ms, start=start)
                 self._log_if_silent(machine_id, now_ms=now_ms)
             except Exception:
                 # One machine's failure, such as a held lease, must not stop the rest.
                 traceback.print_exc()
+        # Cleanup runs before due wakes. A wake adopts a running sandbox with the machine's name, so
+        # it would otherwise boot on a sandbox a failed sleep or a failed start left running.
         for sandbox_id, machine_id in self.cloud.list_sandboxes().items():
             try:
                 self._end_if_stray(sandbox_id, machine_id)
             except Exception:
                 # The next run tries again, and the 24-hour limit ends it in any case.
                 traceback.print_exc()
+        for machine_id in machine_ids:
+            try:
+                self._wake_if_due(machine_id, now_ms=now_ms, start=start)
+            except Exception:
+                traceback.print_exc()
 
     def _end_if_stray(self, sandbox_id: str, machine_id: str) -> None:
-        if not _is_stray(sandbox_id, self.store.get(machine_id)):
+        m = self.store.get(machine_id)
+        if not _is_stray(sandbox_id, m):
+            return
+        if m is None or m.power == "running":
+            # No wake can adopt it. Machine ids are never reused, and a running machine's own sandbox
+            # holds the name. Ending a sandbox can take many seconds, which the machine's writers
+            # would otherwise wait out.
+            self.cloud.terminate(sandbox_id)
             return
         # A wake adopts a running sandbox with the machine's name, and marks the machine starting
         # under the lease first. Ending the sandbox under the lease, once it is still stray, makes
@@ -251,10 +284,11 @@ class Controller:
             return
 
         def stop(current: Machine) -> Machine:
-            if current.power != "starting" or self._op_is_running(current.start_op_id):
+            op = None if current.start_op_id is None else self.ops.get(current.start_op_id)
+            if current.power != "starting" or (op is not None and op["status"] == "running"):
                 return current
-            op = self.ops.get(current.start_op_id) or {}
-            return start_failed(current, error=op.get("error") or "its operation ended without starting it", now_ms=now_ms)
+            error = (op or {}).get("error") or "its operation ended without starting it"
+            return start_failed(current, error=error, now_ms=now_ms)
 
         self.store.update(machine_id, stop)
 
@@ -409,7 +443,7 @@ class Controller:
         after it ended, and that run must not rewrite the first run's result."""
         op = self.ops[op_id]
         if op["status"] == "running":
-            self.ops[op_id] = {**op, "status": status, **result}
+            self.ops[op_id] = {**op, "status": status, "endedAt": self.clock_ms(), **result}
 
     def _delete_image(self, image_id: str) -> None:
         """Deletes an image the state no longer names. A failure only leaks its storage."""
@@ -522,8 +556,17 @@ class Controller:
         """Ends a sleep as failed and returns its machine to running. The sandbox keeps running, since
         the state names no image of it."""
         op = self.ops[op_id]
+
+        def back_to_running(current: Machine) -> Machine:
+            if current.power == "stopping" and not _owns(current.stopping_since, op):
+                raise TakenOver(op_id)
+            return sleep_failed(current)
+
         try:
-            self.store.update(op["machineId"], sleep_failed)
+            self.store.update(op["machineId"], back_to_running)
+        except TakenOver:
+            self._end_op(op_id, "failed", error=error)
+            return
         except IllegalTransition:
             self._report_sleep_end(op_id, self.store.get(op["machineId"]))
             return
@@ -534,8 +577,16 @@ class Controller:
     def _fail_checkpoint(self, op_id: str, error: str, **result: Any) -> None:
         """Ends a checkpoint as failed and clears its machine's mark."""
         op = self.ops[op_id]
+
+        def clear_mark(current: Machine) -> Machine:
+            if current.checkpointing_since is not None and not _owns(current.checkpointing_since, op):
+                raise TakenOver(op_id)
+            return checkpoint_failed(current)
+
         try:
-            self.store.update(op["machineId"], checkpoint_failed)
+            self.store.update(op["machineId"], clear_mark)
+        except TakenOver:
+            pass
         except Exception:
             traceback.print_exc()
         self._end_op(op_id, "failed", error=error, **result)
@@ -551,10 +602,16 @@ class Controller:
         def stop(current: Machine) -> Machine:
             nonlocal seen
             seen = current
+            if current.power == "starting" and current.start_op_id != op_id:
+                raise TakenOver(op_id)
             return start_failed(current, error=error, now_ms=now_ms)
 
         try:
             self.store.update(op["machineId"], stop)
+        except TakenOver:
+            self._end_unless_current(sandbox_id, seen)
+            self._end_op(op_id, "failed", error=error)
+            return
         except IllegalTransition:
             self._end_unless_current(sandbox_id, seen)
             self._report_end(op_id, seen)
