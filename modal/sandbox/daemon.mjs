@@ -71,12 +71,21 @@ function createDaemon(opts) {
       }
       return send(res, 401, { error: "unauthorized" });
     }
-    const path = new URL(req.url ?? "/", "http://daemon").pathname;
+    const path = pathOf(req.url ?? "/");
+    if (path === null)
+      return send(res, 400, { error: "bad_request" });
     if (req.method === "GET" && path === "/status") {
       return send(res, 200, { machineId: opts.machineId, sandboxId: opts.sandboxId, phase: "active", startedAt: opts.startedAt });
     }
     return send(res, 404, { error: "not_found" });
   });
+}
+function pathOf(target) {
+  try {
+    return new URL(target, "http://daemon").pathname;
+  } catch {
+    return null;
+  }
 }
 function digest(text) {
   return createHash2("sha256").update(text).digest();
