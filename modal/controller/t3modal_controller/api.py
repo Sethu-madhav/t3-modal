@@ -22,6 +22,8 @@ from .signing import Nonces, Refused, check
 from .sizes import UnknownSize
 from .store import StateStore
 
+LAST_UNIX_TIME_S = 253_402_300_799  # 9999-12-31T23:59:59Z, the last time a UTC day key can hold
+
 # (method, route path) pairs a machine secret may call. A route added later stays closed to machines
 # until it is listed here.
 MACHINE_ROUTES = {
@@ -289,6 +291,12 @@ def create_api(
         if not found:
             return JSONResponse({"error": "not_found"}, status_code=404)
         return {}
+
+    @api.get("/usage")
+    def usage(since: int | None = None):
+        if since is not None and not 0 <= since <= LAST_UNIX_TIME_S:
+            return JSONResponse({"error": "invalid_since", "message": f"since must be a unix time from 0 to {LAST_UNIX_TIME_S}"}, status_code=400)
+        return controller.usage(since_ms=None if since is None else since * 1000)
 
     @api.get("/credentials")
     def list_credentials():

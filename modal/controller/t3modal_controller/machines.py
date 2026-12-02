@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from .sizes import Resources
+from .usage import closed_runs
 
 KEPT_IMAGES = 2  # a wake can fall back to the older one (§4.1)
 DUE_WAKE_LEAD_MS = 2 * 60_000  # the timer wakes a machine this long before its work is due (§6.4)
@@ -86,6 +87,8 @@ class Machine:
     checkpointing_since: int | None = None  # ms since epoch, while a checkpoint's snapshot runs
     start_op_id: str | None = None  # the create or wake operation, while starting. A second wake joins it
     wake_log: list[int] = field(default_factory=list)  # ms since epoch of the timer's recent due wakes, newest first
+    cost_by_day: dict[str, float] = field(default_factory=dict)  # UTC day "YYYY-MM-DD" -> dollars, from per-tag stats (§6.4)
+    stats_until: int | None = None  # ms since epoch, the end of the last stats that reached cost_by_day
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -112,6 +115,8 @@ class Machine:
             "checkpointingSince": self.checkpointing_since,
             "startOpId": self.start_op_id,
             "wakeLog": list(self.wake_log),
+            "costByDay": dict(self.cost_by_day),
+            "statsUntil": self.stats_until,
         }
 
     @classmethod
@@ -139,6 +144,8 @@ class Machine:
             checkpointing_since=doc.get("checkpointingSince"),
             start_op_id=doc.get("startOpId"),
             wake_log=list(doc.get("wakeLog", [])),
+            cost_by_day=dict(doc.get("costByDay", {})),
+            stats_until=doc.get("statsUntil"),
         )
 
 
@@ -233,6 +240,7 @@ def slept(m: Machine, *, image: Image, now_ms: int) -> Machine:
         endpoints=None,
         stopped_at=now_ms,
         stopping_since=None,
+        runs=closed_runs(m.runs, now_ms=now_ms),
         images=[image, *m.images][:KEPT_IMAGES],
         restored_from_previous=False,
     )
@@ -307,7 +315,7 @@ def terminated(m: Machine, *, now_ms: int) -> Machine:
         return m
     if m.power != "stopping":
         raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
-    return replace(m, power="stopped", sandbox_id=None, endpoints=None, stopped_at=now_ms, stopping_since=None)
+    return replace(m, power="stopped", sandbox_id=None, endpoints=None, stopped_at=now_ms, stopping_since=None, runs=closed_runs(m.runs, now_ms=now_ms))
 
 
 def work_is_due(m: Machine, *, now_ms: int) -> bool:

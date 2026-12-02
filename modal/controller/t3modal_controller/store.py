@@ -17,13 +17,20 @@ import threading
 from pathlib import Path
 from typing import Callable, Protocol
 
+from dataclasses import replace
+
 from .lease import Lease
 from .machines import Machine
+from .usage import Usage, closed_runs
 
 _lock = threading.Lock()
 
 # A machine id names a file, so nothing that could leave the folder gets through.
 _MACHINE_ID = re.compile(r"m_[0-9A-Za-z]+")
+
+
+def is_machine_id(value: str) -> bool:
+    return bool(_MACHINE_ID.fullmatch(value))
 
 
 class Volume(Protocol):
@@ -33,7 +40,9 @@ class Volume(Protocol):
 
 class StateStore:
     def __init__(self, root: Path, volume: Volume, *, lock: threading.Lock = _lock, lease: Lease | None = None):
-        self._dir = Path(root) / "machines"
+        self._root = Path(root)
+        self._dir = self._root / "machines"
+        self._deleted_dir = self._root / "deleted"  # what each deleted machine spent (§9.8)
         self._volume = volume
         self._lock = lock
         self._lease = lease
@@ -76,9 +85,10 @@ class StateStore:
             self._write(m)
             return m
 
-    def delete(self, machine_id: str, *, check: Callable[[Machine], None] = lambda m: None) -> bool:
+    def delete(self, machine_id: str, *, check: Callable[[Machine], None] = lambda m: None, deleted_at: int | None = None) -> bool:
         """Removes the machine's file and commits. False if there was none. check reads the machine
-        under the lock first, and if it raises, nothing is removed."""
+        under the lock first, and if it raises, nothing is removed. With deleted_at, a record of the
+        machine's costs and runs takes its place in the same commit, so its spending still counts (§9.8)."""
         with self._leased(machine_id), self._lock:
             if not _MACHINE_ID.fullmatch(machine_id):
                 return False
@@ -88,9 +98,63 @@ class StateStore:
             if m is None or not path.exists():
                 return False
             check(m)
+            if deleted_at is not None:
+                u = _usage_of(m)
+                record = replace(u, runs=closed_runs(u.runs, now_ms=deleted_at), deleted_at=deleted_at)
+                self._write_json(self._deleted_dir / f"{machine_id}.json", record.to_json(), commit=False)
             path.unlink()
             self._volume.commit()
             return True
+
+    def usages(self) -> list[Usage]:
+        """Every machine's usage, then every deleted machine's record, read after one reload. A record
+        whose machine still has a state file is left out, so nothing counts twice."""
+        with self._lock:
+            self._volume.reload()
+            found = [_usage_of(Machine.from_json(_load(p))) for p in _files(self._dir)]
+            ids = {u.id for u in found}
+            found += [r for r in (Usage.from_json(_load(p)) for p in _files(self._deleted_dir)) if r.id not in ids]
+            return found
+
+    def update_usage(self, machine_id: str, change: Callable[[Usage], Usage | None], *, new_record_at: int | None = None) -> None:
+        """Applies change to the costs, stats end and runs of the machine, or of its record if it was
+        deleted. With neither, it writes nothing, unless new_record_at is set: then change gets an
+        empty record with no name, deleted at new_record_at, and the result is kept as a record. A
+        record that change turns into None is removed. change never turns a machine into None.
+        Writes nothing if change leaves it as it was."""
+        if not _MACHINE_ID.fullmatch(machine_id):
+            raise ValueError(f"{machine_id!r} is not a machine id")
+        with self._leased(machine_id), self._lock:
+            m = self._read(machine_id)
+            if m is not None:
+                before = _usage_of(m)
+                after = change(before)
+                if after != before:
+                    self._write(replace(m, cost_by_day=after.cost_by_day, stats_until=after.stats_until, runs=after.runs))
+                return
+            self._volume.reload()
+            path = self._deleted_dir / f"{machine_id}.json"
+            before = Usage.from_json(_load(path)) if path.exists() else None
+            if before is None and new_record_at is None:
+                # Another timer run dropped the record after this one read it.
+                return
+            after = change(before or Usage(id=machine_id, name=None, deleted_at=new_record_at))
+            if after is None:  # never a new record, which was deleted just now
+                path.unlink()
+                self._volume.commit()
+            elif after != before:
+                self._write_json(path, after.to_json())
+
+    def get_doc(self, name: str) -> dict | None:
+        """A document at the root of the state, such as usage.json."""
+        with self._lock:
+            self._volume.reload()
+            path = self._root / f"{name}.json"
+            return _load(path) if path.exists() else None
+
+    def put_doc(self, name: str, doc: dict) -> None:
+        with self._lock:
+            self._write_json(self._root / f"{name}.json", doc)
 
     def _leased(self, machine_id: str) -> AbstractContextManager[None]:
         """The lease comes before the process lock, so a thread waiting for another container
@@ -109,15 +173,36 @@ class StateStore:
     def _write(self, machine: Machine) -> None:
         if not _MACHINE_ID.fullmatch(machine.id):
             raise ValueError(f"{machine.id!r} is not a machine id")
-        self._dir.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=self._dir, prefix=f".{machine.id}.", suffix=".tmp")
+        self._write_json(self._dir / f"{machine.id}.json", machine.to_json())
+
+    def _write_json(self, path: Path, doc: dict, *, commit: bool = True) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp")
         try:
             with os.fdopen(fd, "w") as f:
-                json.dump(machine.to_json(), f)
+                json.dump(doc, f)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, self._dir / f"{machine.id}.json")
+            os.replace(tmp, path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
-        self._volume.commit()
+        if commit:
+            self._volume.commit()
+
+
+def _usage_of(m: Machine) -> Usage:
+    # A stopped machine has no sandbox, so a run still open ended by the time it stopped. Only a
+    # state file from before runs ended at sleep holds one.
+    runs = closed_runs(m.runs, now_ms=m.stopped_at) if m.power == "stopped" else m.runs
+    return Usage(id=m.id, name=m.name, cost_by_day=m.cost_by_day, runs=runs, stats_until=m.stats_until)
+
+
+def _files(folder: Path) -> list[Path]:
+    if not folder.exists():
+        return []
+    return sorted(p for p in folder.glob("*.json") if _MACHINE_ID.fullmatch(p.stem))
+
+
+def _load(path: Path) -> dict:
+    return json.loads(path.read_text())

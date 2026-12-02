@@ -24,7 +24,7 @@ if SUFFIX not in ("", "-it"):
 
 APP_NAME = f"t3modal-controller{SUFFIX}"
 SNAPSHOT_TIMEOUT_S = 600
-REVISION = "12"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
+REVISION = "13"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
 CLAUDE_CODE_VERSION = "2.1.329"  # pinned per release (§7.1)
 NODE_VERSION = "22.23.5"  # pinned per release (§7.1), as NodeSource's nodejs package NODE_VERSION-1nodesource1
 STATE_ROOT = "/state"
@@ -183,6 +183,23 @@ class ModalCloud:
                 found[sb.object_id] = machine_id
         return found
 
+    def costs(self, *, since_ms: int, until_ms: int) -> dict[str, float]:
+        from datetime import datetime, timezone
+
+        from t3modal_controller.controller import SANDBOX_TAG
+
+        def utc(ms: int) -> datetime:
+            return datetime.fromtimestamp(ms / 1000, timezone.utc)
+
+        found: dict[str, float] = {}
+        stats = modal.App.lookup(APP_NAME).sandboxes.stats(since=utc(since_ms), until=utc(until_ms), group_by_tags=[SANDBOX_TAG])
+        for group in stats:
+            # A sandbox with no t3modal tag groups under None. The controller tags every sandbox it starts.
+            machine_id = group.tags.get(SANDBOX_TAG)
+            if machine_id:
+                found[machine_id] = found.get(machine_id, 0.0) + float(group.cost)
+        return found
+
     def terminate(self, sandbox_id: str) -> None:
         # A sandbox holds the machine's name until it exits, so a wake's next boot waits for that.
         modal.Sandbox.from_id(sandbox_id).terminate(wait=True)
@@ -228,7 +245,8 @@ def run_op(op_id: str) -> None:
     timeout=5 * 60,
 )
 def timer() -> None:
-    """Wakes machines whose work is due, fails stuck operations and ends stray sandboxes (§6.4)."""
+    """Wakes machines whose work is due, fails stuck operations, ends stray sandboxes and reads the
+    hour's costs (§6.4)."""
     from t3modal_controller.controller import Controller
 
     Controller(

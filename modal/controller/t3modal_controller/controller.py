@@ -2,6 +2,7 @@
 
 import re
 import secrets
+from dataclasses import replace
 import traceback
 from collections.abc import Callable, MutableMapping
 from typing import Any, Protocol
@@ -9,16 +10,19 @@ from typing import Any, Protocol
 from .machines import Busy, Endpoint, IllegalTransition, Image, Machine, NotDue, StaleSandbox, TooSoon, check_connectable, check_idle, checkpoint_failed, checkpointed, checkpointing, due_wake_undone, end_failed, ending, heartbeat, new_machine, reconnected, sleep_failed, slept, start_failed, started, stopping, terminated, waking, without_dead_marks, work_is_due
 from .signing import machine_secret
 from .sizes import Resources, resources
-from .store import StateStore
+from .store import StateStore, is_machine_id
+from .usage import DAY_MS, HOUR_MS, SANDBOX_LIMIT_MS, Usage, day_key, day_start, estimate, hour_start, kept_from, month_start, pruned
 
 SANDBOX_TAG = "t3modal"  # the tag key on every sandbox, with the machine id as its value (§6.4)
-SANDBOX_TIMEOUT_S = 24 * 3600
+SANDBOX_TIMEOUT_S = SANDBOX_LIMIT_MS // 1000
 T3_PORT = 3773
 DAEMON_PORT = 3774
 SILENT_MS = 15 * 60_000  # the timer logs a running machine with no heartbeat for this long (§6.4)
 ENDED_OP_KEPT_MS = 24 * 3600_000  # the timer removes an operation this long after it ended (§6.4)
 STUCK_OP_MS = 20 * 60_000  # run_op stops at 15 minutes, so an operation still running after this lost its worker (§6.4)
 BOOT_LIMIT_S = 60  # a wake whose daemon hasn't answered by then failed to boot (§6.6)
+STATS_REACH_MS = 7 * DAY_MS  # the timer catches up on stats this far back at most (§6.4)
+STATS_LATE_MS = 2 * HOUR_MS  # the timer reads stats again this far before the last run's end (§6.4)
 
 
 # A release such as 0.1.10, or a prerelease such as 0.1.11-nightly.20261118.4. The version reaches a
@@ -124,6 +128,10 @@ class Cloud(Protocol):
         ...
     def delete_credential(self, kind: str) -> bool:
         """Deletes the Secret t3modal-<kind>. False if it didn't exist."""
+        ...
+    def costs(self, *, since_ms: int, until_ms: int) -> dict[str, float]:
+        """Dollars per machine id, from Modal's stats grouped by the t3modal tag. since_ms and until_ms
+        fall on UTC hour boundaries, at most 7 days apart (§6.4)."""
         ...
 
 
@@ -253,11 +261,88 @@ class Controller:
             except Exception:
                 # The next run tries again, and the 24-hour limit ends it in any case.
                 traceback.print_exc()
+        # Before due wakes, so a due wake checks the budget against the newest stats (§6.5).
+        try:
+            self.record_costs(now_ms=now_ms)
+        except Exception:
+            # The next run tries again, since statsUntil moves only once every write is done.
+            traceback.print_exc()
         for machine_id in machine_ids:
             try:
                 self._wake_if_due(machine_id, now_ms=now_ms, start=start)
             except Exception:
                 traceback.print_exc()
+
+    def record_costs(self, *, now_ms: int) -> None:
+        """Reads the per-tag stats and puts each machine's cost for each UTC day in its costByDay
+        (§6.4 item 6)."""
+        hour = hour_start(now_ms)
+        stats_until = (self.store.get_doc("usage") or {}).get("statsUntil")
+        if stats_until is not None and stats_until >= hour:
+            return
+        # Each run reads whole UTC days again from midnight and replaces their totals, so stats that
+        # arrive late still land. It starts STATS_LATE_MS before the last run's end, so a late hour
+        # before midnight lands too. A run that fails for any machine leaves statsUntil behind, so the
+        # next run reads those days again.
+        start = hour - STATS_REACH_MS if stats_until is None else max(stats_until - STATS_LATE_MS, hour - STATS_REACH_MS)
+        found: dict[str, dict[str, float]] = {}
+        day = day_start(start)
+        while day < hour:
+            for machine_id, usd in self.cloud.costs(since_ms=day, until_ms=min(day + DAY_MS, hour)).items():
+                found.setdefault(machine_id, {})[day_key(day)] = usd
+            day += DAY_MS
+        for machine_id in [m for m in found if not is_machine_id(m)]:
+            # Only the controller tags sandboxes in this app, but the id names a file.
+            print(f"skipped the stats of a sandbox tagged {machine_id!r}, which is not a machine id", flush=True)
+            del found[machine_id]
+        keep_from_ms = kept_from(now_ms)
+
+        def change(u: Usage) -> Usage | None:
+            days = found.get(u.id)
+            if days is not None:
+                # A day's total only grows, and so does a machine's stats end. Keeping the larger of
+                # each lets a run that read older stats write after a later run without undoing it.
+                cost_by_day = {**u.cost_by_day, **{d: max(usd, u.cost_by_day.get(d, usd)) for d, usd in days.items()}}
+                u = replace(u, cost_by_day=cost_by_day, stats_until=max(hour, u.stats_until or hour))
+            return pruned(u, keep_from_ms=keep_from_ms)
+
+        # Every machine and record is pruned too. One read of them all finds which need a write.
+        failed = False
+        for machine_id in sorted({u.id for u in self.store.usages() if change(u) != u} | set(found)):
+            try:
+                # Only stats may make a record, for a tag no machine or record holds.
+                self.store.update_usage(machine_id, change, new_record_at=now_ms if machine_id in found else None)
+            except Exception:
+                # One machine's failure, such as a held lease, must not stop the rest.
+                traceback.print_exc()
+                failed = True
+        # usage.json has no lease. A run that read older stats keeps a later run's statsUntil, unless
+        # the later one writes between this read and this write. Then the next run only reads some
+        # days again, since each machine's estimate counts from its own stats end.
+        if not failed and (self.store.get_doc("usage") or {}).get("statsUntil", hour - 1) < hour:
+            self.store.put_doc("usage", {"statsUntil": hour})
+
+    def usage(self, *, since_ms: int | None = None) -> dict[str, Any]:
+        """Dollars per machine from costByDay for the UTC days from since_ms, plus an estimate for the
+        awake time the stats don't cover yet (§6.3, §6.5). since_ms defaults to the start of the UTC
+        month. A machine deleted before since_ms appears only if it cost something since."""
+        now_ms = self.clock_ms()
+        if since_ms is None:
+            since_ms = month_start(now_ms)
+        stats_until = (self.store.get_doc("usage") or {}).get("statsUntil")
+        first = day_key(since_ms)
+        machines = []
+        for u in self.store.usages():
+            days = {d: usd for d, usd in sorted(u.cost_by_day.items()) if d >= first}
+            reported = sum(days.values())
+            estimated = estimate(u, since_ms=since_ms, now_ms=now_ms)
+            if u.deleted_at is not None and u.deleted_at < since_ms and not reported + estimated:
+                continue
+            machines.append(
+                {"id": u.id, "name": u.name, "deleted": u.deleted_at is not None, "costByDay": days, "reportedUsd": reported, "estimatedUsd": estimated}
+            )
+        total = sum(m["reportedUsd"] + m["estimatedUsd"] for m in machines)
+        return {"statsUntil": stats_until, "machines": machines, "totalUsd": total}
 
     def _end_if_stray(self, sandbox_id: str, machine_id: str) -> None:
         m = self.store.get(machine_id)
@@ -677,13 +762,19 @@ class Controller:
             elif current.power != "stopping" or current.stopping_since != m.stopping_since:
                 raise Busy(f"machine {machine_id} is {current.power}")
 
+        def ended(current: Machine) -> Machine:
+            # The sandbox has ended, so the machine is stopped, not running. A stopping mark that
+            # isn't this delete's belongs to an operation that began after this one's expired.
+            if current.power == "stopping" and current.stopping_since != m.stopping_since:
+                return current
+            return terminated(current, now_ms=now_ms)
+
         try:
-            removed = self.store.delete(machine_id, check=still_ours)
+            removed = self.store.delete(machine_id, check=still_ours, deleted_at=now_ms)
         except Exception:
             if m.power == "stopping":
                 try:
-                    # The sandbox has ended, so the machine is stopped, not running.
-                    self.store.update(machine_id, lambda current: terminated(current, now_ms=now_ms))
+                    self.store.update(machine_id, ended)
                 except Exception:
                     traceback.print_exc()
             raise

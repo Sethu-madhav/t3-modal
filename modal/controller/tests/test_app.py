@@ -87,6 +87,39 @@ def test_a_wake_boots_the_saved_image_rather_than_the_base_image(monkeypatch):
     assert booted == ["image im-1", "base image"]
 
 
+def test_costs_come_from_one_per_tag_stats_call_in_utc_and_skip_sandboxes_with_no_tag(monkeypatch):
+    from datetime import datetime, timezone
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    import modal
+
+    import app
+
+    calls = []
+    groups = [
+        SimpleNamespace(tags={"t3modal": "m_a"}, cost=Decimal("0.25")),
+        SimpleNamespace(tags={"t3modal": None}, cost=Decimal("9")),
+        SimpleNamespace(tags={"t3modal": "m_b"}, cost=Decimal("0.125")),
+    ]
+
+    def lookup(name):
+        def stats(**kwargs):
+            calls.append((name, kwargs))
+            return iter(groups)
+
+        return SimpleNamespace(sandboxes=SimpleNamespace(stats=stats))
+
+    monkeypatch.setattr(modal.App, "lookup", staticmethod(lookup))
+
+    found = app.ModalCloud().costs(since_ms=1_763_510_400_000, until_ms=1_763_596_800_000)
+
+    assert found == {"m_a": 0.25, "m_b": 0.125}
+    assert all(type(usd) is float for usd in found.values())
+    since, until = datetime(2025, 11, 19, tzinfo=timezone.utc), datetime(2025, 11, 20, tzinfo=timezone.utc)
+    assert calls == [(app.APP_NAME, {"since": since, "until": until, "group_by_tags": ["t3modal"]})]
+
+
 def test_an_image_is_deleted_through_modals_image_delete(monkeypatch):
     import modal.experimental
 

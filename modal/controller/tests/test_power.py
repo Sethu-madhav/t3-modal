@@ -789,6 +789,27 @@ def test_a_delete_whose_state_will_not_go_keeps_the_images_the_state_names(tmp_p
     assert [i["id"] for i in machine(client, machine_id)["images"]] == ["im-1"]
 
 
+def test_a_delete_whose_sandbox_ends_after_its_mark_expired_leaves_a_sleep_begun_meanwhile_stopping(tmp_path, cloud):
+    store, ops, now = StateStore(tmp_path, FakeVolume()), {}, [NOW_MS]
+    client = TestClient(api_with(store=store, cloud=cloud, ops=ops, clock_ms=lambda: now[0]))
+    held = TestClient(api_with(store=store, cloud=cloud, ops=ops, run_op=lambda op_id: None, clock_ms=lambda: now[0]))
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    end = cloud.terminate
+
+    def end_after_21_minutes(sid):
+        # The delete's stopping mark expires after 20 minutes, and the machine's daemon asks to sleep.
+        cloud.terminate = end
+        now[0] += 21 * 60_000
+        assert sleep(held, machine_id, secret, sandbox_id, now_ms=now[0]).status_code == 202
+        end(sid)
+
+    cloud.terminate = end_after_21_minutes
+
+    assert delete(client, machine_id).status_code == 409
+
+    assert machine(client, machine_id)["power"] == "stopping"
+
+
 def test_a_wake_run_whose_boot_check_fails_leaves_the_sandbox_another_run_made_current(tmp_path, cloud):
     hold = Hold(tmp_path, cloud)
     client = hold.client
