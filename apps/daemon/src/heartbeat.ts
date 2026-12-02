@@ -13,13 +13,15 @@ export type HeartbeatOptions = {
   secret: string;
   clock: () => number;
   log: (line: string) => void;
+  /** The idle tracker's due work and keep-awake, both ms since epoch, for the controller's timer. */
+  schedule: () => { nextDueAt: number | null; keepAwakeUntil: number };
 };
 
 export function createHeartbeat(opts: HeartbeatOptions) {
   const path = `/machines/${opts.machineId}/heartbeat`;
 
   async function beat(): Promise<void> {
-    const body = Buffer.from(JSON.stringify({ sandboxId: opts.sandboxId, nextDueAt: null, keepAwakeUntil: 0 }));
+    const body = Buffer.from(JSON.stringify({ sandboxId: opts.sandboxId, ...opts.schedule() }));
     const timestamp = Math.floor(opts.clock() / 1000);
     const nonce = randomBytes(16).toString("hex");
     let res: Response;
@@ -41,6 +43,8 @@ export function createHeartbeat(opts: HeartbeatOptions) {
       return;
     }
     if (!res.ok) opts.log(`heartbeat answered ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
+    // Ends the answer's body, so the connection is free for the next heartbeat.
+    else await res.body?.cancel().catch(() => {});
   }
 
   /** Beats now and then every intervalMs. Returns a function that stops it. */

@@ -185,7 +185,9 @@ def test_a_machine_created_through_the_controller_serves_t3_through_its_connect_
     # The daemon started during this test, so startedAt falls between the create and now.
     started_at = got[1]["startedAt"]
     assert isinstance(started_at, int) and (t_create_wall - 60) * 1000 <= started_at <= time.time() * 1000
-    assert got == (200, {"machineId": created["id"], "sandboxId": machine["sandboxId"], "phase": "active", "startedAt": got[1]["startedAt"]})
+    # #18 adds the idle fields, which test_daemon_idle.py checks.
+    described = {k: got[1][k] for k in ("machineId", "sandboxId", "phase", "startedAt")}
+    assert described == {"machineId": created["id"], "sandboxId": machine["sandboxId"], "phase": "active", "startedAt": started_at}
     assert daemon_status(token=None) == (401, {"error": "unauthorized"})
     assert daemon_status(token="0" * 64) == (401, {"error": "unauthorized"})
 

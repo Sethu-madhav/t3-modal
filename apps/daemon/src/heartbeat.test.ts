@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import { after, test } from "node:test";
 import { createHeartbeat } from "./heartbeat.ts";
 import { sign } from "./signing.ts";
+import { cleanUp, T0, tracker } from "./testkit.ts";
 
 const SECRET = "b3fb340d8e907cf8e3f170ae47ddae81133e3fe4de72f292a82333dfb7f25289";
 const NOW = 1_763_600_000_500;
@@ -11,6 +12,7 @@ const NOW = 1_763_600_000_500;
 type Seen = { method: string; url: string; headers: IncomingHttpHeaders; body: Buffer };
 const closers: (() => void)[] = [];
 after(() => closers.forEach((close) => close()));
+after(cleanUp);
 
 /** A fake controller that records each request and answers with the next status in the list. */
 async function controller(statuses: number[] = [200]) {
@@ -29,7 +31,7 @@ async function controller(statuses: number[] = [200]) {
   return { seen, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
 }
 
-function heartbeat(controllerUrl: string, logs: string[] = []) {
+function heartbeat(controllerUrl: string, logs: string[] = [], schedule = () => ({ nextDueAt: null as number | null, keepAwakeUntil: 0 })) {
   return createHeartbeat({
     controllerUrl,
     machineId: "m_1",
@@ -37,6 +39,7 @@ function heartbeat(controllerUrl: string, logs: string[] = []) {
     secret: SECRET,
     clock: () => NOW,
     log: (line) => logs.push(line),
+    schedule,
   });
 }
 
@@ -56,6 +59,18 @@ test("a heartbeat is a signed POST naming the sandbox", async () => {
   assert.match(nonce, /^[0-9a-f]{32}$/);
   const expected = sign(SECRET, { method: "POST", path: "/machines/m_1/heartbeat", timestamp: 1763600000, nonce, body: req.body });
   assert.equal(req.headers["x-t3modal-signature"], expected);
+});
+
+test("a heartbeat carries the idle tracker's due work and keep-awake", async () => {
+  const c = await controller();
+  const idle = await tracker();
+  idle.db.task("task-1", new Date(T0 + 60 * 60_000).toISOString());
+  await idle.after(5_000);
+  idle.idle.keepAwake(30);
+
+  await heartbeat(c.url, [], idle.idle.schedule).beat();
+
+  assert.deepEqual(JSON.parse(c.seen[0].body.toString()), { sandboxId: "sb-1", nextDueAt: T0 + 60 * 60_000, keepAwakeUntil: T0 + 5_000 + 30 * 60_000 });
 });
 
 test("each heartbeat uses a new nonce", async () => {
