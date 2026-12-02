@@ -70,6 +70,26 @@ class FakeCloud:
         self.secrets: dict[str, dict] = {}  # kind -> {"values", "setAt"}
         self.put_error: Exception | None = None
         self.put_on_event_loop: bool | None = None
+        self.billed: dict[tuple[str, int], float] = {}  # (machine id, hour start in ms) -> dollars
+        self.cost_calls: list[tuple[int, int]] = []  # (since, until) of each stats call
+        self.costs_error: Exception | None = None
+
+    def bill(self, machine_id: str, hour_ms: int, usd: float) -> None:
+        """Modal's stats report usd for the machine's sandboxes in the hour that starts at hour_ms."""
+        self.billed[(machine_id, hour_ms)] = usd
+
+    def costs(self, *, since_ms: int, until_ms: int) -> dict[str, float]:
+        """As Modal's per-tag stats: since and until on UTC hour boundaries, at most 7 days apart."""
+        assert since_ms % 3_600_000 == 0 and until_ms % 3_600_000 == 0, (since_ms, until_ms)
+        assert 0 < until_ms - since_ms <= 7 * 86_400_000, (since_ms, until_ms)
+        self.cost_calls.append((since_ms, until_ms))
+        if self.costs_error:
+            raise self.costs_error
+        found: dict[str, float] = {}
+        for (machine_id, hour_ms), usd in self.billed.items():
+            if since_ms <= hour_ms < until_ms:
+                found[machine_id] = found.get(machine_id, 0.0) + usd
+        return found
 
     def create_sandbox(self, *, t3_version: str, image_id: str | None, args: dict, env: dict[str, str], credentials: list[str]) -> str:
         if self.fail_with:

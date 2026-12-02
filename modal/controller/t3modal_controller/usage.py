@@ -1,0 +1,104 @@
+"""Spending: costs from Modal's per-tag stats, and an estimate for the hours they don't cover yet
+(implementation.md §6.4 item 6, §6.5). Days and months are UTC, as Modal's stats are."""
+
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from typing import Any
+
+HOUR_MS = 3600_000
+DAY_MS = 24 * HOUR_MS
+NEW_MACHINE_USD_PER_HOUR = 0.10  # the estimate for a machine with too little history (§6.5)
+AVERAGE_DAYS = 7  # the estimate uses the machine's average hourly cost over this many UTC days
+MIN_AVERAGED_MS = HOUR_MS  # with less awake time than this in those days, a machine counts as new
+
+
+@dataclass(frozen=True)
+class Usage:
+    """What spending needs from a machine, or from the record a deleted machine leaves."""
+
+    id: str
+    name: str | None  # None for a tag that no machine or record held when its stats arrived
+    cost_by_day: dict[str, float] = field(default_factory=dict)  # UTC day "YYYY-MM-DD" -> dollars
+    runs: list[dict[str, Any]] = field(default_factory=list)
+    deleted_at: int | None = None  # ms since epoch, None while the machine exists
+
+    def to_json(self) -> dict[str, Any]:
+        return {"id": self.id, "name": self.name, "deletedAt": self.deleted_at, "costByDay": dict(self.cost_by_day), "runs": [dict(r) for r in self.runs]}
+
+    @classmethod
+    def from_json(cls, doc: dict[str, Any]) -> "Usage":
+        return cls(
+            id=doc["id"],
+            name=doc.get("name"),
+            cost_by_day=dict(doc.get("costByDay", {})),
+            runs=[dict(r) for r in doc.get("runs", [])],
+            deleted_at=doc.get("deletedAt"),
+        )
+
+
+def day_key(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d")
+
+
+def day_start(ms: int) -> int:
+    return ms - ms % DAY_MS
+
+
+def hour_start(ms: int) -> int:
+    return ms - ms % HOUR_MS
+
+
+def month_start(ms: int) -> int:
+    t = datetime.fromtimestamp(ms / 1000, timezone.utc)
+    return int(datetime(t.year, t.month, 1, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def kept_from(now_ms: int) -> int:
+    """The start of the UTC month two months before now's. Costs, runs and records from before it
+    are pruned (§6.2), so the two months before this one stay whole."""
+    t = datetime.fromtimestamp(now_ms / 1000, timezone.utc)
+    months = t.year * 12 + t.month - 1 - 2
+    return int(datetime(months // 12, months % 12 + 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def pruned(u: Usage, *, keep_from_ms: int) -> Usage | None:
+    """u without the costs and the ended runs from before keep_from_ms. None for the record of a
+    machine deleted before then, which has nothing left to count."""
+    first = day_key(keep_from_ms)
+    cost_by_day = {d: usd for d, usd in u.cost_by_day.items() if d >= first}
+    if u.deleted_at is not None and u.deleted_at < keep_from_ms and not cost_by_day:
+        return None
+    runs = [r for r in u.runs if r["end"] == 0 or r["end"] >= keep_from_ms]
+    return replace(u, cost_by_day=cost_by_day, runs=runs)
+
+
+def closed_runs(runs: list[dict[str, Any]], *, now_ms: int) -> list[dict[str, Any]]:
+    """runs with the one still open, whose end is 0, ended at now_ms."""
+    return [{**r, "end": now_ms} if r["end"] == 0 else r for r in runs]
+
+
+def awake_ms(runs: list[dict[str, Any]], *, start: int, end: int, now_ms: int) -> int:
+    """How long the runs were awake between start and end. A run still open lasts until now_ms."""
+    return sum(max(0, min(r["end"] or now_ms, end) - max(r["start"], start)) for r in runs)
+
+
+def hourly_rate(u: Usage, *, stats_until: int | None, now_ms: int) -> float:
+    """The machine's average cost per awake hour over the AVERAGE_DAYS UTC days through the last
+    hour the stats cover, or NEW_MACHINE_USD_PER_HOUR with less than MIN_AVERAGED_MS awake in them."""
+    if stats_until is None:
+        return NEW_MACHINE_USD_PER_HOUR
+    window_start = day_start(stats_until - 1) - (AVERAGE_DAYS - 1) * DAY_MS
+    awake = awake_ms(u.runs, start=window_start, end=stats_until, now_ms=now_ms)
+    if awake < MIN_AVERAGED_MS:
+        return NEW_MACHINE_USD_PER_HOUR
+    # No day after stats_until has costs yet, so the window ends there.
+    first = day_key(window_start)
+    cost = sum(usd for d, usd in u.cost_by_day.items() if d >= first)
+    return cost / (awake / HOUR_MS)
+
+
+def estimate(u: Usage, *, stats_until: int | None, since_ms: int, now_ms: int) -> float:
+    """Dollars for the machine's awake time from since_ms that the stats don't cover yet (§6.5)."""
+    start = since_ms if stats_until is None else max(since_ms, stats_until)
+    awake = awake_ms(u.runs, start=start, end=now_ms, now_ms=now_ms)
+    return awake / HOUR_MS * hourly_rate(u, stats_until=stats_until, now_ms=now_ms)

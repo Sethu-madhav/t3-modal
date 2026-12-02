@@ -332,12 +332,16 @@ One file per machine, `/state/machines/<machineId>.json`:
   "lastHeartbeatAt": 0, "keepAwakeUntil": 0, // ms since epoch, from the daemon's last heartbeat
   "credentialMode": {"github": "all", "claude": "all"},
   "wakeLog": [0, 0],               // the timer's 2 most recent due wakes, newest first, for the 15-minute limit
-  "runs": [{"sandboxId": "sb-…", "start": 0, "end": 0, "cpuLimit": 4, "memLimitGiB": 8}],
-  "costByDay": {"2026-11-18": 0.21} // from per-tag stats (§6.4)
+  "runs": [{"sandboxId": "sb-…", "start": 0, "end": 0, "cpuLimit": 4, "memLimitGiB": 8}], // end stays 0 until a sleep, terminate or delete
+  "costByDay": {"2026-11-18": 0.21} // UTC day to dollars, from per-tag stats (§6.4)
 }
 ```
 
 A second file, `/state/budget.json`, holds `{monthlyUsd, warnedAt, blockedAt}`.
+
+A third file, `/state/usage.json`, holds `{statsUntil}`: the end of the hours the timer has read stats for, in ms since epoch (§6.4).
+
+Deleting a machine leaves `/state/deleted/<machineId>.json`, holding `{id, name, deletedAt, costByDay, runs}`, so its spending still counts (§9.8). The delete writes it in the same commit that removes the state file, and closes the open run at `deletedAt`. Stats for a tag that no state file or record holds go into a record with `name: null`, deleted at the time they arrived, so they count too.
 
 Rules:
 - Every read first calls `volume.reload()`. Every write goes to a temporary file, is renamed into place, and is followed by `volume.commit()`.
@@ -348,7 +352,7 @@ Rules:
 - Operations are ordered by the power marks below, not by the lease. The lease makes each mark's check and write one step across containers. If leasing fails, sandbox names still prevent two copies of a machine.
 - A machine is `stopping` while a sleep's snapshot runs, and stays `running` with `checkpointingSince` set while a checkpoint's snapshot runs. Terminate and delete mark the machine `stopping` before they end the sandbox. A sleep, wake, checkpoint, terminate or delete on a machine that is `starting`, `stopping` or checkpointing gets 409 `busy`. There are 2 exceptions. A wake during a checkpoint answers 200 with the connect URLs and tokens, because a checkpoint doesn't change them. A wake of a `starting` machine answers 202 with its `startOpId`, so both callers poll the same operation. If that operation has already ended without writing the machine, the wake starts a new one in its place. A `stoppingSince` or `checkpointingSince` older than 20 minutes means its worker died, and the next operation treats the machine as `running`.
 - The laptop keeps a copy of each machine's image records. If a state file is lost, `POST /machines/{id}/import` rebuilds it.
-- `runs` and `costByDay` older than two months are pruned.
+- Once an hour, the timer prunes `costByDay` days, ended `runs` and deleted-machine records from before the start of the UTC month two months back. In November it keeps September and October whole. A record goes only once none of its days remain.
 
 ### 6.3 API
 
@@ -373,7 +377,7 @@ Authentication:
 | `POST /machines/{id}/terminate` | laptop | Ends the sandbox without a snapshot, for "delete anyway" or a stuck sandbox. Keeps the images. Marks the machine `stopping`, ends the sandbox, then marks it `stopped`. Answers 200 when done, and 200 with nothing changed for a stopped machine. If the sandbox won't end, returns the machine to `running` and answers 502 `terminate_failed` |
 | `DELETE /machines/{id}` | laptop | Marks the machine `stopping`, ends the sandbox, and deletes its images, failed images, memory snapshot and state. Answers 200 when done. The machine stays `stopping` until its state is deleted, so a wake meanwhile gets 409 `busy`. It deletes the state before the images. If the sandbox won't end, returns the machine to `running`. If the state won't go, marks the machine `stopped`. If the sandbox won't end or the state won't go, answers 502 `delete_failed` and deletes no image. If another operation took the machine after its `stopping` mark expired, answers 409 `busy` and keeps the state. An image that fails to delete is logged and skipped, so an image that is already gone can't block a delete |
 | `POST /machines/{id}/import` `{images}` | laptop | Rebuilds a lost state file from the laptop's copy of the image records |
-| `GET /usage?since=<unix>` | laptop | Dollars per machine from `costByDay`, plus an estimate for hours the stats don't cover yet. Includes machines deleted this month |
+| `GET /usage?since=<unix>` | laptop | Dollars per machine from `costByDay` for the UTC days from `since`, by default the start of the UTC month, plus an estimate for awake time the stats don't cover yet (§6.5). Answers `{statsUntil, machines, totalUsd}`. Each machine has `id`, `name`, `deleted`, `costByDay`, `reportedUsd` and `estimatedUsd`. Includes machines deleted since `since`, and a machine deleted earlier that cost something on a day from `since` |
 | `GET /budget`, `PUT /budget` `{monthlyUsd}` | laptop | Reads or sets the monthly budget |
 | `PUT /credentials/{kind}` `{values}` | laptop | Creates or replaces the Secret `t3modal-<kind>`, where kind is `github` or `claude`. `values` must hold exactly the kind's keys: `CLAUDE_CODE_OAUTH_TOKEN` for `claude`, which must be printable ASCII with no spaces. A token copied from a wrapped terminal line holds spaces, and Anthropic refuses it. The `github` Secret also holds the commit name and email (§12.2). Values travel in the HTTPS body, never on a command line. An unknown kind gets 404 and a bad body gets 400, and neither answer repeats the body |
 | `DELETE /credentials/{kind}` | laptop | Deletes that Secret, or answers 404 if it isn't set |
@@ -387,14 +391,21 @@ Authentication:
 3. **Checkpoints.** A machine busy for more than 2 hours since its last snapshot gets a checkpoint (§9.7).
 4. **Cleanup.** `Sandbox.list(app_id=...)` yields the app's running sandboxes, and those with a `t3modal` tag are compared with the state files. A running sandbox that no state file names as current is ended, unless its machine is `starting`, because a create or wake saves the sandbox id only after the sandbox starts. These come from interrupted creates. When a wake could adopt the sandbox, because the machine exists and isn't running, the timer checks again under the machine's lease before it ends one. A wake that marked the machine `starting` meanwhile keeps the sandbox it adopts, and a wake that arrives during the end waits and then boots a fresh sandbox. Item 5 fails an operation stuck in `starting`, which stops its machine, and runs first, so Cleanup ends that sandbox in the same run. Cleanup runs before due wakes (item 1), so a due wake boots a fresh sandbox rather than adopt one a failed sleep or start left running. A running machine with no heartbeat for 15 minutes is only logged, because its daemon may be stuck while an agent works. The 24-hour timeout bounds its cost. A sandbox whose end failed after a sleep is ended here too, because the sleep already marked its machine `stopped`. A sandbox that won't end is logged, and the next run tries again.
 5. **Stuck operations.** `run_op` has a 15-minute timeout. A worker that hits it, or is killed, never records how its operation ended, so the operation stays `running` and the machine stays `starting`. Each operation records `startedAt`, and the timer fails an operation still running 20 minutes after it started. A failed create or wake stops its machine, a failed sleep returns it to `running`, and a failed checkpoint clears its mark. A failed operation changes its machine only while the machine still carries that operation's mark. A sleep's or a checkpoint's mark expires after 20 minutes too, so a newer operation may hold the machine by the time the timer runs. An operation recorded before operations had `startedAt` counts as stuck at the first run. Cleanup then ends the sandbox of a stopped machine, if it has one (item 4). The timer removes an operation a day after it ended, because reading an entry may keep it from expiring. A run that failed to start a machine but couldn't write the state leaves it `starting` with an operation that has ended. The timer marks that machine `stopped` with the operation's error, so a wake can start it again.
-6. **Costs.** Once an hour, `app.sandboxes.stats(since, group_by_tags=["t3modal"])` for the hours since the last run, added to each machine's `costByDay`. One call covers at most 7 days, so the controller never falls behind by more than that. The stats ignore credits.
+6. **Costs.** Once an hour, the timer reads `app.sandboxes.stats(since, until, group_by_tags=["t3modal"])`. It runs after Cleanup and before due wakes, so a due wake checks the budget against the newest stats. It makes one call per UTC day, from midnight to the end of the day or the start of the current hour, and replaces that day's total in each machine's `costByDay`.
+   - Each run reads again from the midnight before `statsUntil` minus 2 hours. So it reads today again every hour, and yesterday too in the first 2 hours after midnight. Stats that arrive late still land.
+   - Replacing a day's total makes the step safe to repeat. Two overlapping runs write the same totals, so `usage.json` needs no lease. Machine and record writes take the machine's lease.
+   - `statsUntil` moves to the current hour only after every call and write succeeds. A failed run is logged, the due wakes still run, and the next run reads the same days again.
+   - A run reads at most 7 days back, the longest range one call allows, so a timer that was down longer loses the older days.
+   - A tag that isn't a machine id is logged and skipped. The stats ignore credits.
+   - In #15's real-Modal test, the stats held a running sandbox's cost 16 s after it booted. A call over 7 days took 0.4 s. The stats cover one app id. A redeploy keeps the id, but a stopped app gets a new one at its next deploy, so the stopped app's costs drop out of the stats. The real-Modal tests stop the test app at teardown, so each run sees only its own costs. `t3modal setup` must never stop the real controller.
 
 The test deploy, `t3modal-controller-it`, has no schedule. A schedule there would run the timer during the other real-Modal tests, at times they don't control, and would take one of Starter's 5 crons while deployed. The real-Modal tests call the timer directly.
 
 ### 6.5 Budget
 
 - The budget is a monthly dollar amount, $20 by default, set with `t3modal budget <usd>`.
-- Spending is the month's gross sandbox cost. That is `costByDay`, plus an estimate for hours the stats don't cover yet. The estimate uses the machine's average hourly cost over its last 7 days, or $0.10 an hour for a new machine. When the stats arrive, they replace it.
+- Spending is the UTC month's gross sandbox cost. That is `costByDay`, plus an estimate for the machine's awake time after `statsUntil`, taken from `runs`. When the stats arrive, they replace it.
+- The estimate charges the machine's average cost per awake hour over the 7 UTC days through the last hour the stats cover. A machine awake less than 1 hour in those days counts as new and is charged $0.10 an hour, and so is every machine before the timer first reads stats.
 - Credits, snapshot storage and the controller's own runs are outside the budget. `t3modal status` shows the controller's cost as a separate estimate.
 - At 80%, the laptop service shows a notification once a month.
 - At 100%, the controller refuses new wakes with `budget_exceeded`. That covers wakes from the laptop, due wakes and the wake half of a rollover. Running machines finish their work and sleep as usual. A machine refused a due wake stays asleep, and the laptop shows a notification.
@@ -679,7 +690,7 @@ A fresh boot from a checkpoint restores the database from the backup. Checkpoint
 
 ### 9.8 Delete
 
-If an agent is working, `t3modal delete` refuses unless given `--anyway`. Then it calls `DELETE /machines/{id}`, removes the machine's capture and Keychain items, and keeps its port retired so T3 Code never reaches a different machine at an old address. Spending from deleted machines stays in the month's totals.
+If an agent is working, `t3modal delete` refuses unless given `--anyway`. Then it calls `DELETE /machines/{id}`, removes the machine's capture and Keychain items, and keeps its port retired so T3 Code never reaches a different machine at an old address. Spending from deleted machines stays in the month's totals, from the record the delete leaves (§6.2).
 
 ### 9.9 Polling
 

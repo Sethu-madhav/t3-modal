@@ -290,6 +290,10 @@ def create_api(
             return JSONResponse({"error": "not_found"}, status_code=404)
         return {}
 
+    @api.get("/usage")
+    def usage(since: int | None = None):
+        return controller.usage(since_ms=None if since is None else since * 1000)
+
     @api.get("/credentials")
     def list_credentials():
         return {"credentials": controller.credentials()}
