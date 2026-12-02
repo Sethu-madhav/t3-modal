@@ -341,7 +341,7 @@ A second file, `/state/budget.json`, holds `{monthlyUsd, warnedAt, blockedAt}`.
 Rules:
 - Every read first calls `volume.reload()`. Every write goes to a temporary file, is renamed into place, and is followed by `volume.commit()`.
 - A per-machine lease serializes operations. The lease is a `modal.Dict` key `lock:<id>` with a 2-minute expiry that the holder renews. If leasing fails, sandbox names still prevent two copies of a machine.
-- A machine is `stopping` while a sleep's snapshot runs, and stays `running` with `checkpointingSince` set while a checkpoint's snapshot runs. A sleep, wake, checkpoint, terminate or delete on a machine that is `starting`, `stopping` or checkpointing gets 409 `busy`. A `stoppingSince` or `checkpointingSince` older than 20 minutes means its worker died, and the next operation treats the machine as `running`. Until the lease exists, this check only holds within one container.
+- A machine is `stopping` while a sleep's snapshot runs, and stays `running` with `checkpointingSince` set while a checkpoint's snapshot runs. A sleep, wake, checkpoint, terminate or delete on a machine that is `starting`, `stopping` or checkpointing gets 409 `busy`. The one exception is a wake during a checkpoint, which answers 200 with the connect URLs and tokens, because a checkpoint doesn't change them. A `stoppingSince` or `checkpointingSince` older than 20 minutes means its worker died, and the next operation treats the machine as `running`. Until the lease exists, this check only holds within one container.
 - The laptop keeps a copy of each machine's image records. If a state file is lost, `POST /machines/{id}/import` rebuilds it.
 - `runs` and `costByDay` older than two months are pruned.
 
@@ -358,15 +358,15 @@ Authentication:
 | `GET /version` | laptop | Controller revision and Modal SDK version |
 | `POST /machines` `{name, size, t3Version}` | laptop | Registers the machine, builds or reuses the base image (§7.1), and wakes it. Returns `{id, opId, machineSecret}`. No other answer carries the secret |
 | `POST /machines/{id}/wake` `{force}` | laptop, timer | If running, answers 200 with the connect URLs and tokens. If stopped, checks the budget (§6.5), starts a sandbox (§9.2) and answers 202 `{opId}` |
-| `POST /machines/{id}/checkpoint` | laptop, timer | Disk snapshot without ending the sandbox (§9.7) |
+| `POST /machines/{id}/checkpoint` | laptop, timer | Disk snapshot without ending the sandbox (§9.7). Answers 202 `{opId}`. A machine that isn't running gets 409 `not_running` |
 | `POST /machines/{id}/sleep` `{sandboxId, sequence, mode, wakeAfter}` | daemon | Snapshots and ends the sandbox (§9.3). Answers 202 `{opId}`. A `sandboxId` that isn't the machine's current one gets 409 `stale_sandbox` |
 | `POST /machines/{id}/heartbeat` `{sandboxId, nextDueAt, keepAwakeUntil}` | daemon, every 60 s | Liveness for cleanup and schedule data for the timer |
 | `GET /machines` | laptop | Every machine's power state, sandbox id, connect URLs and tokens, `stoppedAt`, `lastSleep`, `pendingSize` and image count |
 | `GET /machines/{id}` | laptop | The same for one machine |
 | `POST /machines/{id}/endpoints` | laptop | Makes fresh connect tokens for the running sandbox and returns its URLs and tokens. The laptop calls it after a 401 from Modal |
 | `POST /machines/{id}/resize` `{size}` | laptop | Sets `pendingSize` |
-| `POST /machines/{id}/terminate` | laptop | Ends the sandbox without a snapshot, for "delete anyway" or a stuck sandbox. Keeps the images. Answers 200 when done |
-| `DELETE /machines/{id}` | laptop | Ends the sandbox and deletes its images, failed images, memory snapshot and state. Answers 200 when done |
+| `POST /machines/{id}/terminate` | laptop | Ends the sandbox without a snapshot, for "delete anyway" or a stuck sandbox. Keeps the images. Answers 200 when done, and 200 with nothing changed for a stopped machine. If the sandbox won't end, answers 502 `terminate_failed` and changes nothing |
+| `DELETE /machines/{id}` | laptop | Ends the sandbox and deletes its images, failed images, memory snapshot and state. Answers 200 when done. If the sandbox won't end, answers 502 `delete_failed` and deletes nothing. An image that fails to delete is logged and skipped, so an image that is already gone can't block a delete |
 | `POST /machines/{id}/import` `{images}` | laptop | Rebuilds a lost state file from the laptop's copy of the image records |
 | `GET /usage?since=<unix>` | laptop | Dollars per machine from `costByDay`, plus an estimate for hours the stats don't cover yet. Includes machines deleted this month |
 | `GET /budget`, `PUT /budget` `{monthlyUsd}` | laptop | Reads or sets the monthly budget |
