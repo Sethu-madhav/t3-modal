@@ -366,7 +366,7 @@ Authentication:
 | `POST /machines/{id}/endpoints` | laptop | Makes fresh connect tokens for the running sandbox and returns its URLs and tokens. The laptop calls it after a 401 from Modal |
 | `POST /machines/{id}/resize` `{size}` | laptop | Sets `pendingSize` |
 | `POST /machines/{id}/terminate` | laptop | Ends the sandbox without a snapshot, for "delete anyway" or a stuck sandbox. Keeps the images. Answers 200 when done, and 200 with nothing changed for a stopped machine. If the sandbox won't end, answers 502 `terminate_failed` and changes nothing |
-| `DELETE /machines/{id}` | laptop | Ends the sandbox and deletes its images, failed images, memory snapshot and state. Answers 200 when done. If the sandbox won't end, answers 502 `delete_failed` and deletes nothing. An image that fails to delete is logged and skipped, so an image that is already gone can't block a delete |
+| `DELETE /machines/{id}` | laptop | Ends the sandbox and deletes its images, failed images, memory snapshot and state. Answers 200 when done. It deletes the state before the images. If the sandbox won't end or the state won't go, answers 502 `delete_failed` and deletes no image. An image that fails to delete is logged and skipped, so an image that is already gone can't block a delete |
 | `POST /machines/{id}/import` `{images}` | laptop | Rebuilds a lost state file from the laptop's copy of the image records |
 | `GET /usage?since=<unix>` | laptop | Dollars per machine from `costByDay`, plus an estimate for hours the stats don't cover yet. Includes machines deleted this month |
 | `GET /budget`, `PUT /budget` `{monthlyUsd}` | laptop | Reads or sets the monthly budget |
@@ -398,7 +398,7 @@ Authentication:
 | Failure | What happens |
 |---|---|
 | The disk snapshot fails | The controller doesn't end the sandbox. The operation fails. The daemon restarts T3, returns to active and tries again after the next idle period. After 3 failures in a row, the laptop shows a notification |
-| Writing the state file fails after a snapshot | The controller doesn't end the sandbox. The image id and the error go into the operation's result and the log. Nothing else records the image, so its storage leaks. Snapshot storage is outside the budget |
+| Writing the state file fails after a snapshot | The controller doesn't end the sandbox, and tries to return the machine to `running`. The image id and the error go into the operation's result and the log. Nothing else records the image, so its storage leaks. Snapshot storage is outside the budget |
 | Ending the sandbox fails after the snapshot and state write | The state already marks the machine `stopped`, so Cleanup ends the sandbox within a minute (§6.4). If someone uses the machine meanwhile, the daemon sees the sleep didn't finish after 5 minutes, restarts T3 and returns to active. The next sleep saves a newer snapshot |
 | The controller crashes during an operation | The lease expires after 2 minutes. The daemon times out on the operation and returns to active |
 | The controller is unreachable during a sleep | The daemon stays up and retries with backoff. Cost continues. If the sandbox nears its 24-hour limit while the controller is still unreachable, the daemon writes the database backup, and the laptop shows a notification if it can reach the daemon. Nothing can save the disk without the controller, so this one case can lose data. It needs Modal's own API to be down for hours |
