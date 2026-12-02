@@ -6,7 +6,7 @@ import traceback
 from collections.abc import Callable, MutableMapping
 from typing import Any, Protocol
 
-from .machines import Endpoint, IllegalTransition, Machine, heartbeat, new_machine, start_failed, started
+from .machines import Endpoint, IllegalTransition, Image, Machine, heartbeat, new_machine, sleep_failed, slept, start_failed, started, stopping, waking, without_dead_marks
 from .signing import machine_secret
 from .sizes import Resources, resources
 from .store import StateStore
@@ -15,6 +15,7 @@ SANDBOX_TAG = "t3modal"  # the tag key on every sandbox, with the machine id as 
 SANDBOX_TIMEOUT_S = 24 * 3600
 T3_PORT = 3773
 DAEMON_PORT = 3774
+BOOT_LIMIT_S = 60  # a wake whose daemon hasn't answered by then failed to boot (§6.6)
 
 
 # A release such as 0.1.10, or a prerelease such as 0.1.11-nightly.20261118.4. The version reaches a
@@ -24,6 +25,10 @@ _T3_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*
 
 
 class InvalidT3Version(ValueError):
+    pass
+
+
+class BootFailed(Exception):
     pass
 
 
@@ -73,13 +78,24 @@ def credential_keys(kind: str) -> dict[str, re.Pattern[str]]:
 class Cloud(Protocol):
     """The Modal calls the controller makes. ModalCloud in app.py is the real one."""
 
-    def create_sandbox(self, *, t3_version: str, args: dict[str, Any], env: dict[str, str], credentials: list[str]) -> str:
-        """env reaches the sandbox in an ephemeral Secret, never in the image or a command line.
+    def create_sandbox(
+        self, *, t3_version: str, image_id: str | None, args: dict[str, Any], env: dict[str, str], credentials: list[str]
+    ) -> str:
+        """Boots image_id, or the base image for t3_version if it is None. env reaches the sandbox in
+        an ephemeral Secret, never in the image or a command line.
         credentials names the kinds whose Secrets the sandbox also gets. If a sandbox named
         args["name"] is running, returns its id and creates nothing (§6.6)."""
         ...
     def connect(self, sandbox_id: str, port: int) -> Endpoint: ...
     def terminate(self, sandbox_id: str) -> None: ...
+    def wait_for_daemon(self, sandbox_id: str, daemon: Endpoint, machine_secret: str) -> bool:
+        """Calls the daemon's GET /status through its connect URL until it answers 200. False if the
+        sandbox exits first, or BOOT_LIMIT_S pass."""
+        ...
+    def snapshot(self, sandbox_id: str) -> str:
+        """Saves the sandbox's whole disk as an image that never expires, and returns its id (§4.1)."""
+        ...
+    def delete_image(self, image_id: str) -> None: ...
     def put_credential(self, kind: str, values: dict[str, str]) -> None:
         """Creates or replaces the Secret t3modal-<kind> with exactly these values."""
         ...
@@ -150,8 +166,82 @@ class Controller:
         self.ops[op_id] = {"id": op_id, "kind": "create", "machineId": m.id, "status": "running", "error": None}
         return m.id, op_id
 
+    def begin_wake(self, machine_id: str) -> str | None:
+        """Marks a stopped machine starting and records an operation to wake it. None if the machine
+        doesn't exist."""
+        now_ms = self.clock_ms()
+        if self.store.update(machine_id, lambda m: waking(m, now_ms=now_ms)) is None:
+            return None
+        op_id = self.new_id("op")
+        self.ops[op_id] = {"id": op_id, "kind": "wake", "machineId": machine_id, "status": "running", "error": None}
+        return op_id
+
+    def begin_sleep(self, machine_id: str, *, sandbox_id: str) -> str | None:
+        """Marks the machine stopping and records an operation to sleep it. None if the machine
+        doesn't exist. Raises StaleSandbox unless sandbox_id is its current sandbox."""
+        now_ms = self.clock_ms()
+        if self.store.update(machine_id, lambda m: stopping(m, sandbox_id=sandbox_id, now_ms=now_ms)) is None:
+            return None
+        op_id = self.new_id("op")
+        self.ops[op_id] = {"id": op_id, "kind": "sleep", "machineId": machine_id, "status": "running", "error": None}
+        return op_id
+
     def perform(self, op_id: str) -> None:
-        """Runs an operation to its end. On Modal this runs in its own function call, past the web timeout.
+        if self.ops[op_id]["kind"] == "sleep":
+            self._sleep(op_id)
+        else:
+            self._start(op_id)
+
+    def _sleep(self, op_id: str) -> None:
+        """Saves the disk, records the image, then ends the sandbox (§9.3)."""
+        op = self.ops[op_id]
+        m = self.store.get(op["machineId"])
+        if m is None or m.power != "stopping" or m.sandbox_id is None:
+            # Modal ran this call again after an earlier run finished.
+            self._report_sleep_end(op_id, m)
+            return
+        try:
+            image = Image(self.cloud.snapshot(m.sandbox_id), "sleep", self.clock_ms())
+        except Exception as e:
+            # Nothing was saved, so the sandbox keeps running (§6.6).
+            self._fail_sleep(op_id, f"{type(e).__name__}: {e}")
+            return
+        before: Machine | None = None
+
+        def sleep(current: Machine) -> Machine:
+            nonlocal before
+            before = current
+            return slept(current, image=image, now_ms=image.taken_at)
+
+        try:
+            after = self.store.update(m.id, sleep)
+            if after is None:
+                raise RuntimeError(f"machine {m.id} no longer exists")
+        except Exception as e:
+            # Without the state, a wake can't find the image, so the sandbox keeps running. Nothing
+            # else records the image, so its storage leaks (§6.6).
+            traceback.print_exc()
+            print(f"sleep {op_id}: image {image.id} is not in machine {m.id}'s state")
+            self.ops[op_id] = {**op, "status": "failed", "error": f"{type(e).__name__}: {e}", "imageId": image.id}
+            return
+        assert before is not None
+        for old in [image, *before.images]:
+            if old not in after.images:
+                self._delete_image(old.id)
+        # The machine is stopped and names no sandbox, so if this fails, Cleanup ends it (§6.4).
+        self._end_unless_current(m.sandbox_id, None)
+        self.ops[op_id] = {**op, "status": "done"}
+
+    def _delete_image(self, image_id: str) -> None:
+        """Deletes an image the state no longer names. A failure only leaks its storage."""
+        try:
+            self.cloud.delete_image(image_id)
+        except Exception:
+            traceback.print_exc()
+
+    def _start(self, op_id: str) -> None:
+        """Starts a sandbox for a create or a wake, from the newest image or, with none, the base image.
+        On Modal this runs in its own function call, past the web timeout.
 
         Modal can run the call again after a worker is lost, so a machine that is no longer starting
         means an earlier run finished, and this one only reports how it ended.
@@ -165,20 +255,37 @@ class Controller:
         sandbox_id = None
         try:
             res = resources(m.size)
-            sandbox_id = self.cloud.create_sandbox(
-                t3_version=m.t3_version,
-                args=sandbox_args(m, res),
-                env=self.sandbox_env(m.id),
-                credentials=sorted(self.cloud.credentials()),
-            )
-            endpoints = {"t3": self.cloud.connect(sandbox_id, T3_PORT), "daemon": self.cloud.connect(sandbox_id, DAEMON_PORT)}
+            credentials = sorted(self.cloud.credentials())
+            # Newest first. A wake never falls back to the base image, which would hide that the
+            # machine's files are missing (§6.6).
+            candidates: list[Image | None] = list(m.images) or [None]
+            for tried, image in enumerate(candidates):
+                try:
+                    sandbox_id = self.cloud.create_sandbox(
+                        t3_version=m.t3_version,
+                        image_id=None if image is None else image.id,
+                        args=sandbox_args(m, res),
+                        env=self.sandbox_env(m.id),
+                        credentials=credentials,
+                    )
+                    endpoints = {"t3": self.cloud.connect(sandbox_id, T3_PORT), "daemon": self.cloud.connect(sandbox_id, DAEMON_PORT)}
+                    if op["kind"] == "wake" and not self.cloud.wait_for_daemon(sandbox_id, endpoints["daemon"], self.machine_secret(m.id)):
+                        raise BootFailed(f"the daemon didn't answer within {BOOT_LIMIT_S} s")
+                    break
+                except Exception:
+                    if tried == len(candidates) - 1:
+                        raise
+                    traceback.print_exc()
+                    self._end_unless_current(sandbox_id, None)
+                    sandbox_id = None
+            failed = tuple(i for i in candidates[:tried] if i is not None)
             now_ms = self.clock_ms()
             seen: Machine | None = None
 
             def start(current: Machine) -> Machine:
                 nonlocal seen
                 seen = current
-                return started(current, sandbox_id=sandbox_id, endpoints=endpoints, resources=res, now_ms=now_ms)
+                return started(current, sandbox_id=sandbox_id, endpoints=endpoints, resources=res, now_ms=now_ms, failed=failed)
 
             # The machine is read again here, because creating the sandbox takes many seconds and a
             # second run of this operation may have started the machine in that time.
@@ -194,6 +301,15 @@ class Controller:
             self.ops[op_id] = {**op, "status": "done"}
         except Exception as e:
             self.fail(op_id, f"{type(e).__name__}: {e}", sandbox_id=sandbox_id)
+
+    def _report_sleep_end(self, op_id: str, m: Machine | None) -> None:
+        """Ends a sleep operation whose machine has already left stopping. It is done if the machine is
+        stopped, and failed otherwise."""
+        op = self.ops[op_id]
+        if m is not None and m.power == "stopped":
+            self.ops[op_id] = {**op, "status": "done"}
+        else:
+            self.ops[op_id] = {**op, "status": "failed", "error": f"machine is {m.power}" if m else "machine no longer exists"}
 
     def _report_end(self, op_id: str, m: Machine | None) -> None:
         """Ends an operation whose machine has already left starting. It is done if the machine is
@@ -215,7 +331,25 @@ class Controller:
             traceback.print_exc()
 
     def fail(self, op_id: str, error: str, *, sandbox_id: str | None = None) -> None:
-        """Ends a create operation as failed, stops its machine and ends the sandbox this run started.
+        if self.ops[op_id]["kind"] == "sleep":
+            self._fail_sleep(op_id, error)
+        else:
+            self._fail_start(op_id, error, sandbox_id=sandbox_id)
+
+    def _fail_sleep(self, op_id: str, error: str) -> None:
+        """Ends a sleep that saved nothing as failed, and returns its machine to running."""
+        op = self.ops[op_id]
+        try:
+            self.store.update(op["machineId"], sleep_failed)
+        except IllegalTransition:
+            self._report_sleep_end(op_id, self.store.get(op["machineId"]))
+            return
+        except Exception:
+            traceback.print_exc()
+        self.ops[op_id] = {**op, "status": "failed", "error": error}
+
+    def _fail_start(self, op_id: str, error: str, *, sandbox_id: str | None = None) -> None:
+        """Ends a create or wake operation as failed, stops its machine and ends the sandbox this run started.
         If another run of the operation already ended it, reports that run's end instead. The
         operation ends even if the state file can't be read or written, so nobody polls it forever."""
         op = self.ops[op_id]
@@ -270,4 +404,5 @@ class Controller:
         return self.ops.get(op_id)
 
     def machine(self, machine_id: str) -> Machine | None:
-        return self.store.get(machine_id)
+        m = self.store.get(machine_id)
+        return None if m is None else without_dead_marks(m, now_ms=self.clock_ms())

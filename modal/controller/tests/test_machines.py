@@ -5,6 +5,7 @@ import pytest
 from t3modal_controller.machines import (
     Endpoint,
     IllegalTransition,
+    Image,
     Machine,
     StaleSandbox,
     heartbeat,
@@ -100,4 +101,21 @@ def test_the_state_file_round_trips_through_json_with_the_plans_field_names():
     assert doc["sandboxId"] == "sb-1"
     assert doc["endpoints"]["t3"] == {"url": "https://t3.example", "token": "tok-t3"}
     assert (doc["lastHeartbeatAt"], doc["nextDueAt"], doc["keepAwakeUntil"]) == (8_000, 90_000, 60_000)
+    assert Machine.from_json(doc) == m
+
+
+def test_a_sleeping_machines_images_round_trip_as_records_with_the_plans_field_names():
+    m = Machine(
+        id="m_1", name="dev", size="default", t3_version="0.1.10", power="stopping", stopping_since=7_000,
+        images=[Image(id="im-2", kind="checkpoint", taken_at=6_000), Image(id="im-1", kind="sleep", taken_at=5_000)],
+    )
+
+    doc = m.to_json()
+
+    assert doc["power"] == "stopping"
+    assert doc["stoppingSince"] == 7_000
+    assert doc["images"] == [
+        {"id": "im-2", "kind": "checkpoint", "takenAt": 6_000},
+        {"id": "im-1", "kind": "sleep", "takenAt": 5_000},
+    ]
     assert Machine.from_json(doc) == m
