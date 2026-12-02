@@ -331,7 +331,7 @@ One file per machine, `/state/machines/<machineId>.json`:
   "nextDueAt": null,               // ms since epoch: next automation, held webhook or limit reset
   "lastHeartbeatAt": 0, "keepAwakeUntil": 0, // ms since epoch, from the daemon's last heartbeat
   "credentialMode": {"github": "all", "claude": "all"},
-  "wakeLog": [0, 0],               // recent wake times, for rate limits
+  "wakeLog": [0, 0],               // the timer's 2 most recent due wakes, newest first, for the 15-minute limit
   "runs": [{"sandboxId": "sb-…", "start": 0, "end": 0, "cpuLimit": 4, "memLimitGiB": 8}],
   "costByDay": {"2026-11-18": 0.21} // from per-tag stats (§6.4)
 }
@@ -382,12 +382,14 @@ Authentication:
 
 ### 6.4 The timer: `@app.function(schedule=modal.Period(minutes=1))`
 
-1. **Due wakes.** A sleeping machine with `nextDueAt` at most 2 minutes away, and later than its `stoppedAt`, gets a wake. At most one due wake per machine every 15 minutes (§15.2). Due wakes obey the budget (§6.5).
+1. **Due wakes.** A sleeping machine with `nextDueAt` at most 2 minutes away, and later than its `stoppedAt`, gets a wake. At most one due wake per machine every 15 minutes (§15.2). Under the machine's lease, the timer checks again that the work is still due, checks the limit and writes `wakeLog`, so a machine that changed since the timer read it, or 2 overlapping timer runs, can't cause an extra wake. Wakes from the laptop don't count toward the limit, and neither does a due wake whose operation couldn't start. A wake that fails to boot keeps the machine's `stoppedAt` from its sleep, so the timer tries again every 15 minutes while the work is at most 1 hour overdue. That is 5 tries at most. A wake that fails for one machine is logged, and the run goes on to the next. Due wakes obey the budget (§6.5).
 2. **Rollovers.** A running sandbox older than 23 hours 30 minutes, with no sleep in progress, gets a call to the daemon's `/rollover` (§9.6).
 3. **Checkpoints.** A machine busy for more than 2 hours since its last snapshot gets a checkpoint (§9.7).
 4. **Cleanup.** `Sandbox.list(app_id, tags={"t3modal": ...})` is compared with the state files. A running sandbox that no state file names as current is ended, unless its machine is `starting`, because a create or wake saves the sandbox id only after the sandbox starts. These come from interrupted creates. Item 5 fails an operation stuck in `starting`, which stops its machine, so Cleanup ends that sandbox the next minute. A sandbox with no heartbeat for 15 minutes is only logged, because its daemon may be stuck while an agent works. The 24-hour timeout bounds its cost. A sandbox whose end failed after a sleep is ended here too, because the sleep already marked its machine `stopped`.
 5. **Stuck operations.** `run_op` has a 15-minute timeout. A worker that hits it, or is killed, never records how its operation ended, so the operation stays `running` and the machine stays `starting`. Each operation records `startedAt`, and the timer fails an operation still running 20 minutes after it started. Cleanup then ends its sandbox, if it has one (item 4).
 6. **Costs.** Once an hour, `app.sandboxes.stats(since, group_by_tags=["t3modal"])` for the hours since the last run, added to each machine's `costByDay`. One call covers at most 7 days, so the controller never falls behind by more than that. The stats ignore credits.
+
+The test deploy, `t3modal-controller-it`, has no schedule. A schedule there would run the timer during the other real-Modal tests, at times they don't control, and would take one of Starter's 5 crons while deployed. The real-Modal tests call the timer directly.
 
 ### 6.5 Budget
 
