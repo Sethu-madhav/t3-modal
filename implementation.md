@@ -301,7 +301,7 @@ This needs a T3 token with terminal write access. Phase 2 finds the scope name. 
   - The Secret `t3modal-admin`, holding `ADMIN_TOKEN`, 32 random bytes. The laptop keeps a copy in the Keychain.
   - The Secret `t3modal-hmac`, holding the key the controller derives machine secrets from (§6.7).
   - The Volume `t3modal-state`, version 2.
-  - The Dicts `t3modal-ops`, for long operations, and `t3modal-nonces`, for signed requests (§6.7). The controller creates both on first use.
+  - The Dicts `t3modal-ops`, for long operations, `t3modal-nonces`, for signed requests (§6.7), and `t3modal-leases`, for state writes (§6.2). The controller creates them on first use.
 - The HTTPS API is one FastAPI app served with `@modal.asgi_app()`, with `scaledown_window` around 300 seconds and `@modal.concurrent(max_inputs=20)`. `min_containers=0` keeps the idle cost at zero. The first request after a deploy, which meets a cold container with FastAPI and the Modal client loaded, took 2.6 s to 6.7 s in 4 of 5 runs in #7 and #8, and 17.9 s in the fifth. A warm request took 0.2 to 0.3 s (§18).
 - The timer is one of the 5 deployed crons Starter allows.
 
@@ -316,6 +316,7 @@ One file per machine, `/state/machines/<machineId>.json`:
   "pendingSize": null,             // applied at the next wake
   "power": "stopped",              // starting, running, stopping or stopped
   "stoppingSince": null, "checkpointingSince": null, // ms since epoch, set while a sleep or checkpoint snapshot runs
+  "startOpId": null,               // the create or wake operation, while starting. A second wake joins it
   "images": [                      // newest first. [] means the base image
     {"id": "im-new", "kind": "checkpoint", "takenAt": 0, "hasDbBackup": true},
     {"id": "im-prev", "kind": "sleep", "takenAt": 0, "hasDbBackup": false}
@@ -340,8 +341,11 @@ A second file, `/state/budget.json`, holds `{monthlyUsd, warnedAt, blockedAt}`.
 
 Rules:
 - Every read first calls `volume.reload()`. Every write goes to a temporary file, is renamed into place, and is followed by `volume.commit()`.
-- A per-machine lease serializes operations. The lease is a `modal.Dict` key `lock:<id>` with a 2-minute expiry that the holder renews. If leasing fails, sandbox names still prevent two copies of a machine.
-- A machine is `stopping` while a sleep's snapshot runs, and stays `running` with `checkpointingSince` set while a checkpoint's snapshot runs. A sleep, wake, checkpoint, terminate or delete on a machine that is `starting`, `stopping` or checkpointing gets 409 `busy`. The one exception is a wake during a checkpoint, which answers 200 with the connect URLs and tokens, because a checkpoint doesn't change them. A `stoppingSince` or `checkpointingSince` older than 20 minutes means its worker died, and the next operation treats the machine as `running`. Until the lease exists, this check only holds within one container.
+- A per-machine lease guards every state write, from the API, `run_op` and the timer. The lease is the key `lock:<id>` in the Dict `t3modal-leases`, holding `{owner, at}`. A writer adds it with `put(skip_if_exists=True)`, reads, writes and commits, then removes it if the owner is still its own. A write holds it for about 1 second.
+- A writer that finds the lease held retries every 100 ms for up to 30 seconds. Then the API answers 503 `state_locked` with `Retry-After: 2`, and a write in `run_op` counts as a failed state write (§6.6).
+- A lease expires 2 minutes after `at`. The Dict has no compare-and-swap, so a writer takes over an expired lease only if it is first to add the key `takeover:<id>:<old owner>`. A holder that stalls for more than 2 minutes can still overlap with the writer that took over.
+- Operations are ordered by the power marks below, not by the lease. The lease makes each mark's check and write one step across containers. If leasing fails, sandbox names still prevent two copies of a machine.
+- A machine is `stopping` while a sleep's snapshot runs, and stays `running` with `checkpointingSince` set while a checkpoint's snapshot runs. Terminate and delete mark the machine `stopping` before they end the sandbox. A sleep, wake, checkpoint, terminate or delete on a machine that is `starting`, `stopping` or checkpointing gets 409 `busy`. There are 2 exceptions. A wake during a checkpoint answers 200 with the connect URLs and tokens, because a checkpoint doesn't change them. A wake of a `starting` machine answers 202 with its `startOpId`, so both callers poll the same operation. A `stoppingSince` or `checkpointingSince` older than 20 minutes means its worker died, and the next operation treats the machine as `running`.
 - The laptop keeps a copy of each machine's image records. If a state file is lost, `POST /machines/{id}/import` rebuilds it.
 - `runs` and `costByDay` older than two months are pruned.
 
@@ -357,16 +361,16 @@ Authentication:
 |---|---|---|
 | `GET /version` | laptop | Controller revision and Modal SDK version |
 | `POST /machines` `{name, size, t3Version}` | laptop | Registers the machine, builds or reuses the base image (§7.1), and wakes it. Returns `{id, opId, machineSecret}`. No other answer carries the secret |
-| `POST /machines/{id}/wake` `{force}` | laptop, timer | If running, answers 200 with the connect URLs and tokens. If stopped, checks the budget (§6.5), starts a sandbox (§9.2) and answers 202 `{opId}` |
+| `POST /machines/{id}/wake` `{force}` | laptop, timer | If running, answers 200 with the connect URLs and tokens. If starting, answers 202 with the running create's or wake's `opId`. If stopped, checks the budget (§6.5), starts a sandbox (§9.2) and answers 202 `{opId}` |
 | `POST /machines/{id}/checkpoint` | laptop, timer | Disk snapshot without ending the sandbox (§9.7). Answers 202 `{opId}`. A machine that isn't running gets 409 `not_running` |
 | `POST /machines/{id}/sleep` `{sandboxId, sequence, mode, wakeAfter}` | daemon | Snapshots and ends the sandbox (§9.3). Answers 202 `{opId}`. A `sandboxId` that isn't the machine's current one gets 409 `stale_sandbox` |
 | `POST /machines/{id}/heartbeat` `{sandboxId, nextDueAt, keepAwakeUntil}` | daemon, every 60 s | Liveness for cleanup and schedule data for the timer |
 | `GET /machines` | laptop | Every machine's power state, sandbox id, connect URLs and tokens, `stoppedAt`, `lastSleep`, `pendingSize` and image count |
 | `GET /machines/{id}` | laptop | The same for one machine |
-| `POST /machines/{id}/endpoints` | laptop | Makes fresh connect tokens for the running sandbox and returns its URLs and tokens. The laptop calls it after a 401 from Modal |
+| `POST /machines/{id}/endpoints` | laptop | Makes fresh connect tokens for the running sandbox, stores them and answers 200 with the machine. The old tokens keep working. The laptop calls it after a 401 from Modal. A stopped machine gets 409 `not_running`, and a `starting` or `stopping` one gets 409 `busy` |
 | `POST /machines/{id}/resize` `{size}` | laptop | Sets `pendingSize` |
-| `POST /machines/{id}/terminate` | laptop | Ends the sandbox without a snapshot, for "delete anyway" or a stuck sandbox. Keeps the images. Answers 200 when done, and 200 with nothing changed for a stopped machine. If the sandbox won't end, answers 502 `terminate_failed` and changes nothing |
-| `DELETE /machines/{id}` | laptop | Ends the sandbox and deletes its images, failed images, memory snapshot and state. Answers 200 when done. It deletes the state before the images. If the sandbox won't end or the state won't go, answers 502 `delete_failed` and deletes no image. An image that fails to delete is logged and skipped, so an image that is already gone can't block a delete |
+| `POST /machines/{id}/terminate` | laptop | Ends the sandbox without a snapshot, for "delete anyway" or a stuck sandbox. Keeps the images. Marks the machine `stopping`, ends the sandbox, then marks it `stopped`. Answers 200 when done, and 200 with nothing changed for a stopped machine. If the sandbox won't end, returns the machine to `running` and answers 502 `terminate_failed` |
+| `DELETE /machines/{id}` | laptop | Marks the machine `stopping`, ends the sandbox, and deletes its images, failed images, memory snapshot and state. Answers 200 when done. It deletes the state before the images. If the sandbox won't end, returns the machine to `running`. If the sandbox won't end or the state won't go, answers 502 `delete_failed` and deletes no image. An image that fails to delete is logged and skipped, so an image that is already gone can't block a delete |
 | `POST /machines/{id}/import` `{images}` | laptop | Rebuilds a lost state file from the laptop's copy of the image records |
 | `GET /usage?since=<unix>` | laptop | Dollars per machine from `costByDay`, plus an estimate for hours the stats don't cover yet. Includes machines deleted this month |
 | `GET /budget`, `PUT /budget` `{monthlyUsd}` | laptop | Reads or sets the monthly budget |
@@ -400,14 +404,14 @@ Authentication:
 | The disk snapshot fails | The controller doesn't end the sandbox. The operation fails. The daemon restarts T3, returns to active and tries again after the next idle period. After 3 failures in a row, the laptop shows a notification |
 | Writing the state file fails after a snapshot | The controller doesn't end the sandbox, and tries to return the machine to `running`. The image id and the error go into the operation's result and the log. Nothing else records the image, so its storage leaks. Snapshot storage is outside the budget |
 | Ending the sandbox fails after the snapshot and state write | The state already marks the machine `stopped`, so Cleanup ends the sandbox within a minute (§6.4). If someone uses the machine meanwhile, the daemon sees the sleep didn't finish after 5 minutes, restarts T3 and returns to active. The next sleep saves a newer snapshot |
-| The controller crashes during an operation | The lease expires after 2 minutes. The daemon times out on the operation and returns to active |
+| The controller crashes during an operation | A crash during a state write leaves the lease held until it expires 2 minutes later. A crash between writes leaves the machine's mark, which expires after 20 minutes (§6.2). The daemon times out on the operation and returns to active |
 | The controller is unreachable during a sleep | The daemon stays up and retries with backoff. Cost continues. If the sandbox nears its 24-hour limit while the controller is still unreachable, the daemon writes the database backup, and the laptop shows a notification if it can reach the daemon. Nothing can save the disk without the controller, so this one case can lose data. It needs Modal's own API to be down for hours |
 | A wake fails from `images[0]` | A wake fails if creating the sandbox or its connect tokens raises, or if the daemon's `/status` doesn't answer through its connect URL within 60 seconds. The controller ends that sandbox and retries from `images[1]`. If that boots, the failed image moves to `failedImages` and the wake sets `restoredFromPrevious`, and the laptop shows a notification. Moving the image keeps a sleep after the fallback from pruning the good one |
 | Every image fails to boot | The wake fails and the machine stays `stopped` with the error and its images unchanged, so a later wake tries them again. The controller never falls back to the base image, which would hide that the files are missing |
 | A sleep's or checkpoint's worker dies | The machine keeps its `stopping` or checkpointing mark for 20 minutes, then the next operation treats it as `running` (§6.2). Cleanup ends any sandbox left behind |
 | A wake finds a sandbox with the same name running | The controller adopts it, makes fresh connect tokens and returns its URLs and tokens |
 | A create's worker is lost after `Sandbox.create`, and Modal runs the create again | The sandbox name is taken, so the create adopts the running sandbox. The operation ends done with one sandbox |
-| A laptop wake and a timer wake race | The lease orders them. The second finds the machine running |
+| A laptop wake and a timer wake race | The lease makes the first wake's `starting` mark one step. The second wake finds the machine `starting` and joins its operation, or finds it running and gets its URLs |
 | A memory snapshot or restore fails | The controller falls back to a disk sleep, or to a fresh boot from `images[0]`. After 3 failures in a row, the laptop shows a notification |
 | A VM sandbox can't start | The wake fails with a clear error. There is no fallback to the default runtime (ADR 0004) |
 
@@ -425,7 +429,7 @@ The sandbox gets `T3MODAL_MACHINE_ID`, `T3MODAL_MACHINE_SECRET` and `T3MODAL_CON
 
 A machine secret allows actions on that machine only: sleep, heartbeat and reading its own operations. It can't wake machines, read credentials, change the budget or delete anything. The controller lists the routes a machine secret may call and answers 403 on every other route, so a new route stays closed to machines unless it is added to that list.
 
-A heartbeat answers 409 `stale_sandbox` unless the machine is running in the sandbox the heartbeat names. The daemon can start before the create operation records the sandbox as running, so its first heartbeat may get 409. The daemon treats 409 as "try again at the next heartbeat" and doesn't shut down. The api updates a state file under a lock, so two requests in one container can't overwrite each other. Writes from different containers, such as a heartbeat and a sleep operation, wait for the per-machine lease (§6.4).
+A heartbeat answers 409 `stale_sandbox` unless the machine is running in the sandbox the heartbeat names. The daemon can start before the create operation records the sandbox as running, so its first heartbeat may get 409. The daemon treats 409 as "try again at the next heartbeat" and doesn't shut down. Every state write takes the per-machine lease, so writes from different containers, such as a heartbeat and a sleep operation, can't overwrite each other (§6.2).
 
 ---
 
@@ -595,7 +599,7 @@ Power states: `unknown`, `starting`, `running`, `standby`, `stopping`, `stopped`
 ### 9.2 Wake
 
 1. `POST /machines/{id}/wake`, then wait for the operation. The controller:
-   - takes the lease and checks the budget;
+   - marks the machine `starting` under the lease and checks the budget;
    - does a memory restore if valid (§4.4), or else starts a sandbox from `images[0]`, falling back to `images[1]` (§6.6);
    - starts it with `name="m-<id>"`, `runtime="vm"`, `_experimental_enable_snapshot=True`, the size's `(request, limit)` pairs, `timeout=24h` and the entrypoint `init.sh`, with no `encrypted_ports`;
    - attaches the machine's ephemeral Secret and each `t3modal-<kind>` Secret that exists;
