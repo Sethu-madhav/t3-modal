@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, renameSync } from "node:fs";
 import { after as afterAll, test } from "node:test";
 import { cleanUp, fakeDatabase, idleThread, runningThread, T0, T3_TOKEN, tempDir, tracker } from "./testkit.ts";
 
@@ -70,6 +70,11 @@ test("a pending background task holds the machine, but not an unawaited pull req
   await after(5_000);
   assert.equal(idle.status().busy, false);
 
+  // Only a subagent task hands its work to a thread here.
+  t3.threads = [idleThread("a", { pendingBackgroundTasks: [task("cmd-2", { childThreadId: "b" })] }), idleThread("b")];
+  await after(5_000);
+  assert.equal(idle.status().busy, true);
+
   t3.threads = [idleThread("a", { pendingBackgroundTasks: [task("pull-request-watch:42", { awaited: true })] })];
   await after(5_000);
   assert.equal(idle.status().busy, true);
@@ -92,6 +97,19 @@ test("a failed check before T3's first good answer doesn't count as can't tell",
   assert.equal(idle.status().agentsUnknown, false);
   assert.equal(idle.status().busy, false);
 });
+
+for (const [label, token] of [
+  ["no config file", null],
+  ["an empty token", ""],
+] as const) {
+  test(`with ${label}, T3 isn't asked`, async () => {
+    const { t3, after } = await tracker({}, { token });
+
+    await after(5_000);
+
+    assert.equal(t3.seen.length, 0);
+  });
+}
 
 test("with no T3 token yet, the check counts as T3 not having answered, and the failure is logged once", async () => {
   const { idle, t3, logs, after } = await tracker({}, { token: null });
@@ -122,6 +140,18 @@ test("after T3 has answered, a failed check keeps the machine busy for up to 30 
   assert.equal(idle.status().agentsUnknown, false);
   assert.equal(idle.status().busy, false);
   assert.equal(idle.status().idleSecs, 1810);
+});
+
+test("a failed check forgets the threads the last good check saw, so can't tell still runs out", async () => {
+  const { idle, t3, after } = await tracker();
+  t3.threads = [runningThread("thread-1")];
+  await after(5_000);
+  t3.status = 500;
+
+  await after(5_000);
+  assert.equal(idle.status().workingThreads, 0);
+  await after(30 * MIN);
+  assert.equal(idle.status().busy, false);
 });
 
 test("a good check ends can't tell", async () => {
@@ -200,6 +230,7 @@ test("nextDueAt skips work that is 2 minutes overdue, disabled, running, deliver
   db.task("running", iso(W + MIN), { status: "running" });
   db.task("no-time", null);
   db.webhook("delivered", W + MIN, "delivered");
+  db.webhook("never", Infinity);
   db.thread("deleted", { limitRecovery: { autoResume: true, resetAt: iso(W + MIN) } }, iso(W - MIN));
   db.thread("manual", { limitRecovery: { autoResume: false, resetAt: iso(W + MIN) }, snoozedUntil: iso(W + MIN) });
 
@@ -246,6 +277,8 @@ test("an unreadable database is logged once, and the tick goes on", async () => 
 
   assert.equal(idle.status().busy, true);
   assert.equal(logs.filter((l) => l.startsWith("T3 state unavailable")).length, 1);
+  // T3 creates its own database. The daemon never does.
+  assert.equal(existsSync(`${dir}/missing.sqlite`), false);
 });
 
 test("the daemon closes T3's database after each look, so T3 can checkpoint and remove its WAL", async () => {
@@ -414,4 +447,168 @@ test("activity restarts the idle time and lets CPU load hold the machine again",
 
   assert.equal(idle.status().idleSecs, 0);
   assert.equal(idle.status().cpuBusy, true);
+});
+
+for (const [label, thread] of [
+  ["an active run id", { activeRunId: "run-1" }],
+  ["a run activity status", { activityRunStatus: "preparing" }],
+  ...["queued", "preparing", "starting", "running", "waiting"].map((status) => [`the status ${status}`, { status }] as const),
+] as const) {
+  test(`a thread with only ${label} counts as working`, async () => {
+    const { idle, t3, after } = await tracker();
+    t3.threads = [idleThread("thread-1", thread)];
+
+    await after(5_000);
+
+    assert.equal(idle.status().workingThreads, 1);
+  });
+}
+
+const PERSON_EVENTS = [
+  "thread.created",
+  "thread.visit-recorded",
+  "thread.visited",
+  "thread.marked-unread",
+  "thread.archived",
+  "thread.unarchived",
+  "thread.deleted",
+  "thread.pinned",
+  "thread.unpinned",
+  "thread.pin-reordered",
+  "thread.snoozed",
+  "thread.unsnoozed",
+  "thread.tags-updated",
+  "thread.runtime-mode-updated",
+  "thread.interaction-mode-updated",
+  "thread.model-selection-updated",
+];
+
+test("each event only a person causes restarts the idle time", async () => {
+  const { idle, db, after } = await tracker();
+  await after(5_000);
+  for (const type of PERSON_EVENTS) {
+    await after(10_000);
+    db.event(type);
+    await after(5_000);
+    assert.equal(idle.status().idleSecs, 0, type);
+  }
+});
+
+test("exactly half a core of CPU load doesn't hold the machine", async () => {
+  const { idle, cpu, after } = await tracker();
+  cpu.cores = 2.5;
+
+  // One tick at 2.5 cores averages to 0.5 cores.
+  await after(5_000);
+
+  assert.equal(idle.status().cpuBusy, false);
+});
+
+for (const [use, act] of [
+  ["an agent's turn", async (t: Awaited<ReturnType<typeof tracker>>) => {
+    t.t3.threads = [runningThread("thread-1")];
+    await t.after(5_000);
+    t.t3.threads = [];
+  }],
+  ["a person's event", async (t: Awaited<ReturnType<typeof tracker>>) => {
+    t.db.event("thread.visited");
+    await t.after(5_000);
+  }],
+] as const) {
+  test(`${use} lets CPU load hold the machine again`, async () => {
+    const t = await tracker();
+    await t.after(5_000);
+    t.cpu.cores = 2;
+    await t.after(31 * MIN);
+    assert.equal(t.idle.status().cpuBusy, false);
+
+    await act(t);
+    await t.after(5_000);
+
+    assert.equal(t.idle.status().cpuBusy, true);
+  });
+}
+
+test("CPU load holds the machine for 30 minutes after a keep-awake ends, not after it began", async () => {
+  const { idle, cpu, after } = await tracker();
+  idle.keepAwake(10);
+  cpu.cores = 2;
+
+  await after(31 * MIN);
+
+  assert.equal(idle.status().cpuBusy, true);
+});
+
+test("work due soon holds the machine but isn't use, so CPU load can't hold it longer", async () => {
+  const { idle, db, cpu, after } = await tracker();
+  cpu.cores = 2;
+  db.task("task-1", iso(W + 32 * MIN));
+
+  await after(31 * MIN);
+
+  assert.equal(idle.status().workDue, true);
+  assert.equal(idle.status().cpuBusy, false);
+});
+
+test("ending a keep-awake isn't use", async () => {
+  const { idle, clock, after } = await tracker();
+  idle.keepAwake(10);
+  await after(5_000);
+  clock.mono += 3_000;
+
+  idle.keepAwake(0);
+
+  assert.equal(idle.status().idleSecs, 3);
+});
+
+test("a keep-awake that can't be saved still holds the machine, and the failure is logged", async () => {
+  const dir = tempDir();
+  const { idle, logs } = await tracker({ keepAwakePath: `${dir}/missing/keep-awake-until` });
+
+  idle.keepAwake(10);
+
+  assert.equal(idle.status().keepAwakeSecs, 600);
+  assert.equal(logs.filter((l) => l.startsWith("keep-awake not saved")).length, 1);
+});
+
+for (const [check, prefix, setup] of [
+  ["T3's shell", "shell snapshot", (t: Awaited<ReturnType<typeof tracker>>, broken: boolean) => void (t.t3.status = broken ? 500 : 200)],
+  ["T3's database", "T3 state unavailable", (t: Awaited<ReturnType<typeof tracker>>, broken: boolean) => {
+    if (broken) renameSync(t.db.path, `${t.db.path}.away`);
+    else renameSync(`${t.db.path}.away`, t.db.path);
+  }],
+] as const) {
+  test(`a failure of ${check} is logged again after the check worked in between`, async () => {
+    const t = await tracker();
+    await t.after(5_000);
+    t.db.close();
+
+    setup(t, true);
+    await t.after(5_000);
+    setup(t, false);
+    await t.after(5_000);
+    setup(t, true);
+    await t.after(5_000);
+
+    assert.equal(t.logs.filter((l) => l.startsWith(prefix)).length, 2);
+  });
+}
+
+test("a failure of /proc/stat is logged again after it worked in between", async () => {
+  const state = { broken: false };
+  const { logs, after } = await tracker({
+    readProcStat: () => {
+      if (state.broken) throw new Error("EIO");
+      return "cpu  1 0 0 1 0 0 0 0 0 0\n";
+    },
+  });
+
+  state.broken = true;
+  await after(5_000);
+  state.broken = false;
+  await after(5_000);
+  state.broken = true;
+  await after(5_000);
+
+  assert.equal(logs.filter((l) => l.startsWith("CPU load unavailable")).length, 2);
 });

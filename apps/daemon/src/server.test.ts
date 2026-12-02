@@ -154,6 +154,17 @@ test("a body over 64 KB gets 400, and the daemon keeps answering", async () => {
   assert.equal((await call("/status", SECRET)).status, 200);
 });
 
+test("a body of exactly 64 KB is read, and one byte more isn't", async () => {
+  const { post } = await daemon();
+  const body = (size: number) => {
+    const json = JSON.stringify({ minutes: 5 });
+    return json + " ".repeat(size - json.length);
+  };
+
+  assert.equal((await post("/keep-awake", body(64 * 1024))).status, 200);
+  assert.equal((await post("/keep-awake", body(64 * 1024 + 1))).status, 400);
+});
+
 test("POST /activity and /keep-awake need the secret", async () => {
   const { post } = await daemon();
 

@@ -62,7 +62,7 @@ export function createDaemon(opts: DaemonOptions): Server {
       return void readJson(req).then((body) => {
         if (body === undefined) return send(res, 400, { error: "bad_request" });
         // Minutes count on this machine's clock, never the laptop's. null holds it until the sandbox ends.
-        const minutes = typeof body === "object" && body !== null && !Array.isArray(body) ? (body as { minutes?: unknown }).minutes : undefined;
+        const minutes = typeof body === "object" && body !== null ? (body as { minutes?: unknown }).minutes : undefined;
         const valid = minutes === null || (Number.isInteger(minutes) && (minutes as number) >= 0 && (minutes as number) <= MAX_KEEP_AWAKE_MINUTES);
         if (!valid) return send(res, 400, { error: "invalid_minutes" });
         opts.idle.keepAwake(minutes as number | null);

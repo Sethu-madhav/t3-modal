@@ -323,7 +323,7 @@ function createDaemon(opts) {
       return void readJson(req).then((body) => {
         if (body === undefined)
           return send(res, 400, { error: "bad_request" });
-        const minutes = typeof body === "object" && body !== null && !Array.isArray(body) ? body.minutes : undefined;
+        const minutes = typeof body === "object" && body !== null ? body.minutes : undefined;
         const valid = minutes === null || Number.isInteger(minutes) && minutes >= 0 && minutes <= MAX_KEEP_AWAKE_MINUTES;
         if (!valid)
           return send(res, 400, { error: "invalid_minutes" });

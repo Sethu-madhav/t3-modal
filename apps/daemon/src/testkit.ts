@@ -109,9 +109,15 @@ export function fakeDatabase(dir: string, tables: { scheduled?: boolean; webhook
   return handle;
 }
 
-/** The first line of /proc/stat after `busy` and `idle` jiffies across all cores. */
+/**
+ * /proc/stat after `busy` and `idle` jiffies across all cores. Busy time is split between user and
+ * system, and idle time between idle and iowait, as Linux reports them.
+ */
 export function procStat(busy: number, idle: number): string {
-  return `cpu  ${busy} 0 0 ${idle} 0 0 0 0 0 0\ncpu0 ${busy} 0 0 ${idle} 0 0 0 0 0 0\n`;
+  const user = Math.floor(busy / 2);
+  const wait = Math.floor(idle / 2);
+  const line = `${user} 0 ${busy - user} ${idle - wait} ${wait} 0 0 0 0 0`;
+  return `cpu  ${line}\ncpu0 ${line}\n`;
 }
 
 /** A tracker on fakes, with clocks and /proc/stat the test moves. */
