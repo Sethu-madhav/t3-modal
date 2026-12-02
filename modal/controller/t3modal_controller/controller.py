@@ -173,8 +173,11 @@ class Controller:
             )
             endpoints = {"t3": self.cloud.connect(sandbox_id, T3_PORT), "daemon": self.cloud.connect(sandbox_id, DAEMON_PORT)}
             now_ms = self.clock_ms()
+            seen: Machine | None = None
 
             def start(current: Machine) -> Machine:
+                nonlocal seen
+                seen = current
                 return started(current, sandbox_id=sandbox_id, endpoints=endpoints, resources=res, now_ms=now_ms)
 
             # The machine is read again here, because creating the sandbox takes many seconds and a
@@ -183,22 +186,14 @@ class Controller:
                 if self.store.update(m.id, start) is None:
                     raise RuntimeError(f"machine {m.id} no longer exists")
             except IllegalTransition:
-                # Another run of this operation started the machine first, often on this same
-                # sandbox, because create_sandbox returns the running sandbox with the machine's name.
-                current = self.store.get(m.id)
-                if current is None or current.sandbox_id != sandbox_id:
-                    self.cloud.terminate(sandbox_id)
-                sandbox_id = None  # so a later error doesn't end the machine's sandbox
-                self._report_end(op_id, current)
+                # Another run of this operation ended it first, often on this same sandbox, because
+                # create_sandbox returns the running sandbox with the machine's name.
+                self._end_unless_current(sandbox_id, seen)
+                self._report_end(op_id, seen)
                 return
             self.ops[op_id] = {**op, "status": "done"}
         except Exception as e:
-            if sandbox_id is not None:
-                try:
-                    self.cloud.terminate(sandbox_id)
-                except Exception:
-                    traceback.print_exc()
-            self.fail(op_id, f"{type(e).__name__}: {e}")
+            self.fail(op_id, f"{type(e).__name__}: {e}", sandbox_id=sandbox_id)
 
     def _report_end(self, op_id: str, m: Machine | None) -> None:
         """Ends an operation whose machine has already left starting. It is done if the machine is
@@ -210,17 +205,37 @@ class Controller:
             error = (m.error if m else None) or (f"machine is {m.power}" if m else "machine no longer exists")
             self.ops[op_id] = {**op, "status": "failed", "error": error}
 
-    def fail(self, op_id: str, error: str) -> None:
-        """Ends a create operation as failed and stops its machine. The operation ends failed even if
-        the state file can't be written, so nobody polls it forever."""
-        op = self.ops[op_id]
-        now_ms = self.clock_ms()
+    def _end_unless_current(self, sandbox_id: str | None, m: Machine | None) -> None:
+        """Ends a sandbox this run started, unless machine m runs on it."""
+        if sandbox_id is None or (m is not None and m.sandbox_id == sandbox_id):
+            return
         try:
-            self.store.update(op["machineId"], lambda m: start_failed(m, error=error, now_ms=now_ms))
-        except IllegalTransition:
-            pass  # the machine already left starting, and update wrote nothing
+            self.cloud.terminate(sandbox_id)
         except Exception:
             traceback.print_exc()
+
+    def fail(self, op_id: str, error: str, *, sandbox_id: str | None = None) -> None:
+        """Ends a create operation as failed, stops its machine and ends the sandbox this run started.
+        If another run of the operation already ended it, reports that run's end instead. The
+        operation ends even if the state file can't be read or written, so nobody polls it forever."""
+        op = self.ops[op_id]
+        now_ms = self.clock_ms()
+        seen: Machine | None = None
+
+        def stop(current: Machine) -> Machine:
+            nonlocal seen
+            seen = current
+            return start_failed(current, error=error, now_ms=now_ms)
+
+        try:
+            self.store.update(op["machineId"], stop)
+        except IllegalTransition:
+            self._end_unless_current(sandbox_id, seen)
+            self._report_end(op_id, seen)
+            return
+        except Exception:
+            traceback.print_exc()
+        self._end_unless_current(sandbox_id, None)
         self.ops[op_id] = {**op, "status": "failed", "error": error}
 
     def heartbeat(self, machine_id: str, *, sandbox_id: str, next_due_at: int | None, keep_awake_until: int) -> bool:

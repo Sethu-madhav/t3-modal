@@ -379,6 +379,64 @@ def test_a_run_that_finds_its_machine_stopped_by_an_overlapping_run_ends_its_own
     assert "connect token refused" in ops[op_id]["error"]
 
 
+def test_a_run_that_cannot_end_its_own_sandbox_still_reports_the_overlapping_runs_error(tmp_path):
+    ops, cloud = {}, CloudWithOverlappingRun(first_connect_fails=True)
+    store = StateStore(tmp_path, FakeVolume())
+    client = TestClient(api_with(store=store, cloud=cloud, ops=ops, run_op=lambda op_id: None))
+    op_id = create(client).json()["opId"]
+    controller = Controller(
+        store=store, ops=ops, cloud=cloud, clock_ms=lambda: NOW_MS, hmac_key=HMAC_KEY, controller_url=CONTROLLER_URL
+    )
+    cloud.second_run = lambda: controller.perform(op_id)
+    terminate = cloud.terminate
+
+    def terminate_all_but_the_second(sandbox_id: str) -> None:
+        if sandbox_id == "sb-2":
+            raise RuntimeError("terminate timed out")
+        terminate(sandbox_id)
+
+    cloud.terminate = terminate_all_but_the_second
+
+    controller.perform(op_id)
+
+    assert ops[op_id]["status"] == "failed"
+    assert "connect token refused" in ops[op_id]["error"]
+
+
+class CloudWhoseFirstConnectFailsAfterAnOverlappingRun(FakeCloud):
+    """Runs a second copy of the operation to its end while the first connects to its sandbox, then
+    fails the first connect."""
+
+    def __init__(self):
+        super().__init__()
+        self.second_run = None
+
+    def connect(self, sandbox_id: str, port: int) -> Endpoint:
+        run, self.second_run = self.second_run, None
+        if run:
+            run()
+            raise RuntimeError("connect token refused")
+        return super().connect(sandbox_id, port)
+
+
+def test_a_run_that_fails_after_an_overlapping_run_started_the_machine_leaves_it_running(tmp_path):
+    ops, cloud = {}, CloudWhoseFirstConnectFailsAfterAnOverlappingRun()
+    store = StateStore(tmp_path, FakeVolume())
+    client = TestClient(api_with(store=store, cloud=cloud, ops=ops, run_op=lambda op_id: None))
+    op_id = create(client).json()["opId"]
+    controller = Controller(
+        store=store, ops=ops, cloud=cloud, clock_ms=lambda: NOW_MS, hmac_key=HMAC_KEY, controller_url=CONTROLLER_URL
+    )
+    cloud.second_run = lambda: controller.perform(op_id)
+
+    controller.perform(op_id)
+
+    machine = client.get(f"/machines/{ops[op_id]['machineId']}", headers=AUTH).json()
+    assert (machine["power"], machine["sandboxId"]) == ("running", "sb-1")
+    assert cloud.terminated == []
+    assert ops[op_id]["status"] == "done"
+
+
 class WorkerLost(BaseException):
     """Modal stops a lost worker mid-call, so no except clause in the run sees it."""
 
