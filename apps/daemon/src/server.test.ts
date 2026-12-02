@@ -154,6 +154,30 @@ test("a body over 64 KB gets 400, and the daemon keeps answering", async () => {
   assert.equal((await call("/status", SECRET)).status, 200);
 });
 
+test("a body that runs past 64 KB gets 400 at once, without waiting for the rest of it", async () => {
+  const { port } = await daemon();
+  const head = `POST /keep-awake HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${SECRET}\r\nContent-Type: application/json\r\nContent-Length: ${10 * 1024 * 1024}\r\n\r\n`;
+
+  // The client sends 70 KB of a 10 MB body and then waits, so only the daemon can end the exchange.
+  const reply = await new Promise<string>((resolve, reject) => {
+    let got = "";
+    const socket = connect(port, "127.0.0.1", () => socket.write(head + "x".repeat(70 * 1024)));
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error(`no answer within 2 s, got ${JSON.stringify(got)}`));
+    }, 2_000);
+    socket.on("data", (chunk) => (got += chunk));
+    socket.on("close", () => {
+      clearTimeout(timer);
+      resolve(got);
+    });
+    socket.on("error", () => {});
+  });
+
+  assert.match(reply, /^HTTP\/1\.1 400 /);
+  assert.match(reply, /\r\nconnection: close\r\n/i);
+});
+
 test("a body of exactly 64 KB is read, and one byte more isn't", async () => {
   const { post } = await daemon();
   const body = (size: number) => {

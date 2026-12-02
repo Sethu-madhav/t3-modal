@@ -9,6 +9,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 import { createIdle, type IdleOptions } from "./idle.ts";
 
 export const T0 = 1_763_600_000_000;
@@ -28,21 +29,31 @@ export function tempDir(): string {
 
 export type ShellThread = Record<string, unknown>;
 
-/** T3's GET /api/orchestration/shell. Answers with `threads`, or with `status` when it is set. */
+/**
+ * T3's GET /api/orchestration/shell. Answers with `threads`, with `status` when it isn't 200, or
+ * with `body` when it is set. `hold()` keeps answers back until the function it returns is called.
+ */
 export async function fakeT3() {
-  const state = { threads: [] as ShellThread[], status: 200, seen: [] as IncomingHttpHeaders[] };
-  const server = createServer((req, res) => {
+  let gate: Promise<void> = Promise.resolve();
+  const state = { threads: [] as ShellThread[], status: 200, body: undefined as unknown, seen: [] as IncomingHttpHeaders[] };
+  const server = createServer(async (req, res) => {
     state.seen.push(req.headers);
+    await gate;
     if (req.url !== "/api/orchestration/shell") {
       res.writeHead(404).end();
       return;
     }
     res.writeHead(state.status, { "content-type": "application/json" });
-    res.end(JSON.stringify(state.status === 200 ? { threads: state.threads } : { error: "nope" }));
+    res.end(JSON.stringify(state.status !== 200 ? { error: "nope" } : state.body !== undefined ? state.body : { threads: state.threads }));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   cleanups.push(() => server.close());
-  return Object.assign(state, { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
+  const hold = () => {
+    let release = () => {};
+    gate = new Promise((resolve) => (release = resolve));
+    return release;
+  };
+  return Object.assign(state, { hold, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
 }
 
 /** A thread with a turn in progress. */
@@ -55,10 +66,13 @@ export function idleThread(id: string, extra: ShellThread = {}): ShellThread {
   return { id, status: "idle", activeRunId: null, activityRunStatus: null, creationSource: "user", lineage: { relationshipToParent: null }, ...extra };
 }
 
+/** An uncommitted write that keeps the database locked, even for readers in WAL mode, until it ends. */
+const LOCK = "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE lock_holder (x)";
+
 /** A T3 database in WAL mode, as T3 keeps it, with the tables the idle tracker reads. */
 export function fakeDatabase(dir: string, tables: { scheduled?: boolean; webhooks?: boolean; threads?: boolean } = {}) {
   const path = join(dir, "statev2.sqlite");
-  const db = new DatabaseSync(path);
+  let db = new DatabaseSync(path);
   db.exec("PRAGMA journal_mode = WAL");
   db.exec(`CREATE TABLE orchestration_events (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, aggregate_kind TEXT NOT NULL,
@@ -100,6 +114,44 @@ export function fakeDatabase(dir: string, tables: { scheduled?: boolean; webhook
     },
     thread(id: string, payload: unknown, deletedAt: string | null = null) {
       db.prepare("INSERT INTO orchestration_v2_projection_threads (thread_id, deleted_at, payload_json) VALUES (?, ?, ?)").run(id, deletedAt, JSON.stringify(payload));
+    },
+    /** A thread row whose payload isn't JSON, so json_extract on it fails. */
+    brokenThread(id: string) {
+      db.prepare("INSERT INTO orchestration_v2_projection_threads (thread_id, deleted_at, payload_json) VALUES (?, NULL, 'not json')").run(id);
+    },
+    /**
+     * Locks the database as T3 can, so a reader meets "database is locked". Returns the function
+     * that unlocks it.
+     */
+    lock() {
+      db.exec(LOCK);
+      return () => {
+        db.exec("ROLLBACK; PRAGMA locking_mode = NORMAL");
+        // The connection gives up the lock on its next read.
+        db.prepare("SELECT 1 FROM orchestration_events").get();
+      };
+    },
+    /**
+     * Locks the database from another thread for ms, and resolves once it is locked. The lock needs
+     * the only connection, so this one closes until the other thread is done.
+     */
+    lockFor(ms: number) {
+      db.close();
+      const worker = new Worker(
+        `const { DatabaseSync } = require("node:sqlite");
+         const { parentPort, workerData } = require("node:worker_threads");
+         const locker = new DatabaseSync(workerData.path);
+         locker.exec(workerData.lock);
+         parentPort.postMessage("locked");
+         setTimeout(() => locker.close(), workerData.ms);`,
+        { eval: true, workerData: { path, ms, lock: LOCK } },
+      );
+      cleanups.push(() => void worker.terminate());
+      worker.once("exit", () => (db = new DatabaseSync(path)));
+      return new Promise<void>((resolve, reject) => {
+        worker.once("message", () => resolve());
+        worker.once("error", reject);
+      });
     },
     close() {
       if (db.isOpen) db.close();

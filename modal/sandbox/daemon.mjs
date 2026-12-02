@@ -42,6 +42,8 @@ function createHeartbeat(opts) {
     }
     if (!res.ok)
       opts.log(`heartbeat answered ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
+    else
+      await res.body?.cancel().catch(() => {});
   }
   function start(intervalMs = 60000) {
     beat();
@@ -59,6 +61,7 @@ var UNKNOWN_BUSY_MS = 30 * 60000;
 var CPU_BUSY_CORES = 0.5;
 var CPU_HOLD_MS = 30 * 60000;
 var RESUMED_GAP_MS = 30000;
+var DB_BUSY_MS = 1000;
 var SANDBOX_LIFETIME_MS = 24 * 60 * 60000;
 var DUE_SOON_MS = 5 * 60000;
 var OVERDUE_MS = 2 * 60000;
@@ -99,8 +102,7 @@ function createIdle(opts) {
   const agentsWorking = () => working.threads + working.subagents > 0;
   let unknownSince = null;
   let t3Answered = false;
-  const unknownBusy = () => unknownSince !== null && opts.monotonic() - unknownSince < UNKNOWN_BUSY_MS;
-  const agentsBusy = () => agentsWorking() || unknownBusy();
+  const unknownBusy = (mono) => unknownSince !== null && mono - unknownSince < UNKNOWN_BUSY_MS;
   let lastUsedAt = opts.monotonic();
   function hold() {
     lastActivityAt = opts.monotonic();
@@ -133,7 +135,7 @@ function createIdle(opts) {
       cpuCheck.failed(`CPU load unavailable: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
-  const cpuBusy = () => cpuLoad > CPU_BUSY_CORES && opts.monotonic() - lastUsedAt < CPU_HOLD_MS;
+  const cpuBusy = (mono) => cpuLoad > CPU_BUSY_CORES && mono - lastUsedAt < CPU_HOLD_MS;
   function t3Token() {
     try {
       const token = JSON.parse(readFileSync(opts.configPath, "utf8")).t3Token;
@@ -152,12 +154,15 @@ function createIdle(opts) {
     });
     if (!res.ok)
       throw new Error(`shell snapshot: HTTP ${res.status}`);
-    const threads = (await res.json()).threads ?? [];
-    const here = new Set(threads.filter((t) => t.creationSource !== "provider").map((t) => t.id));
+    const threads = (await res.json()).threads;
+    if (!Array.isArray(threads))
+      throw new Error("shell snapshot: no threads list");
+    const shell = threads;
+    const here = new Set(shell.filter((t) => t.creationSource !== "provider").map((t) => t.id));
     const ownWork = (task) => !(task.kind === "subagent" && here.has(task.childThreadId ?? ""));
     const holds = (task) => ownWork(task) && !(task.taskId.startsWith("pull-request-watch:") && task.awaited !== true);
     const running = (t) => t.activeRunId != null || t.activityRunStatus != null || LIVE_STATUSES.has(t.status ?? "");
-    const live = threads.filter((t) => (t.pendingBackgroundTasks ?? []).some(holds) || running(t));
+    const live = shell.filter((t) => (t.pendingBackgroundTasks ?? []).some(holds) || running(t));
     const subagents = live.filter((t) => t.lineage?.relationshipToParent === "subagent").length;
     return { threads: live.length - subagents, subagents, waiting: 0 };
   }
@@ -178,36 +183,42 @@ function createIdle(opts) {
   }
   let eventCursor = null;
   let nextDueAt = null;
-  const dueSoon = () => nextDueAt !== null && nextDueAt - opts.clock() < DUE_SOON_MS;
-  function readT3State() {
-    const db = new DatabaseSync(opts.dbPath, { readOnly: true });
+  const dueAt = (now) => nextDueAt !== null && now - nextDueAt < OVERDUE_MS ? nextDueAt : null;
+  const dueSoon = (now) => {
+    const at = dueAt(now);
+    return at !== null && at - now < DUE_SOON_MS;
+  };
+  function readT3State(now) {
+    const db = new DatabaseSync(opts.dbPath, { readOnly: true, timeout: DB_BUSY_MS });
     try {
-      const times = (sql) => {
+      db.exec("BEGIN");
+      let personActed = false;
+      if (eventCursor === null) {
+        eventCursor = Number(db.prepare("SELECT MAX(sequence) AS s FROM orchestration_events").get()?.s ?? 0);
+      } else {
+        const events = db.prepare(`SELECT MAX(sequence) AS last, SUM(event_type IN (${PERSON_EVENTS.map(() => "?").join(",")})) AS person
+             FROM orchestration_events WHERE sequence > ?`).get(...PERSON_EVENTS, eventCursor);
+        eventCursor = events?.last ?? eventCursor;
+        personActed = Number(events?.person ?? 0) > 0;
+      }
+      const times = (sql, ...params) => {
         try {
-          return db.prepare(sql).all().map((r) => typeof r.t === "string" ? Date.parse(r.t) : Number(r.t ?? NaN));
+          return db.prepare(sql).all(...params).map((r) => typeof r.t === "string" ? Date.parse(r.t) : Number(r.t ?? NaN));
         } catch {
           return [];
         }
       };
       const recovering = `FROM orchestration_v2_projection_threads
         WHERE deleted_at IS NULL AND json_extract(payload_json, '$.limitRecovery.autoResume') = 1`;
-      const now = opts.clock();
       const due = [
         ...times(`SELECT next_run_at AS t FROM scheduled_tasks
           WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'`),
-        ...times(`SELECT MIN(due_at) AS t FROM scheduled_task_webhook_pending WHERE state = 'pending'`),
+        ...times(`SELECT MIN(due_at) AS t FROM scheduled_task_webhook_pending WHERE state = 'pending' AND due_at > ?`, now - OVERDUE_MS),
         ...times(`SELECT json_extract(payload_json, '$.limitRecovery.resetAt') AS t ${recovering}`),
         ...times(`SELECT json_extract(payload_json, '$.snoozedUntil') AS t ${recovering}`)
       ].filter((t) => Number.isFinite(t) && now - t < OVERDUE_MS);
       nextDueAt = due.length > 0 ? Math.min(...due) : null;
-      if (eventCursor === null) {
-        eventCursor = Number(db.prepare("SELECT MAX(sequence) AS s FROM orchestration_events").get()?.s ?? 0);
-        return false;
-      }
-      const events = db.prepare(`SELECT MAX(sequence) AS last, SUM(event_type IN (${PERSON_EVENTS.map(() => "?").join(",")})) AS person
-           FROM orchestration_events WHERE sequence > ?`).get(...PERSON_EVENTS, eventCursor);
-      eventCursor = events?.last ?? eventCursor;
-      return Number(events?.person ?? 0) > 0;
+      return personActed;
     } finally {
       db.close();
     }
@@ -220,35 +231,51 @@ function createIdle(opts) {
       return 0;
     }
   })();
-  const keptAwake = () => opts.clock() < keepAwakeUntil;
-  function keepAwake(minutes) {
-    keepAwakeUntil = minutes === null ? Infinity : minutes > 0 ? opts.clock() + minutes * 60000 : 0;
+  const keptAwake = (now) => now < keepAwakeUntil;
+  function saveKeepAwake(until) {
+    keepAwakeUntil = until;
     try {
       writeFileSync(opts.keepAwakePath, `${keepAwakeUntil} ${opts.bootId}`);
     } catch (e) {
       opts.log(`keep-awake not saved: ${e instanceof Error ? e.message : String(e)}`);
     }
+  }
+  sampleCpu();
+  let lastSeenAt = opts.clock();
+  function wallClock() {
+    const now = opts.clock();
+    if (now - lastSeenAt > RESUMED_GAP_MS) {
+      opts.log(`resumed after ${Math.round((now - lastSeenAt) / 1000)} s, keep-awake ended`);
+      saveKeepAwake(0);
+      cpuLoad = 0;
+      cpuPrev = null;
+      touch();
+    }
+    lastSeenAt = now;
+    return now;
+  }
+  function keepAwake(minutes) {
+    const now = wallClock();
+    saveKeepAwake(minutes === null ? Infinity : minutes > 0 ? now + minutes * 60000 : 0);
     if (minutes !== 0)
       touch();
   }
-  function schedule() {
-    return { nextDueAt, keepAwakeUntil: keepAwakeUntil === Infinity ? opts.startedAt + SANDBOX_LIFETIME_MS : keepAwakeUntil };
+  function activity() {
+    wallClock();
+    touch();
   }
-  sampleCpu();
-  let lastTickAt = opts.clock();
+  function schedule() {
+    const now = wallClock();
+    return { nextDueAt: dueAt(now), keepAwakeUntil: keepAwakeUntil === Infinity ? opts.startedAt + SANDBOX_LIFETIME_MS : keepAwakeUntil };
+  }
   async function tick() {
-    const now = opts.clock();
-    if (now - lastTickAt > RESUMED_GAP_MS) {
-      opts.log(`resumed after ${Math.round((now - lastTickAt) / 1000)} s, keep-awake ended`);
-      keepAwake(0);
-      touch();
-    }
-    lastTickAt = now;
+    const now = wallClock();
+    const kept = keptAwake(now);
     sampleCpu();
     await refreshWorking();
     let personActed = false;
     try {
-      personActed = readT3State();
+      personActed = readT3State(now);
       stateCheck.worked();
     } catch (e) {
       stateCheck.failed(`T3 state unavailable: ${e instanceof Error ? e.message : String(e)}`);
@@ -257,29 +284,36 @@ function createIdle(opts) {
       return touch();
     if (personActed)
       return touch();
-    if (keptAwake())
+    if (kept)
       return touch();
-    if (cpuBusy())
+    const mono = opts.monotonic();
+    if (cpuBusy(mono))
       return hold();
-    if (dueSoon())
+    if (dueSoon(now))
       return hold();
   }
   function status() {
+    const now = wallClock();
+    const mono = opts.monotonic();
+    const cpu = cpuBusy(mono);
+    const unknown = unknownBusy(mono);
+    const kept = keptAwake(now);
+    const due = dueSoon(now);
     return {
-      busy: agentsBusy() || cpuBusy() || keptAwake() || dueSoon(),
-      cpuBusy: cpuBusy(),
-      agentsUnknown: unknownBusy(),
+      busy: agentsWorking() || unknown || cpu || kept || due,
+      cpuBusy: cpu,
+      agentsUnknown: unknown,
       workingThreads: working.threads,
       workingSubagents: working.subagents,
       waitingThreads: working.waiting,
       keepAwakeForever: keepAwakeUntil === Infinity,
-      keepAwakeSecs: Number.isFinite(keepAwakeUntil) ? Math.max(0, Math.ceil((keepAwakeUntil - opts.clock()) / 1000)) : 0,
-      idleSecs: Math.floor((opts.monotonic() - lastActivityAt) / 1000),
-      nextDueAt,
-      workDue: dueSoon()
+      keepAwakeSecs: kept && Number.isFinite(keepAwakeUntil) ? Math.ceil((keepAwakeUntil - now) / 1000) : 0,
+      idleSecs: Math.floor((mono - lastActivityAt) / 1000),
+      nextDueAt: dueAt(now),
+      workDue: due
     };
   }
-  return { tick, status, activity: touch, keepAwake, schedule };
+  return { tick, status, activity, keepAwake, schedule };
 }
 
 // apps/daemon/src/server.ts
@@ -322,7 +356,7 @@ function createDaemon(opts) {
     if (req.method === "POST" && path === "/keep-awake") {
       return void readJson(req).then((body) => {
         if (body === undefined)
-          return send(res, 400, { error: "bad_request" });
+          return send(res, 400, { error: "bad_request" }, { connection: "close" });
         const minutes = typeof body === "object" && body !== null ? body.minutes : undefined;
         const valid = minutes === null || Number.isInteger(minutes) && minutes >= 0 && minutes <= MAX_KEEP_AWAKE_MINUTES;
         if (!valid)
@@ -340,12 +374,11 @@ function readJson(req) {
     let size = 0;
     req.on("data", (chunk) => {
       size += chunk.length;
-      if (size <= MAX_BODY_BYTES)
-        chunks.push(chunk);
-    });
-    req.on("end", () => {
       if (size > MAX_BODY_BYTES)
         return resolve(undefined);
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
       const text = Buffer.concat(chunks).toString("utf8");
       try {
         resolve(text === "" ? null : JSON.parse(text));

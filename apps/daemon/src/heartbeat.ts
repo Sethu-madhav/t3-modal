@@ -43,6 +43,8 @@ export function createHeartbeat(opts: HeartbeatOptions) {
       return;
     }
     if (!res.ok) opts.log(`heartbeat answered ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
+    // Ends the answer's body, so the connection is free for the next heartbeat.
+    else await res.body?.cancel().catch(() => {});
   }
 
   /** Beats now and then every intervalMs. Returns a function that stops it. */

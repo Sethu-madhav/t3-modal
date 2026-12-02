@@ -60,7 +60,8 @@ export function createDaemon(opts: DaemonOptions): Server {
     }
     if (req.method === "POST" && path === "/keep-awake") {
       return void readJson(req).then((body) => {
-        if (body === undefined) return send(res, 400, { error: "bad_request" });
+        // The rest of a body too large may still be coming, so the connection closes after the answer.
+        if (body === undefined) return send(res, 400, { error: "bad_request" }, { connection: "close" });
         // Minutes count on this machine's clock, never the laptop's. null holds it until the sandbox ends.
         const minutes = typeof body === "object" && body !== null ? (body as { minutes?: unknown }).minutes : undefined;
         const valid = minutes === null || (Number.isInteger(minutes) && (minutes as number) >= 0 && (minutes as number) <= MAX_KEEP_AWAKE_MINUTES);
@@ -75,7 +76,8 @@ export function createDaemon(opts: DaemonOptions): Server {
 
 /**
  * The request's body parsed as JSON, or undefined if it isn't JSON or is over MAX_BODY_BYTES. An
- * empty body is null. It reads the whole body, so the answer never races the upload.
+ * empty body is null. A body within the limit is read to its end, so the answer never races the
+ * upload. One over the limit resolves as soon as it passes it, and the rest is never kept.
  */
 function readJson(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve) => {
@@ -83,10 +85,10 @@ function readJson(req: IncomingMessage): Promise<unknown> {
     let size = 0;
     req.on("data", (chunk: Buffer) => {
       size += chunk.length;
-      if (size <= MAX_BODY_BYTES) chunks.push(chunk);
+      if (size > MAX_BODY_BYTES) return resolve(undefined);
+      chunks.push(chunk);
     });
     req.on("end", () => {
-      if (size > MAX_BODY_BYTES) return resolve(undefined);
       const text = Buffer.concat(chunks).toString("utf8");
       try {
         resolve(text === "" ? null : JSON.parse(text));

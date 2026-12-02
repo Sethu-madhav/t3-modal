@@ -124,11 +124,12 @@ test("with no T3 token yet, the check counts as T3 not having answered, and the 
 });
 
 test("after T3 has answered, a failed check keeps the machine busy for up to 30 minutes without restarting its idle time", async () => {
-  const { idle, t3, after } = await tracker();
+  const { idle, t3, logs, after } = await tracker();
   await after(5_000);
   t3.status = 500;
 
   await after(5_000);
+  assert.deepEqual(logs, ["shell snapshot: HTTP 500"]);
   assert.equal(idle.status().agentsUnknown, true);
   assert.equal(idle.status().busy, true);
   assert.equal(idle.status().idleSecs, 10);
@@ -140,6 +141,18 @@ test("after T3 has answered, a failed check keeps the machine busy for up to 30 
   assert.equal(idle.status().agentsUnknown, false);
   assert.equal(idle.status().busy, false);
   assert.equal(idle.status().idleSecs, 1810);
+});
+
+test("an answer from T3 with no threads list counts as no answer", async () => {
+  const { idle, t3, logs, after } = await tracker();
+  await after(5_000);
+
+  t3.body = { error: "upgrading" };
+  await after(5_000);
+
+  assert.equal(idle.status().agentsUnknown, true);
+  assert.equal(idle.status().busy, true);
+  assert.ok(logs.includes("shell snapshot: no threads list"), logs.join("\n"));
 });
 
 test("a failed check forgets the threads the last good check saw, so can't tell still runs out", async () => {
@@ -242,6 +255,32 @@ test("nextDueAt skips work that is 2 minutes overdue, disabled, running, deliver
   assert.equal(idle.status().nextDueAt, W - 2 * MIN + 1);
 });
 
+test("a webhook stuck 2 minutes past its time doesn't hide a later one", async () => {
+  const { idle, db, after } = await tracker();
+  db.webhook("stuck", W - 2 * MIN);
+  db.webhook("later", W + 10 * MIN);
+
+  await after(5_000);
+  assert.equal(idle.status().nextDueAt, W + 10 * MIN);
+
+  db.webhook("just-due", W - 2 * MIN + 1);
+  await after(0);
+  assert.equal(idle.status().nextDueAt, W - 2 * MIN + 1);
+});
+
+test("a thread row that isn't JSON drops its query out, and the other due times and person events still count", async () => {
+  const { idle, db, logs, after } = await tracker();
+  db.task("task-1", iso(W + 10 * MIN));
+  db.brokenThread("t-1");
+  await after(5_000);
+  assert.equal(idle.status().nextDueAt, W + 10 * MIN);
+
+  db.event("thread.visited");
+  await after(5_000);
+  assert.equal(idle.status().idleSecs, 0);
+  assert.equal(logs.some((l) => l.startsWith("T3 state unavailable")), false);
+});
+
 test("a table this T3 lacks has nothing due", async () => {
   const dir = tempDir();
   const db = fakeDatabase(dir, { scheduled: false, threads: false });
@@ -265,6 +304,58 @@ test("work due within 5 minutes holds the machine", async () => {
   assert.equal(idle.status().workDue, true);
   assert.equal(idle.status().busy, true);
   assert.equal(idle.status().idleSecs, 0);
+});
+
+test("a due time 2 minutes past is never due, even while T3's database can't be read", async () => {
+  const { idle, db, after } = await tracker();
+  db.task("task-1", iso(W + 4 * MIN));
+  await after(5_000);
+  assert.equal(idle.status().workDue, true);
+  renameSync(db.path, `${db.path}.away`);
+
+  await after(6 * MIN - 1);
+  assert.equal(idle.status().nextDueAt, W + 4 * MIN);
+  assert.equal(idle.status().workDue, true);
+
+  await after(1);
+  const s = idle.status();
+  assert.equal(s.nextDueAt, null);
+  assert.equal(s.workDue, false);
+  assert.equal(s.busy, false);
+  assert.equal(idle.schedule().nextDueAt, null);
+});
+
+test("while T3 holds its database locked, nextDueAt keeps its last value and no person event is lost", async () => {
+  const { idle, db, logs, after } = await tracker();
+  db.task("task-1", iso(W + 10 * MIN));
+  await after(5_000);
+  db.event("thread.visited");
+  const unlock = db.lock();
+
+  await after(5_000);
+  assert.equal(idle.status().nextDueAt, W + 10 * MIN);
+  assert.equal(idle.status().idleSecs, 10);
+  assert.deepEqual(
+    logs.filter((l) => l.startsWith("T3 state unavailable")),
+    ["T3 state unavailable: database is locked"],
+  );
+
+  unlock();
+  await after(5_000);
+  assert.equal(idle.status().nextDueAt, W + 10 * MIN);
+  assert.equal(idle.status().idleSecs, 0);
+});
+
+test("a lock T3 holds for under a second only delays the look", async () => {
+  const { idle, db, logs, after } = await tracker();
+  await after(5_000);
+  db.task("task-1", iso(W + 10 * MIN));
+  await db.lockFor(300);
+
+  await after(5_000);
+
+  assert.equal(idle.status().nextDueAt, W + 10 * MIN);
+  assert.equal(logs.some((l) => l.startsWith("T3 state unavailable")), false);
 });
 
 test("an unreadable database is logged once, and the tick goes on", async () => {
@@ -307,6 +398,16 @@ test("CPU load above half a core, averaged over about 30 s, holds the machine, b
   assert.equal(idle.status().cpuBusy, true);
   assert.equal(idle.status().busy, true);
   assert.equal(idle.status().idleSecs, 0);
+});
+
+test("a tick with no CPU time passed since the last one keeps the CPU average", async () => {
+  const { idle, cpu, after } = await tracker();
+  cpu.cores = 2;
+  await after(60_000);
+
+  await idle.tick();
+
+  assert.equal(idle.status().cpuBusy, true);
 });
 
 test("CPU load holds the machine for at most 30 minutes after the last use", async () => {
@@ -431,8 +532,82 @@ test("a resume counts as use, so CPU load can hold the machine again", async () 
 
   clock.wall += 60_000;
   await idle.tick();
+  assert.equal(idle.status().cpuBusy, false);
 
+  await after(10_000);
   assert.equal(idle.status().cpuBusy, true);
+});
+
+test("a resume starts the CPU average over, because the counters across a sleep say nothing about load now", async () => {
+  const { idle, clock, cpu, after } = await tracker();
+  cpu.cores = 2;
+  await after(60_000);
+  assert.equal(idle.status().cpuBusy, true);
+
+  cpu.cores = 0;
+  clock.wall += 60_000;
+  cpu.total += 60_000 * 4;
+  cpu.busy += 60_000 * 4;
+  await idle.tick();
+
+  assert.equal(idle.status().cpuBusy, false);
+});
+
+test("a keep-awake set after a resume, before the next tick, holds", async () => {
+  const { idle, clock, after } = await tracker();
+  await after(5_000);
+
+  clock.wall += 60_000;
+  idle.keepAwake(30);
+  await idle.tick();
+
+  assert.equal(idle.status().keepAwakeSecs, 30 * 60);
+  assert.equal(idle.status().busy, true);
+});
+
+test("after a resume, status and the heartbeat show the keep-awake ended before the next tick", async () => {
+  const { idle, clock, after } = await tracker();
+  idle.keepAwake(60);
+  await after(5_000);
+
+  clock.wall += 60_000;
+  assert.equal(idle.schedule().keepAwakeUntil, 0);
+
+  const other = await tracker();
+  other.idle.keepAwake(60);
+  await other.after(5_000);
+  other.clock.wall += 60_000;
+  assert.equal(other.idle.status().keepAwakeSecs, 0);
+  assert.equal(other.idle.status().busy, false);
+});
+
+test("a keep-awake in force when a tick starts counts, even if it ends while T3 is slow to answer", async () => {
+  const { idle, t3, clock, after } = await tracker();
+  idle.keepAwake(1);
+  await after(55_000);
+
+  const release = t3.hold();
+  const ticking = idle.tick();
+  clock.wall += 10_000;
+  clock.mono += 10_000;
+  release();
+  await ticking;
+
+  assert.equal(idle.status().idleSecs, 0);
+});
+
+test("status reads the clock once, so busy agrees with keepAwakeSecs at every moment", async () => {
+  const { idle, clock, options, after } = await tracker();
+  idle.keepAwake(1);
+  const end = T0 + 60_000;
+  await after(55_000);
+  // A clock that moves 1 ms on every read.
+  options.clock = () => clock.wall++;
+  for (let before = 3; before >= 0; before--) {
+    clock.wall = end - before;
+    const s = idle.status();
+    assert.equal(s.busy, s.keepAwakeSecs > 0, `${before} ms before the end`);
+  }
 });
 
 test("activity restarts the idle time and lets CPU load hold the machine again", async () => {

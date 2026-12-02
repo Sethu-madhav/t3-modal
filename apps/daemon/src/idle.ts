@@ -67,6 +67,12 @@ export const CPU_HOLD_MS = 30 * 60_000;
  */
 export const RESUMED_GAP_MS = 30_000;
 
+/**
+ * How long a look at T3's database waits on a lock T3 holds, as during a checkpoint. The wait
+ * blocks the daemon, so it is short.
+ */
+const DB_BUSY_MS = 1_000;
+
 /** No sandbox lives longer than Modal's 24-hour limit. */
 const SANDBOX_LIFETIME_MS = 24 * 60 * 60_000;
 
@@ -137,8 +143,7 @@ export function createIdle(opts: IdleOptions) {
   let unknownSince: number | null = null;
   /** T3 boots after the daemon. Until T3 first answers, no agent can be mid-turn on it. */
   let t3Answered = false;
-  const unknownBusy = () => unknownSince !== null && opts.monotonic() - unknownSince < UNKNOWN_BUSY_MS;
-  const agentsBusy = () => agentsWorking() || unknownBusy();
+  const unknownBusy = (mono: number) => unknownSince !== null && mono - unknownSince < UNKNOWN_BUSY_MS;
 
   /** Last time an agent, a person or a keep-awake used the machine, on the monotonic clock. */
   let lastUsedAt = opts.monotonic();
@@ -179,7 +184,7 @@ export function createIdle(opts: IdleOptions) {
       cpuCheck.failed(`CPU load unavailable: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
-  const cpuBusy = () => cpuLoad > CPU_BUSY_CORES && opts.monotonic() - lastUsedAt < CPU_HOLD_MS;
+  const cpuBusy = (mono: number) => cpuLoad > CPU_BUSY_CORES && mono - lastUsedAt < CPU_HOLD_MS;
 
   /** T3's read-only token, which provisioning writes. Null until then. */
   function t3Token(): string | null {
@@ -200,15 +205,18 @@ export function createIdle(opts: IdleOptions) {
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) throw new Error(`shell snapshot: HTTP ${res.status}`);
-    const threads = ((await res.json()) as { threads?: ShellThread[] }).threads ?? [];
+    const threads = ((await res.json()) as { threads?: unknown }).threads;
+    // An answer without the list, as from a proxy or a T3 that is starting, tells nothing.
+    if (!Array.isArray(threads)) throw new Error("shell snapshot: no threads list");
     // A subagent T3 runs as its own thread here counts by its own state. A provider's own
     // background agent shows no runs of its own, so it holds the machine through its parent.
-    const here = new Set(threads.filter((t) => t.creationSource !== "provider").map((t) => t.id));
+    const shell = threads as ShellThread[];
+    const here = new Set(shell.filter((t) => t.creationSource !== "provider").map((t) => t.id));
     const ownWork = (task: BackgroundTask) => !(task.kind === "subagent" && here.has(task.childThreadId ?? ""));
     // T3 lists a watched pull request as a task. It holds the machine only while T3 awaits its checks.
     const holds = (task: BackgroundTask) => ownWork(task) && !(task.taskId.startsWith("pull-request-watch:") && task.awaited !== true);
     const running = (t: ShellThread) => t.activeRunId != null || t.activityRunStatus != null || LIVE_STATUSES.has(t.status ?? "");
-    const live = threads.filter((t) => (t.pendingBackgroundTasks ?? []).some(holds) || running(t));
+    const live = shell.filter((t) => (t.pendingBackgroundTasks ?? []).some(holds) || running(t));
     const subagents = live.filter((t) => t.lineage?.relationshipToParent === "subagent").length;
     return { threads: live.length - subagents, subagents, waiting: 0 };
   }
@@ -231,50 +239,65 @@ export function createIdle(opts: IdleOptions) {
 
   /** The last orchestration event looked at, or null before the first look. */
   let eventCursor: number | null = null;
-  /** When T3 next starts work on its own, ms since epoch, or null for never. */
+  /** When T3 next starts work on its own, ms since epoch, or null for never, as of the last good look. */
   let nextDueAt: number | null = null;
-  const dueSoon = () => nextDueAt !== null && nextDueAt - opts.clock() < DUE_SOON_MS;
+  /** nextDueAt, unless it is OVERDUE_MS past, as it gets while T3's database can't be read. */
+  const dueAt = (now: number) => (nextDueAt !== null && now - nextDueAt < OVERDUE_MS ? nextDueAt : null);
+  const dueSoon = (now: number) => {
+    const at = dueAt(now);
+    return at !== null && at - now < DUE_SOON_MS;
+  };
 
   /**
    * Reads T3's database. It sets nextDueAt and says whether a person acted since the last look. It
    * opens the database read-only and closes it before returning, so the daemon never holds a lock
-   * T3 could meet. A table this T3 version lacks has nothing due.
+   * T3 could meet. Everything is read in one transaction, which takes its snapshot at the first
+   * read, the events. A lock T3 holds then waits up to DB_BUSY_MS and throws, which leaves
+   * nextDueAt and the event cursor as they were. After that no read meets a lock, so a due-time
+   * read that fails means a table this T3 version lacks or a row it can't parse, and only that
+   * source drops out.
    */
-  function readT3State(): boolean {
-    const db = new DatabaseSync(opts.dbPath, { readOnly: true });
+  function readT3State(now: number): boolean {
+    const db = new DatabaseSync(opts.dbPath, { readOnly: true, timeout: DB_BUSY_MS });
     try {
-      const times = (sql: string) => {
+      db.exec("BEGIN");
+      let personActed = false;
+      if (eventCursor === null) {
+        eventCursor = Number((db.prepare("SELECT MAX(sequence) AS s FROM orchestration_events").get()?.s as number | null) ?? 0);
+      } else {
+        const events = db
+          .prepare(
+            `SELECT MAX(sequence) AS last, SUM(event_type IN (${PERSON_EVENTS.map(() => "?").join(",")})) AS person
+             FROM orchestration_events WHERE sequence > ?`,
+          )
+          .get(...PERSON_EVENTS, eventCursor);
+        eventCursor = (events?.last as number | null) ?? eventCursor;
+        personActed = Number(events?.person ?? 0) > 0;
+      }
+
+      const times = (sql: string, ...params: number[]) => {
         try {
-          return db.prepare(sql).all().map((r) => (typeof r.t === "string" ? Date.parse(r.t) : Number(r.t ?? NaN)));
+          return db
+            .prepare(sql)
+            .all(...params)
+            .map((r) => (typeof r.t === "string" ? Date.parse(r.t) : Number(r.t ?? NaN)));
         } catch {
           return [];
         }
       };
       const recovering = `FROM orchestration_v2_projection_threads
         WHERE deleted_at IS NULL AND json_extract(payload_json, '$.limitRecovery.autoResume') = 1`;
-      const now = opts.clock();
       const due = [
         // Parsed here, not compared as text, because T3's expanded years sort first as text.
         ...times(`SELECT next_run_at AS t FROM scheduled_tasks
           WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'`),
-        ...times(`SELECT MIN(due_at) AS t FROM scheduled_task_webhook_pending WHERE state = 'pending'`),
+        // A webhook stuck past its time must not hide a later one, so MIN skips it.
+        ...times(`SELECT MIN(due_at) AS t FROM scheduled_task_webhook_pending WHERE state = 'pending' AND due_at > ?`, now - OVERDUE_MS),
         ...times(`SELECT json_extract(payload_json, '$.limitRecovery.resetAt') AS t ${recovering}`),
         ...times(`SELECT json_extract(payload_json, '$.snoozedUntil') AS t ${recovering}`),
       ].filter((t) => Number.isFinite(t) && now - t < OVERDUE_MS);
       nextDueAt = due.length > 0 ? Math.min(...due) : null;
-
-      if (eventCursor === null) {
-        eventCursor = Number((db.prepare("SELECT MAX(sequence) AS s FROM orchestration_events").get()?.s as number | null) ?? 0);
-        return false;
-      }
-      const events = db
-        .prepare(
-          `SELECT MAX(sequence) AS last, SUM(event_type IN (${PERSON_EVENTS.map(() => "?").join(",")})) AS person
-           FROM orchestration_events WHERE sequence > ?`,
-        )
-        .get(...PERSON_EVENTS, eventCursor);
-      eventCursor = (events?.last as number | null) ?? eventCursor;
-      return Number(events?.person ?? 0) > 0;
+      return personActed;
     } finally {
       db.close();
     }
@@ -293,66 +316,104 @@ export function createIdle(opts: IdleOptions) {
       return 0;
     }
   })();
-  const keptAwake = () => opts.clock() < keepAwakeUntil;
+  const keptAwake = (now: number) => now < keepAwakeUntil;
 
-  /** Keeps the machine awake for minutes, until the sandbox ends for null, or ends a keep-awake for 0. */
-  function keepAwake(minutes: number | null): void {
-    keepAwakeUntil = minutes === null ? Infinity : minutes > 0 ? opts.clock() + minutes * 60_000 : 0;
+  function saveKeepAwake(until: number): void {
+    keepAwakeUntil = until;
     try {
       writeFileSync(opts.keepAwakePath, `${keepAwakeUntil} ${opts.bootId}`);
     } catch (e) {
       opts.log(`keep-awake not saved: ${e instanceof Error ? e.message : String(e)}`);
     }
-    if (minutes !== 0) touch();
-  }
-
-  /** What the heartbeat tells the controller. JSON has no Infinity, so until the sandbox ends goes as its last moment. */
-  function schedule() {
-    return { nextDueAt, keepAwakeUntil: keepAwakeUntil === Infinity ? opts.startedAt + SANDBOX_LIFETIME_MS : keepAwakeUntil };
   }
 
   sampleCpu();
-  let lastTickAt = opts.clock();
+  /** The last wall-clock read, to spot a resume. */
+  let lastSeenAt = opts.clock();
 
-  async function tick(): Promise<void> {
+  /**
+   * The wall clock, after handling a resume. A read more than RESUMED_GAP_MS after the last means
+   * the machine was frozen. Then the keep-awake ends, the resume counts as use, and the CPU average
+   * starts over, because the counters across the freeze say nothing about load now. Every entry
+   * point calls this first, so none acts on state from before the freeze.
+   */
+  function wallClock(): number {
     const now = opts.clock();
-    if (now - lastTickAt > RESUMED_GAP_MS) {
-      opts.log(`resumed after ${Math.round((now - lastTickAt) / 1000)} s, keep-awake ended`);
-      keepAwake(0);
+    if (now - lastSeenAt > RESUMED_GAP_MS) {
+      opts.log(`resumed after ${Math.round((now - lastSeenAt) / 1000)} s, keep-awake ended`);
+      saveKeepAwake(0);
+      cpuLoad = 0;
+      cpuPrev = null;
       touch();
     }
-    lastTickAt = now;
+    lastSeenAt = now;
+    return now;
+  }
+
+  /** Keeps the machine awake for minutes, until the sandbox ends for null, or ends a keep-awake for 0. */
+  function keepAwake(minutes: number | null): void {
+    const now = wallClock();
+    saveKeepAwake(minutes === null ? Infinity : minutes > 0 ? now + minutes * 60_000 : 0);
+    if (minutes !== 0) touch();
+  }
+
+  function activity(): void {
+    wallClock();
+    touch();
+  }
+
+  /**
+   * What the heartbeat tells the controller. JSON has no Infinity, so until the sandbox ends goes as
+   * its last moment.
+   */
+  function schedule() {
+    const now = wallClock();
+    return { nextDueAt: dueAt(now), keepAwakeUntil: keepAwakeUntil === Infinity ? opts.startedAt + SANDBOX_LIFETIME_MS : keepAwakeUntil };
+  }
+
+  async function tick(): Promise<void> {
+    const now = wallClock();
+    // A keep-awake in force when the tick starts counts, even if it ends while T3 answers.
+    const kept = keptAwake(now);
     sampleCpu();
+    // A freeze during this await is handled by the next entry point, which acts the same.
     await refreshWorking();
     let personActed = false;
     try {
-      personActed = readT3State();
+      personActed = readT3State(now);
       stateCheck.worked();
     } catch (e) {
       stateCheck.failed(`T3 state unavailable: ${e instanceof Error ? e.message : String(e)}`);
     }
     if (agentsWorking()) return touch();
     if (personActed) return touch();
-    if (keptAwake()) return touch();
-    if (cpuBusy()) return hold();
-    if (dueSoon()) return hold();
+    if (kept) return touch();
+    const mono = opts.monotonic();
+    if (cpuBusy(mono)) return hold();
+    if (dueSoon(now)) return hold();
   }
 
   function status(): IdleStatus {
+    const now = wallClock();
+    const mono = opts.monotonic();
+    const cpu = cpuBusy(mono);
+    const unknown = unknownBusy(mono);
+    const kept = keptAwake(now);
+    const due = dueSoon(now);
     return {
-      busy: agentsBusy() || cpuBusy() || keptAwake() || dueSoon(),
-      cpuBusy: cpuBusy(),
-      agentsUnknown: unknownBusy(),
+      busy: agentsWorking() || unknown || cpu || kept || due,
+      cpuBusy: cpu,
+      agentsUnknown: unknown,
       workingThreads: working.threads,
       workingSubagents: working.subagents,
       waitingThreads: working.waiting,
       keepAwakeForever: keepAwakeUntil === Infinity,
-      keepAwakeSecs: Number.isFinite(keepAwakeUntil) ? Math.max(0, Math.ceil((keepAwakeUntil - opts.clock()) / 1000)) : 0,
-      idleSecs: Math.floor((opts.monotonic() - lastActivityAt) / 1000),
-      nextDueAt,
-      workDue: dueSoon(),
+      keepAwakeSecs: kept && Number.isFinite(keepAwakeUntil) ? Math.ceil((keepAwakeUntil - now) / 1000) : 0,
+      idleSecs: Math.floor((mono - lastActivityAt) / 1000),
+      nextDueAt: dueAt(now),
+      workDue: due,
     };
   }
 
-  return { tick, status, activity: touch, keepAwake, schedule };
+  return { tick, status, activity, keepAwake, schedule };
 }
