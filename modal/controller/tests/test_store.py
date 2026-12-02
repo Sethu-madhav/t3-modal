@@ -6,6 +6,8 @@ import threading
 import time
 from dataclasses import replace
 
+import pytest
+
 from t3modal_controller.machines import new_machine
 from t3modal_controller.store import StateStore
 
@@ -40,6 +42,20 @@ def test_a_written_machine_reads_back(tmp_path):
 
 def test_an_unknown_machine_reads_as_none(tmp_path):
     assert StateStore(tmp_path, FakeVolume(tmp_path)).get("m_nope") is None
+
+
+@pytest.mark.parametrize("machine_id", ["../budget", "m_1/../../x", "m_1.json", "", "budget"])
+def test_an_id_that_is_not_a_machine_id_reads_nothing_and_writes_nothing(tmp_path, machine_id):
+    # machines/../budget.json resolves to this file.
+    (tmp_path / "budget.json").write_text(json.dumps(a_machine().to_json()))
+    store = StateStore(tmp_path, FakeVolume(tmp_path))
+    store.put(a_machine())  # the folder must exist for machines/.. to resolve
+
+    assert store.get(machine_id) is None
+    assert store.update(machine_id, lambda m: m) is None
+    with pytest.raises(ValueError):
+        store.put(a_machine(id=machine_id))
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()) == ["budget.json", "machines/m_1.json"]
 
 
 def test_each_write_commits_once_with_only_the_complete_file_in_place(tmp_path):
