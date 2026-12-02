@@ -106,14 +106,14 @@ def test_a_lease_2_minutes_old_is_taken_over_by_the_writer_that_claims_it_first(
 
     assert clock.sleeps == []
     assert inside["lock:m_1"] == {"owner": "me", "at": NOW_MS}
-    assert "takeover:m_1:old" in inside
+    assert inside["takeover:m_1:old"] == {"owner": "me", "at": NOW_MS}
 
 
 def test_a_writer_that_loses_the_takeover_keeps_waiting():
     d, clock = FakeDict(), FakeClock()
     stale = {"owner": "old", "at": NOW_MS - 120_000}
     d.data["lock:m_1"] = stale
-    d.data["takeover:m_1:old"] = "winner"
+    d.data["takeover:m_1:old"] = {"owner": "winner", "at": NOW_MS}
 
     with pytest.raises(StateLocked):
         with a_lease(d, clock).held("m_1"):
@@ -140,3 +140,60 @@ def test_a_write_that_raises_still_releases_the_lease():
             raise OSError("commit failed")
 
     assert d.data == {}
+
+
+def test_a_takeover_whose_winner_died_before_replacing_the_lease_is_taken_over_after_2_minutes():
+    d, clock = FakeDict(), FakeClock()
+    d.data["lock:m_1"] = {"owner": "old", "at": NOW_MS - 240_000}
+    d.data["takeover:m_1:old"] = {"owner": "winner", "at": NOW_MS - 120_000}
+
+    with a_lease(d, clock).held("m_1"):
+        inside = dict(d.data)
+
+    assert clock.sleeps == []
+    assert inside["lock:m_1"] == {"owner": "me", "at": NOW_MS}
+    assert inside["takeover:m_1:winner"] == {"owner": "me", "at": NOW_MS}
+
+
+def test_a_takeover_leaves_alone_a_lease_another_writer_took_after_the_old_one_was_released():
+    d, clock = FakeDict(), FakeClock()
+    d.data["lock:m_1"] = {"owner": "old", "at": NOW_MS - 120_000}
+    fresh = {"owner": "fresh", "at": NOW_MS}
+    put = d.put
+
+    def put_after_the_old_holder_releases(key, value, *, skip_if_exists=False):
+        if key == "takeover:m_1:old":
+            d.data["lock:m_1"] = fresh  # the old holder released, and a third writer took the lease
+        return put(key, value, skip_if_exists=skip_if_exists)
+
+    d.put = put_after_the_old_holder_releases
+
+    with pytest.raises(StateLocked):
+        with a_lease(d, clock).held("m_1"):
+            pass
+
+    assert d.data["lock:m_1"] == fresh
+
+
+class DictThatFailsAfterTheLeaseIsTaken(FakeDict):
+    def get(self, key, default=None):
+        raise ConnectionError("Modal Dict unreachable")
+
+
+def test_a_release_that_fails_leaves_the_write_done_and_the_lease_to_expire():
+    d, clock = DictThatFailsAfterTheLeaseIsTaken(), FakeClock()
+    wrote = []
+
+    with a_lease(d, clock).held("m_1"):
+        wrote.append(True)
+
+    assert wrote == [True]
+    assert d.data["lock:m_1"] == {"owner": "me", "at": NOW_MS}
+
+
+def test_a_release_that_fails_keeps_the_writers_own_error():
+    d, clock = DictThatFailsAfterTheLeaseIsTaken(), FakeClock()
+
+    with pytest.raises(ValueError, match="busy"):
+        with a_lease(d, clock).held("m_1"):
+            raise ValueError("busy")

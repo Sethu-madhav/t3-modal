@@ -64,5 +64,5 @@ def test_a_lease_2_minutes_old_is_taken_over_by_one_writer_only():
         log(f"{first[0]} took the lease over, and {second[0]} started {second[1] - first[2]:.2f} s after it ended")
 
         assert second[1] >= first[2]
-        assert d.get("takeover:m_1:dead") == first[0]
+        assert d.get("takeover:m_1:dead")["owner"] == first[0]
         assert d.get("lock:m_1") is None

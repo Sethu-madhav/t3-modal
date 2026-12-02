@@ -5,6 +5,7 @@ them. A writer holds the lease for one read, change and write, about 1 second.
 """
 
 import secrets
+import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, Protocol
@@ -54,23 +55,41 @@ class Lease:
         try:
             yield
         finally:
-            # A get and then a pop, since the Dict can't remove a key only if it holds a value. A
-            # takeover between the two loses the new owner's lease, which §6.2 accepts with the
-            # stalled holder.
+            self._release(key, owner)
+
+    def _release(self, key: str, owner: str) -> None:
+        """A get and then a pop, since the Dict can't remove a key only if it holds a value. A takeover
+        between the two loses the new owner's lease, which §6.2 accepts with the stalled holder. If
+        the Dict fails, the write has already committed, so the error is only logged and the lease
+        expires 2 minutes later."""
+        try:
             current = self._d.get(key)
             if current is not None and current["owner"] == owner:
                 self._d.pop(key, None)
+        except Exception:
+            traceback.print_exc()
 
     def _took_over(self, machine_id: str, owner: str) -> bool:
         """Takes an expired lease. The Dict has no compare-and-swap, so of the writers that see the
-        same expired lease, only the first to add its takeover key may replace it. Takeover keys
-        stay in the Dict, since removing one would let a slow writer claim it again."""
+        same expired lease, only the first to add its claim, takeover:<id>:<old owner>, may replace
+        it. Claims stay in the Dict, since removing one would let a slow writer claim it again."""
         key = f"lock:{machine_id}"
         now_ms = self._clock_ms()
         current = self._d.get(key)
         if current is None or now_ms - current["at"] < EXPIRY_MS:
             return False
-        if not self._d.put(f"takeover:{machine_id}:{current['owner']}", owner, skip_if_exists=True):
+        target = current["owner"]
+        while not self._d.put(f"takeover:{machine_id}:{target}", {"owner": owner, "at": now_ms}, skip_if_exists=True):
+            # Another writer claimed it first. If its claim is 2 minutes old and the lease still
+            # names the old owner, that writer died before replacing the lease, so its claim can be
+            # taken over in turn.
+            prior = self._d.get(f"takeover:{machine_id}:{target}")
+            if prior is None or now_ms - prior["at"] < EXPIRY_MS:
+                return False
+            target = prior["owner"]
+        # The old holder may have released, and another writer taken the lease, since the read above.
+        # Reading again narrows that window to the 2 calls below, as no compare-and-swap exists.
+        if self._d.get(key) != current:
             return False
         self._d.put(key, {"owner": owner, "at": now_ms})
         return True
