@@ -2,10 +2,16 @@
 (implementation.md §6.2, §6.6, §9.2, §9.3)."""
 
 import json
+import threading
+import time
+from dataclasses import replace
 
+import pytest
 from fastapi.testclient import TestClient
 from t3modal_controller.controller import Controller
+from t3modal_controller.lease import Lease
 from t3modal_controller.store import StateStore
+from test_lease import FakeDict
 from test_api import (  # noqa: F401 (client and cloud are fixtures)
     AUTH,
     CONTROLLER_URL,
@@ -248,6 +254,7 @@ class Hold:
             store=store, ops=ops, cloud=cloud, clock_ms=lambda: self.now_ms, hmac_key=HMAC_KEY, controller_url=CONTROLLER_URL
         )
         self.on = False
+        self.ops = ops
         self.perform = controller.perform
         self.client = TestClient(
             api_with(
@@ -274,17 +281,20 @@ def test_a_machine_that_is_stopping_is_busy(tmp_path, cloud):
     assert machine(client, machine_id)["power"] == "stopping"
 
 
-def test_a_machine_that_is_starting_is_busy(tmp_path, cloud):
+def test_a_machine_that_is_starting_is_busy_and_a_second_wake_joins_its_operation(tmp_path, cloud):
     hold = Hold(tmp_path, cloud)
     client = hold.client
     machine_id, secret, sandbox_id, _ = a_running_machine(client)
     sleep(client, machine_id, secret, sandbox_id)
     hold.on = True
-    assert wake(client, machine_id).status_code == 202
+    first = wake(client, machine_id)
+    assert first.status_code == 202
 
-    for r in (sleep(client, machine_id, secret, sandbox_id), wake(client, machine_id), checkpoint(client, machine_id), terminate(client, machine_id), delete(client, machine_id)):
+    for r in (sleep(client, machine_id, secret, sandbox_id), checkpoint(client, machine_id), terminate(client, machine_id), delete(client, machine_id)):
         assert r.status_code == 409
         assert r.json()["error"] == "busy"
+    second = wake(client, machine_id)
+    assert (second.status_code, second.json()) == (202, {"opId": first.json()["opId"]})
     assert cloud.terminated == [sandbox_id]  # by the sleep before the wake
     assert machine(client, machine_id)["power"] == "starting"
 
@@ -840,3 +850,417 @@ def test_one_machines_secret_cannot_sleep_another_machine(client, cloud):
     assert r.status_code == 403
     assert machine(client, a_id)["power"] == "running"
     assert cloud.snapshots == []
+
+
+class TwoContainers:
+    """2 API containers over one state folder, each with its own process lock, sharing the cloud, the
+    operations and the lease Dict. An operation runs only when the test calls run."""
+
+    def __init__(self, tmp_path, cloud):
+        leases, ops = FakeDict(), {}
+        self.ops = ops
+        self.launched: list[str] = []
+
+        def container():
+            lease = Lease(leases, clock_ms=lambda: time.time_ns() // 1_000_000, sleep=time.sleep)
+            store = StateStore(tmp_path, FakeVolume(), lock=threading.Lock(), lease=lease)
+            return TestClient(api_with(store=store, cloud=cloud, ops=ops, run_op=self.launched.append))
+
+        self.a, self.b = container(), container()
+        self.run = Controller(
+            store=StateStore(tmp_path, FakeVolume()), ops=ops, cloud=cloud, clock_ms=lambda: NOW_MS, hmac_key=HMAC_KEY, controller_url=CONTROLLER_URL
+        ).perform
+
+    def a_stopped_machine(self) -> str:
+        r = create(self.a).json()
+        self.run(r["opId"])
+        assert terminate(self.a, r["id"]).status_code == 200
+        self.launched.clear()
+        return r["id"]
+
+
+def at_once(*requests):
+    """Sends the requests from separate threads at the same moment and returns the answers in order."""
+    ready = threading.Barrier(len(requests))
+    answers = [None] * len(requests)
+
+    def send(i, request):
+        ready.wait()
+        answers[i] = request()
+
+    threads = [threading.Thread(target=send, args=(i, r)) for i, r in enumerate(requests)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    return answers
+
+
+def test_two_wakes_at_once_from_two_containers_start_one_sandbox_and_share_one_operation(tmp_path, cloud):
+    two = TwoContainers(tmp_path, cloud)
+    machine_id = two.a_stopped_machine()
+
+    first, second = at_once(lambda: wake(two.a, machine_id), lambda: wake(two.b, machine_id))
+
+    assert (first.status_code, second.status_code) == (202, 202), (first.json(), second.json())
+    assert first.json()["opId"] == second.json()["opId"]
+    assert two.launched == [first.json()["opId"]]
+    assert [op["id"] for op in two.ops.values() if op["kind"] == "wake"] == two.launched
+    two.run(two.launched[0])
+    m = machine(two.a, machine_id)
+    assert (m["power"], m["sandboxId"]) == ("running", "sb-2")
+    assert len(cloud.created) == 2  # the create's sandbox, then the wake's
+
+
+def test_a_wake_while_a_create_is_starting_the_machine_joins_the_create(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    hold.on = True
+    created = create(hold.client).json()
+
+    r = wake(hold.client, created["id"])
+
+    assert (r.status_code, r.json()) == (202, {"opId": created["opId"]})
+    assert cloud.created == []
+
+
+def state_file(tmp_path, machine_id):
+    """The machine's state file, whose format §6.2 documents."""
+    return json.loads((tmp_path / "machines" / f"{machine_id}.json").read_text())
+
+
+def test_the_state_file_names_the_starting_operation_only_while_the_machine_is_starting(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    hold.on = True
+    created = create(hold.client).json()
+    assert state_file(tmp_path, created["id"])["startOpId"] == created["opId"]
+
+    hold.perform(created["opId"])
+    assert state_file(tmp_path, created["id"])["power"] == "running"
+    assert state_file(tmp_path, created["id"])["startOpId"] is None
+
+    terminate(hold.client, created["id"])
+    cloud.fail_with = "VM sandbox could not start"
+    woke = wake(hold.client, created["id"]).json()
+    hold.perform(woke["opId"])
+    assert state_file(tmp_path, created["id"])["power"] == "stopped"
+    assert state_file(tmp_path, created["id"])["startOpId"] is None
+
+
+def requests_while_the_sandbox_ends(client, cloud, machine_id, secret, sandbox_id):
+    """Makes the cloud send a sleep, a wake and a read of the machine while it ends the sandbox, and
+    returns their answers."""
+    seen = {}
+    end = cloud.terminate
+
+    def end_after_the_requests(ending):
+        if not seen:
+            seen["sleep"] = sleep(client, machine_id, secret, sandbox_id)
+            seen["wake"] = wake(client, machine_id)
+            seen["power"] = machine(client, machine_id)["power"]
+        end(ending)
+
+    cloud.terminate = end_after_the_requests
+    return seen
+
+
+@pytest.mark.parametrize("end", [terminate, delete])
+def test_terminate_and_delete_make_the_machine_busy_while_its_sandbox_ends(client, cloud, end):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    seen = requests_while_the_sandbox_ends(client, cloud, machine_id, secret, sandbox_id)
+
+    assert end(client, machine_id).status_code == 200
+
+    assert seen["power"] == "stopping"
+    for kind in ("sleep", "wake"):
+        assert (seen[kind].status_code, seen[kind].json()["error"]) == (409, "busy"), kind
+    assert cloud.terminated == [sandbox_id]
+    assert cloud.snapshots == []
+
+
+def new_endpoints(client, machine_id):
+    return client.post(f"/machines/{machine_id}/endpoints", headers=AUTH)
+
+
+def test_new_endpoints_give_a_running_machine_fresh_tokens_and_store_them(client, cloud):
+    machine_id, _, sandbox_id, _ = a_running_machine(client)
+
+    r = new_endpoints(client, machine_id)
+
+    assert r.status_code == 200
+    assert r.json()["endpoints"] == {
+        "t3": {"url": f"https://{sandbox_id}-3773.example", "token": f"tok-{sandbox_id}-3773-2"},
+        "daemon": {"url": f"https://{sandbox_id}-3774.example", "token": f"tok-{sandbox_id}-3774-2"},
+    }
+    assert machine(client, machine_id)["endpoints"] == r.json()["endpoints"]
+    assert len(cloud.created) == 1
+
+
+def test_new_endpoints_for_a_stopped_or_missing_machine_are_refused(client, cloud):
+    machine_id, _, _, _ = a_running_machine(client)
+    terminate(client, machine_id)
+
+    stopped, missing = new_endpoints(client, machine_id), new_endpoints(client, "m_nope")
+
+    assert (stopped.status_code, stopped.json()["error"]) == (409, "not_running")
+    assert (missing.status_code, missing.json()["error"]) == (404, "not_found")
+    assert machine(client, machine_id)["endpoints"] is None
+
+
+def test_new_endpoints_for_a_starting_or_stopping_machine_are_busy_and_a_checkpoint_does_not_stop_them(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    checkpointing, _, _, _ = a_running_machine(client)
+    stopping, secret, sandbox_id, _ = a_running_machine(client)
+    hold.on = True
+    starting = create(client).json()["id"]
+    assert checkpoint(client, checkpointing).status_code == 202
+    assert sleep(client, stopping, secret, sandbox_id).status_code == 202
+
+    for machine_id in (starting, stopping):
+        r = new_endpoints(client, machine_id)
+        assert (r.status_code, r.json()["error"]) == (409, "busy"), machine_id
+    assert new_endpoints(client, checkpointing).status_code == 200
+
+
+def test_new_endpoints_made_while_the_machine_moved_to_another_sandbox_are_not_stored(client, cloud):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    connect = cloud.connect
+    moved = []
+
+    def connect_while_the_machine_sleeps_and_wakes(ending, port):
+        if not moved:
+            moved.append(True)
+            sleep(client, machine_id, secret, sandbox_id)
+            wake(client, machine_id)
+        return connect(ending, port)
+
+    cloud.connect = connect_while_the_machine_sleeps_and_wakes
+
+    r = new_endpoints(client, machine_id)
+
+    assert (r.status_code, r.json()["error"]) == (409, "busy")
+    m = machine(client, machine_id)
+    assert m["sandboxId"] == "sb-2"
+    assert m["endpoints"]["t3"]["url"] == "https://sb-2-3773.example"
+
+
+def test_new_endpoints_are_made_once_a_dead_sleeps_mark_expires(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    hold.on = True
+    sleep(client, machine_id, secret, sandbox_id)
+    hold.now_ms = NOW_MS + 21 * 60_000
+
+    r = new_endpoints(client, machine_id)
+
+    assert r.status_code == 200
+    assert r.json()["endpoints"]["t3"]["token"] == f"tok-{sandbox_id}-3773-2"
+    assert machine(client, machine_id)["power"] == "running"
+
+
+def test_a_wake_that_adopts_a_sandbox_still_running_under_the_machines_name_stores_fresh_tokens(client, cloud):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    end = cloud.terminate
+    a_cloud_whose_sandboxes_will_not_end(cloud)
+    sleep(client, machine_id, secret, sandbox_id)  # stopped in the state, still running on Modal
+    cloud.terminate = end
+
+    r = wake(client, machine_id)
+
+    assert client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()["status"] == "done"
+    m = machine(client, machine_id)
+    assert (m["power"], m["sandboxId"]) == ("running", sandbox_id)
+    assert m["endpoints"]["t3"]["token"] == f"tok-{sandbox_id}-3773-2"
+    assert m["endpoints"]["daemon"]["token"] == f"tok-{sandbox_id}-3774-2"
+    assert len(cloud.created) == 1
+
+
+class OpsThatFailToWrite(dict):
+    def __setitem__(self, key, value):
+        raise ConnectionError("Modal Dict unreachable")
+
+
+def test_a_wake_whose_operation_cannot_be_recorded_leaves_the_machine_stopped(tmp_path, cloud):
+    client = TestClient(api_with(store=StateStore(tmp_path, FakeVolume()), cloud=cloud), raise_server_exceptions=False)
+    machine_id, _, _, _ = a_running_machine(client)
+    terminate(client, machine_id)
+    failing = TestClient(api_with(store=StateStore(tmp_path, FakeVolume()), cloud=cloud, ops=OpsThatFailToWrite()), raise_server_exceptions=False)
+
+    assert wake(failing, machine_id).status_code == 500
+
+    assert machine(client, machine_id)["power"] == "stopped"
+    assert state_file(tmp_path, machine_id)["startOpId"] is None
+
+
+@pytest.mark.parametrize("ended", ["failed", "done", "missing"])
+def test_a_wake_of_a_machine_left_starting_by_an_operation_that_ended_starts_a_new_wake(tmp_path, cloud, ended):
+    hold = Hold(tmp_path, cloud)
+    machine_id, secret, sandbox_id, _ = a_running_machine(hold.client)
+    sleep(hold.client, machine_id, secret, sandbox_id)
+    hold.on = True
+    stuck = wake(hold.client, machine_id).json()["opId"]
+    if ended == "missing":
+        del hold.ops[stuck]
+    else:
+        hold.ops[stuck]["status"] = ended  # its worker ended the operation but never wrote the machine
+    hold.on = False
+
+    r = wake(hold.client, machine_id)
+
+    assert r.status_code == 202
+    assert r.json()["opId"] != stuck
+    assert hold.ops[r.json()["opId"]]["status"] == "done"
+    assert machine(hold.client, machine_id)["power"] == "running"
+
+
+class StoreThatReadsAStaleStoppedMachineOnce(StateStore):
+    """Once armed, its next plain read shows the machine stopped, as a read just before another
+    container's wake finished would."""
+
+    armed = False
+
+    def get(self, machine_id):
+        m = super().get(machine_id)
+        if self.armed and m is not None:
+            self.armed = False
+            return replace(m, power="stopped", sandbox_id=None, endpoints=None)
+        return m
+
+
+def test_a_wake_that_finds_the_machine_running_by_the_time_it_writes_returns_its_urls(tmp_path, cloud):
+    store = StoreThatReadsAStaleStoppedMachineOnce(tmp_path, FakeVolume())
+    client = TestClient(api_with(store=store, cloud=cloud))
+    machine_id, _, sandbox_id, _ = a_running_machine(client)
+    store.armed = True
+
+    r = wake(client, machine_id)
+
+    assert r.status_code == 200
+    assert r.json()["sandboxId"] == sandbox_id
+    assert len(cloud.created) == 1
+    assert machine(client, machine_id)["power"] == "running"
+
+
+class StoreThatWakesBeforeItDeletes(StateStore):
+    """Sends a wake just before it removes a machine's state, as another client could."""
+
+    wake = None
+
+    def delete(self, machine_id, **kwargs):
+        if self.wake is not None:
+            self.answer, self.wake = self.wake(machine_id), None
+        return super().delete(machine_id, **kwargs)
+
+
+def test_a_wake_while_delete_removes_the_state_is_busy_and_boots_nothing(tmp_path, cloud):
+    store = StoreThatWakesBeforeItDeletes(tmp_path, FakeVolume())
+    client = TestClient(api_with(store=store, cloud=cloud))
+    machine_id, _, sandbox_id, _ = a_running_machine(client)
+    store.wake = lambda machine_id: wake(client, machine_id)
+
+    assert delete(client, machine_id).status_code == 200
+
+    assert store.answer.status_code == 409
+    assert len(cloud.created) == 1
+    assert cloud.terminated == [sandbox_id]
+    assert client.get(f"/machines/{machine_id}", headers=AUTH).status_code == 404
+
+
+class StoreThatCannotDelete(StateStore):
+    def delete(self, machine_id, **kwargs):
+        raise OSError("Volume commit failed")
+
+
+def test_a_delete_whose_state_will_not_go_leaves_the_machine_stopped_with_its_images(tmp_path, cloud):
+    client = TestClient(api_with(store=StoreThatCannotDelete(tmp_path, FakeVolume()), cloud=cloud), raise_server_exceptions=False)
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    checkpoint(client, machine_id)
+
+    r = delete(client, machine_id)
+
+    assert (r.status_code, r.json()["error"]) == (502, "delete_failed")
+
+    m = machine(client, machine_id)
+    assert (m["power"], m["sandboxId"]) == ("stopped", None)
+    assert [i["id"] for i in m["images"]] == ["im-1"]
+    assert cloud.terminated == [sandbox_id]
+    assert cloud.deleted_images == []
+
+
+def test_new_endpoints_whose_tokens_cannot_be_made_answer_502_and_keep_the_old_tokens(client, cloud):
+    machine_id, _, _, _ = a_running_machine(client)
+    before = machine(client, machine_id)["endpoints"]
+    cloud.fail_connect = "connect token refused"
+
+    r = new_endpoints(client, machine_id)
+
+    assert (r.status_code, r.json()["error"]) == (502, "connect_failed")
+    assert machine(client, machine_id)["endpoints"] == before
+
+
+def test_new_endpoints_that_fail_because_the_machine_was_terminated_meanwhile_answer_not_running(client, cloud):
+    machine_id, _, _, _ = a_running_machine(client)
+
+    def connect_to_a_sandbox_that_ends_first(sandbox_id, port):
+        terminate(client, machine_id)
+        raise RuntimeError(f"sandbox {sandbox_id} has finished")
+
+    cloud.connect = connect_to_a_sandbox_that_ends_first
+
+    r = new_endpoints(client, machine_id)
+
+    assert (r.status_code, r.json()["error"]) == (409, "not_running")
+
+
+def test_a_wake_whose_state_write_fails_leaves_no_operation_behind(tmp_path, cloud):
+    ops = {}
+    # The create writes twice and the sleep twice, so the wake's write is the 5th.
+    store = StoreThatFailsOneWrite(tmp_path, failing_write=5)
+    client = TestClient(api_with(store=store, cloud=cloud, ops=ops), raise_server_exceptions=False)
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    sleep(client, machine_id, secret, sandbox_id)
+    kinds = [op["kind"] for op in ops.values()]
+
+    assert wake(client, machine_id).status_code == 500
+
+    assert [op["kind"] for op in ops.values()] == kinds
+    assert machine(client, machine_id)["power"] == "stopped"
+
+
+def test_new_endpoints_that_fail_because_the_machine_moved_meanwhile_are_busy(client, cloud):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+
+    def connect_to_a_sandbox_that_sleeps_first(ending, port):
+        cloud.connect = connect
+        sleep(client, machine_id, secret, sandbox_id)
+        wake(client, machine_id)
+        raise RuntimeError(f"sandbox {ending} has finished")
+
+    connect, cloud.connect = cloud.connect, connect_to_a_sandbox_that_sleeps_first
+
+    r = new_endpoints(client, machine_id)
+
+    assert (r.status_code, r.json()["error"]) == (409, "busy")
+    assert machine(client, machine_id)["sandboxId"] == "sb-2"
+
+
+def test_a_delete_whose_sandbox_took_20_minutes_to_end_keeps_a_machine_another_operation_took_meanwhile(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, _, _, _ = a_running_machine(client)
+    hold.on = True
+    end = cloud.terminate
+
+    def end_after_21_minutes(sandbox_id):
+        hold.now_ms += 21 * 60_000  # the stopping mark is dead, so a checkpoint may begin
+        assert checkpoint(client, machine_id).status_code == 202
+        end(sandbox_id)
+
+    cloud.terminate = end_after_21_minutes
+
+    r = delete(client, machine_id)
+
+    assert (r.status_code, r.json()["error"]) == (409, "busy")
+    assert client.get(f"/machines/{machine_id}", headers=AUTH).status_code == 200
+    assert cloud.deleted_images == []

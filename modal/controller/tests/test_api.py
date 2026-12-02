@@ -65,6 +65,7 @@ class FakeCloud:
         self.silent_images: set[str] = set()  # images whose daemon never answers
         self.daemon_waits: list[str] = []
         self.deleted_images: list[str] = []
+        self.tokens_made: dict[tuple[str, int], int] = {}
         self.snapshot_error: Exception | None = None
         self.secrets: dict[str, dict] = {}  # kind -> {"values", "setAt"}
         self.put_error: Exception | None = None
@@ -85,9 +86,11 @@ class FakeCloud:
         return self.booted.get(sandbox_id) not in self.silent_images
 
     def connect(self, sandbox_id: str, port: int) -> Endpoint:
+        """Each later connect to the same port makes a new token, as Modal does."""
         if self.fail_connect:
             raise RuntimeError(self.fail_connect)
-        return Endpoint(url=f"https://{sandbox_id}-{port}.example", token=f"tok-{sandbox_id}-{port}")
+        self.tokens_made[(sandbox_id, port)] = n = self.tokens_made.get((sandbox_id, port), 0) + 1
+        return Endpoint(url=f"https://{sandbox_id}-{port}.example", token=f"tok-{sandbox_id}-{port}" + ("" if n == 1 else f"-{n}"))
 
     def terminate(self, sandbox_id: str) -> None:
         self.terminated.append(sandbox_id)
