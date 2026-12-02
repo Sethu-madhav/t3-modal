@@ -230,12 +230,17 @@ class Controller:
             after = self.store.update(m.id, sleep)
             if after is None:
                 raise RuntimeError(f"machine {m.id} no longer exists")
+        except IllegalTransition:
+            # Another run of this sleep finished first and recorded its own image.
+            self._delete_image(image.id)
+            self._report_sleep_end(op_id, self.store.get(m.id))
+            return
         except Exception as e:
             # Without the state, a wake can't find the image, so the sandbox keeps running. Nothing
             # else records the image, so its storage leaks (§6.6).
             traceback.print_exc()
             print(f"sleep {op_id}: image {image.id} is not in machine {m.id}'s state")
-            self.ops[op_id] = {**op, "status": "failed", "error": f"{type(e).__name__}: {e}", "imageId": image.id}
+            self._fail_sleep(op_id, f"{type(e).__name__}: {e}", imageId=image.id)
             return
         assert before is not None
         for old in [image, *before.images]:
@@ -243,7 +248,7 @@ class Controller:
                 self._delete_image(old.id)
         # The machine is stopped and names no sandbox, so if this fails, Cleanup ends it (§6.4).
         self._end_unless_current(m.sandbox_id, None)
-        self.ops[op_id] = {**op, "status": "done"}
+        self._end_op(op_id, "done")
 
     def _checkpoint(self, op_id: str) -> None:
         """Saves the disk and records the image. The sandbox keeps running (§9.7)."""
@@ -251,8 +256,7 @@ class Controller:
         m = self.store.get(op["machineId"])
         if m is None or m.checkpointing_since is None or m.sandbox_id is None:
             # Modal ran this call again after an earlier run ended, which recorded how it ended.
-            if op["status"] == "running":
-                self.ops[op_id] = {**op, "status": "failed", "error": "no checkpoint in progress"}
+            self._end_op(op_id, "failed", error="no checkpoint in progress")
             return
         try:
             image = Image(self.cloud.snapshot(m.sandbox_id), "checkpoint", self.clock_ms())
@@ -270,17 +274,29 @@ class Controller:
             after = self.store.update(m.id, checkpoint)
             if after is None:
                 raise RuntimeError(f"machine {m.id} no longer exists")
+        except IllegalTransition:
+            # Another run of this checkpoint ended first and recorded how it ended.
+            self._delete_image(image.id)
+            self._end_op(op_id, "failed", error="no checkpoint in progress")
+            return
         except Exception as e:
-            # Nothing else records the image, so its storage leaks (§6.6). The mark expires in 20 minutes.
+            # Nothing else records the image, so its storage leaks (§6.6).
             traceback.print_exc()
             print(f"checkpoint {op_id}: image {image.id} is not in machine {m.id}'s state")
-            self.ops[op_id] = {**op, "status": "failed", "error": f"{type(e).__name__}: {e}", "imageId": image.id}
+            self._fail_checkpoint(op_id, f"{type(e).__name__}: {e}", imageId=image.id)
             return
         assert before is not None
         for old in before.images:
             if old not in after.images:
                 self._delete_image(old.id)
-        self.ops[op_id] = {**op, "status": "done"}
+        self._end_op(op_id, "done")
+
+    def _end_op(self, op_id: str, status: str, **result: Any) -> None:
+        """Records how an operation ended, unless it already has. Modal can run an operation again
+        after it ended, and that run must not rewrite the first run's result."""
+        op = self.ops[op_id]
+        if op["status"] == "running":
+            self.ops[op_id] = {**op, "status": status, **result}
 
     def _delete_image(self, image_id: str) -> None:
         """Deletes an image the state no longer names. A failure only leaks its storage."""
@@ -298,8 +314,7 @@ class Controller:
         """
         op = self.ops[op_id]
         m = self.store.get(op["machineId"])
-        assert m is not None, f"operation {op_id} names a missing machine"
-        if m.power != "starting":
+        if m is None or m.power != "starting":
             self._report_end(op_id, m)
             return
         sandbox_id = None
@@ -326,7 +341,8 @@ class Controller:
                     if tried == len(candidates) - 1:
                         raise
                     traceback.print_exc()
-                    self._end_unless_current(sandbox_id, None)
+                    # Another run of this operation may have started the machine on this sandbox.
+                    self._end_unless_current(sandbox_id, self.store.get(m.id))
                     sandbox_id = None
             failed = tuple(i for i in candidates[:tried] if i is not None)
             now_ms = self.clock_ms()
@@ -348,7 +364,7 @@ class Controller:
                 self._end_unless_current(sandbox_id, seen)
                 self._report_end(op_id, seen)
                 return
-            self.ops[op_id] = {**op, "status": "done"}
+            self._end_op(op_id, "done")
         except Exception as e:
             self.fail(op_id, f"{type(e).__name__}: {e}", sandbox_id=sandbox_id)
 
@@ -357,19 +373,19 @@ class Controller:
         stopped, and failed otherwise."""
         op = self.ops[op_id]
         if m is not None and m.power == "stopped":
-            self.ops[op_id] = {**op, "status": "done"}
+            self._end_op(op_id, "done")
         else:
-            self.ops[op_id] = {**op, "status": "failed", "error": f"machine is {m.power}" if m else "machine no longer exists"}
+            self._end_op(op_id, "failed", error=f"machine is {m.power}" if m else "machine no longer exists")
 
     def _report_end(self, op_id: str, m: Machine | None) -> None:
         """Ends an operation whose machine has already left starting. It is done if the machine is
         running, and failed otherwise."""
         op = self.ops[op_id]
         if m is not None and m.power == "running":
-            self.ops[op_id] = {**op, "status": "done"}
+            self._end_op(op_id, "done")
         else:
             error = (m.error if m else None) or (f"machine is {m.power}" if m else "machine no longer exists")
-            self.ops[op_id] = {**op, "status": "failed", "error": error}
+            self._end_op(op_id, "failed", error=error)
 
     def _end_unless_current(self, sandbox_id: str | None, m: Machine | None) -> None:
         """Ends a sandbox this run started, unless machine m runs on it."""
@@ -389,8 +405,9 @@ class Controller:
         else:
             self._fail_start(op_id, error, sandbox_id=sandbox_id)
 
-    def _fail_sleep(self, op_id: str, error: str) -> None:
-        """Ends a sleep that saved nothing as failed, and returns its machine to running."""
+    def _fail_sleep(self, op_id: str, error: str, **result: Any) -> None:
+        """Ends a sleep as failed and returns its machine to running. The sandbox keeps running, since
+        the state names no image of it."""
         op = self.ops[op_id]
         try:
             self.store.update(op["machineId"], sleep_failed)
@@ -399,16 +416,16 @@ class Controller:
             return
         except Exception:
             traceback.print_exc()
-        self.ops[op_id] = {**op, "status": "failed", "error": error}
+        self._end_op(op_id, "failed", error=error, **result)
 
-    def _fail_checkpoint(self, op_id: str, error: str) -> None:
-        """Ends a checkpoint that saved nothing as failed, and clears its machine's mark."""
+    def _fail_checkpoint(self, op_id: str, error: str, **result: Any) -> None:
+        """Ends a checkpoint as failed and clears its machine's mark."""
         op = self.ops[op_id]
         try:
             self.store.update(op["machineId"], checkpoint_failed)
         except Exception:
             traceback.print_exc()
-        self.ops[op_id] = {**op, "status": "failed", "error": error}
+        self._end_op(op_id, "failed", error=error, **result)
 
     def _fail_start(self, op_id: str, error: str, *, sandbox_id: str | None = None) -> None:
         """Ends a create or wake operation as failed, stops its machine and ends the sandbox this run started.
@@ -432,7 +449,7 @@ class Controller:
         except Exception:
             traceback.print_exc()
         self._end_unless_current(sandbox_id, None)
-        self.ops[op_id] = {**op, "status": "failed", "error": error}
+        self._end_op(op_id, "failed", error=error)
 
     def terminate(self, machine_id: str) -> Machine | None:
         """Ends the machine's sandbox without a snapshot and marks it stopped. None if the machine
@@ -448,15 +465,16 @@ class Controller:
         return self.store.update(machine_id, lambda current: terminated(without_dead_marks(current, now_ms=now_ms), now_ms=now_ms))
 
     def delete(self, machine_id: str) -> bool:
-        """Ends the machine's sandbox, deletes its images and failed images, then its state. False if
-        the machine doesn't exist. Raises as terminate does, before deleting anything."""
+        """Ends the machine's sandbox, deletes its state, then its images and failed images. False if
+        the machine doesn't exist. Raises as terminate does, before deleting anything, or if the state
+        won't go, before deleting any image."""
         m = self.terminate(machine_id)
-        if m is None:
+        if m is None or not self.store.delete(machine_id):
             return False
         for image in [*m.images, *m.failed_images]:
             # An image that is already gone must not block the delete, so a failure only leaks it.
             self._delete_image(image.id)
-        return self.store.delete(machine_id)
+        return True
 
     def heartbeat(self, machine_id: str, *, sandbox_id: str, next_due_at: int | None, keep_awake_until: int) -> bool:
         """Records a daemon's heartbeat. False if the machine doesn't exist. Raises StaleSandbox."""

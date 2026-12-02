@@ -19,6 +19,7 @@ from test_api import (  # noqa: F401 (client and cloud are fixtures)
     client,
     cloud,
     create,
+    heartbeat_body,
     signed_headers,
 )
 
@@ -266,7 +267,7 @@ def test_a_machine_that_is_stopping_is_busy(tmp_path, cloud):
     hold.on = True
     assert sleep(client, machine_id, secret, sandbox_id).status_code == 202
 
-    for r in (sleep(client, machine_id, secret, sandbox_id), wake(client, machine_id), terminate(client, machine_id), delete(client, machine_id)):
+    for r in (sleep(client, machine_id, secret, sandbox_id), wake(client, machine_id), checkpoint(client, machine_id), terminate(client, machine_id), delete(client, machine_id)):
         assert r.status_code == 409
         assert r.json()["error"] == "busy"
     assert cloud.terminated == []
@@ -281,7 +282,7 @@ def test_a_machine_that_is_starting_is_busy(tmp_path, cloud):
     hold.on = True
     assert wake(client, machine_id).status_code == 202
 
-    for r in (sleep(client, machine_id, secret, sandbox_id), wake(client, machine_id), terminate(client, machine_id), delete(client, machine_id)):
+    for r in (sleep(client, machine_id, secret, sandbox_id), wake(client, machine_id), checkpoint(client, machine_id), terminate(client, machine_id), delete(client, machine_id)):
         assert r.status_code == 409
         assert r.json()["error"] == "busy"
     assert cloud.terminated == [sandbox_id]  # by the sleep before the wake
@@ -371,7 +372,9 @@ def test_running_a_failed_sleep_again_takes_no_snapshot_of_the_running_machine(t
     hold.perform(op_id)
 
     assert cloud.snapshots == []
-    assert client.get(f"/ops/{op_id}", headers=AUTH).json()["status"] == "failed"
+    op = client.get(f"/ops/{op_id}", headers=AUTH).json()
+    assert op["status"] == "failed"
+    assert "snapshot timed out" in op["error"]
     assert machine(client, machine_id)["power"] == "running"
 
 
@@ -639,3 +642,201 @@ def test_a_checkpoint_whose_machine_stopped_before_it_ran_saves_nothing_and_fail
     assert cloud.snapshots == []
     op = client.get(f"/ops/{op_id}", headers=AUTH).json()
     assert (op["status"], op["error"]) == ("failed", "no checkpoint in progress")
+
+
+def test_a_heartbeat_is_accepted_once_a_dead_sleeps_mark_expires(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    hold.on = True
+    sleep(client, machine_id, secret, sandbox_id)
+    hold.now_ms = NOW_MS + 21 * 60_000
+    path = f"/machines/{machine_id}/heartbeat"
+    body = heartbeat_body(sandbox_id)
+
+    r = client.post(path, content=body, headers=signed_headers(machine_id, secret, "POST", path, body, timestamp=hold.now_ms // 1000))
+
+    assert r.status_code == 200
+    assert machine(client, machine_id)["lastHeartbeatAt"] == hold.now_ms
+
+
+def test_running_a_finished_create_again_after_a_sleep_keeps_it_done(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, secret, sandbox_id, create_op = a_running_machine(client)
+    sleep(client, machine_id, secret, sandbox_id)
+
+    hold.perform(create_op)
+
+    assert client.get(f"/ops/{create_op}", headers=AUTH).json()["status"] == "done"
+    assert len(cloud.created) == 1
+
+
+def overlapping_runs(cloud, hold, op_id):
+    """While the first run's snapshot is in progress, a second run of the same operation runs to the end."""
+    snapshot = cloud.snapshot
+
+    def first_snapshot(sandbox_id):
+        cloud.snapshot = snapshot
+        hold.perform(op_id)
+        return snapshot(sandbox_id)
+
+    cloud.snapshot = first_snapshot
+
+
+def test_a_sleep_run_that_overlaps_a_finished_one_deletes_its_own_image(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    hold.on = True
+    op_id = sleep(client, machine_id, secret, sandbox_id).json()["opId"]
+    overlapping_runs(cloud, hold, op_id)
+
+    hold.perform(op_id)
+
+    assert client.get(f"/ops/{op_id}", headers=AUTH).json()["status"] == "done"
+    m = machine(client, machine_id)
+    assert (m["power"], [i["id"] for i in m["images"]]) == ("stopped", ["im-1"])
+    assert cloud.deleted_images == ["im-2"]
+
+
+def test_a_checkpoint_run_that_overlaps_a_finished_one_deletes_its_own_image(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, _, _, _ = a_running_machine(client)
+    hold.on = True
+    op_id = checkpoint(client, machine_id).json()["opId"]
+    overlapping_runs(cloud, hold, op_id)
+
+    hold.perform(op_id)
+
+    assert client.get(f"/ops/{op_id}", headers=AUTH).json()["status"] == "done"
+    assert [i["id"] for i in machine(client, machine_id)["images"]] == ["im-1"]
+    assert cloud.deleted_images == ["im-2"]
+
+
+class StoreThatFailsOneWrite(StateStore):
+    """A state store whose given write fails, counting from 1. Every other write works."""
+
+    def __init__(self, root, failing_write: int):
+        super().__init__(root, FakeVolume())
+        self.writes, self.failing_write = 0, failing_write
+
+    def update(self, machine_id, change):
+        self.writes += 1
+        if self.writes == self.failing_write:
+            raise OSError("Volume commit failed")
+        return super().update(machine_id, change)
+
+    def put(self, machine):
+        self.writes += 1
+        super().put(machine)
+
+
+def test_a_sleep_whose_state_write_fails_once_returns_the_machine_to_running(tmp_path):
+    cloud = FakeCloud()
+    # The create writes twice and the start of the sleep once, so the write after the snapshot fails.
+    client = TestClient(api_with(store=StoreThatFailsOneWrite(tmp_path, failing_write=4), cloud=cloud))
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+
+    r = sleep(client, machine_id, secret, sandbox_id)
+
+    op = client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()
+    assert (op["status"], op["imageId"]) == ("failed", "im-1")
+    m = machine(client, machine_id)
+    assert (m["power"], m["sandboxId"]) == ("running", sandbox_id)
+    assert cloud.terminated == []
+    assert sleep(client, machine_id, secret, sandbox_id).status_code == 202
+
+
+def test_a_checkpoint_whose_state_write_fails_once_frees_the_machine(tmp_path):
+    cloud = FakeCloud()
+    client = TestClient(api_with(store=StoreThatFailsOneWrite(tmp_path, failing_write=4), cloud=cloud))
+    machine_id, _, _, _ = a_running_machine(client)
+
+    r = checkpoint(client, machine_id)
+
+    op = client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()
+    assert (op["status"], op["imageId"]) == ("failed", "im-1")
+    assert checkpoint(client, machine_id).status_code == 202
+
+
+class StoreWhoseDeletesFail(StateStore):
+    def delete(self, machine_id):
+        raise OSError("Volume commit failed")
+
+
+def test_a_delete_whose_state_will_not_go_keeps_the_images_the_state_names(tmp_path, cloud):
+    client = TestClient(api_with(store=StoreWhoseDeletesFail(tmp_path, FakeVolume()), cloud=cloud))
+    machine_id, _, _, _ = a_running_machine(client)
+    checkpoint(client, machine_id)
+
+    r = delete(client, machine_id)
+
+    assert r.status_code == 502
+    assert r.json()["error"] == "delete_failed"
+    assert cloud.deleted_images == []
+    assert [i["id"] for i in machine(client, machine_id)["images"]] == ["im-1"]
+
+
+def test_a_wake_run_whose_boot_check_fails_leaves_the_sandbox_another_run_made_current(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, _ = a_machine_with_two_sleep_images(client)
+    hold.on = True
+    op_id = wake(client, machine_id).json()["opId"]
+    wait_for_daemon = cloud.wait_for_daemon
+
+    def first_check_fails_after_another_run_finishes(sandbox_id, daemon, machine_secret):
+        cloud.wait_for_daemon = wait_for_daemon
+        hold.perform(op_id)  # adopts this same sandbox by its name, and the machine runs on it
+        return False
+
+    cloud.wait_for_daemon = first_check_fails_after_another_run_finishes
+
+    hold.perform(op_id)
+
+    m = machine(client, machine_id)
+    assert (m["power"], m["sandboxId"]) == ("running", "sb-3")
+    assert "sb-3" not in cloud.terminated
+    assert client.get(f"/ops/{op_id}", headers=AUTH).json()["status"] == "done"
+
+
+def test_running_a_create_again_after_its_machine_was_deleted_keeps_it_done(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, _, _, create_op = a_running_machine(client)
+    assert delete(client, machine_id).status_code == 200
+
+    hold.perform(create_op)
+
+    assert client.get(f"/ops/{create_op}", headers=AUTH).json()["status"] == "done"
+    assert len(cloud.created) == 1
+
+
+def test_an_unknown_machine_is_404_for_wake_checkpoint_terminate_and_delete(client):
+    for r in (wake(client, "m_nope"), checkpoint(client, "m_nope"), terminate(client, "m_nope"), delete(client, "m_nope")):
+        assert (r.status_code, r.json()["error"]) == (404, "not_found")
+
+
+def test_a_checkpoint_after_two_sleeps_replaces_the_older_sleep_image(client, cloud):
+    machine_id, _ = a_machine_with_two_sleep_images(client)
+    wake(client, machine_id)
+
+    checkpoint(client, machine_id)
+
+    assert [(i["id"], i["kind"]) for i in machine(client, machine_id)["images"]] == [("im-3", "checkpoint"), ("im-2", "sleep")]
+    assert cloud.deleted_images == ["im-1"]
+
+
+def test_one_machines_secret_cannot_sleep_another_machine(client, cloud):
+    a_id, _, a_sandbox, _ = a_running_machine(client)
+    b_id, b_secret, _, _ = a_running_machine(client)
+    path = f"/machines/{a_id}/sleep"
+    body = json.dumps({"sandboxId": a_sandbox, "mode": "disk"}).encode()
+
+    r = client.post(path, content=body, headers=signed_headers(b_id, b_secret, "POST", path, body))
+
+    assert r.status_code == 403
+    assert machine(client, a_id)["power"] == "running"
+    assert cloud.snapshots == []

@@ -169,6 +169,7 @@ def start_failed(m: Machine, *, error: str, now_ms: int) -> Machine:
 
 
 def heartbeat(m: Machine, *, sandbox_id: str, next_due_at: int | None, keep_awake_until: int, now_ms: int) -> Machine:
+    m = without_dead_marks(m, now_ms=now_ms)
     if m.power != "running" or m.sandbox_id != sandbox_id:
         raise StaleSandbox(f"sandbox {sandbox_id} is not machine {m.id}'s current sandbox")
     return replace(m, last_heartbeat_at=now_ms, next_due_at=next_due_at, keep_awake_until=keep_awake_until)
