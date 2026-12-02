@@ -92,6 +92,7 @@ def test_a_machine_sleeps_to_disk_and_wakes_with_its_files(controller):
     assert m["images"][0]["kind"] == "sleep"
     gone = modal.Sandbox.from_id(first).poll()
     log(f"the slept sandbox exited: {gone is not None}")
+    assert gone is not None, "the slept sandbox still runs"  # terminate waits until it exits
 
     op, took = wake()
     m = machine()

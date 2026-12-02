@@ -7,6 +7,7 @@ Deploy: modal deploy app.py. With T3MODAL_NAME_SUFFIX=-it, every name gets the s
 real-Modal test suite never touches the real controller, its state or its admin token.
 """
 
+import http.client
 import os
 import time
 import urllib.parse
@@ -22,7 +23,7 @@ if SUFFIX not in ("", "-it"):
 
 APP_NAME = f"t3modal-controller{SUFFIX}"
 SNAPSHOT_TIMEOUT_S = 600
-REVISION = "7"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
+REVISION = "8"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
 CLAUDE_CODE_VERSION = "2.1.329"  # pinned per release (§7.1)
 NODE_VERSION = "22.23.5"  # pinned per release (§7.1), as NodeSource's nodejs package NODE_VERSION-1nodesource1
 STATE_ROOT = "/state"
@@ -119,7 +120,7 @@ class ModalCloud:
                 with urllib.request.urlopen(request, timeout=5) as reply:
                     if reply.status == 200:
                         return True
-            except OSError:  # URLError, HTTPError and timeouts: the daemon isn't up yet
+            except (OSError, http.client.HTTPException):  # refused, timed out, an error status or a broken reply
                 pass
             time.sleep(1)
         return False
@@ -164,7 +165,8 @@ class ModalCloud:
         return Endpoint(url=creds.url.rstrip("/"), token=creds.token)
 
     def terminate(self, sandbox_id: str) -> None:
-        modal.Sandbox.from_id(sandbox_id).terminate()
+        # A sandbox holds the machine's name until it exits, so a wake's next boot waits for that.
+        modal.Sandbox.from_id(sandbox_id).terminate(wait=True)
 
 
 def now_ms() -> int:

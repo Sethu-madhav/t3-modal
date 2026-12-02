@@ -112,7 +112,8 @@ class FakeClock:
 
 
 def stub_daemon(monkeypatch, *, answers, exit_code=None):
-    """answers lists the daemon's replies in order: a status, or None for a connection error."""
+    """answers lists the daemon's replies in order: a status, None for a connection error, or an
+    exception to raise."""
     import urllib.error
     import urllib.request
 
@@ -135,6 +136,8 @@ def stub_daemon(monkeypatch, *, answers, exit_code=None):
     def urlopen(request, timeout):
         seen.append(request)
         status = answers.pop(0) if answers else None
+        if isinstance(status, Exception):
+            raise status
         if status is None:
             raise urllib.error.URLError("connection refused")
         if status != 200:
@@ -184,3 +187,33 @@ def test_the_boot_check_gives_up_after_60_seconds(monkeypatch):
 
     assert wait(app) is False
     assert 60 <= clock.now < 62
+
+
+def test_the_boot_check_keeps_asking_after_a_broken_http_reply(monkeypatch):
+    import http.client
+
+    import app
+
+    seen, _ = stub_daemon(monkeypatch, answers=[http.client.BadStatusLine(""), http.client.IncompleteRead(b""), 200])
+
+    assert wait(app) is True
+    assert len(seen) == 3
+
+
+def test_terminate_waits_until_the_sandbox_has_exited(monkeypatch):
+    """A sandbox holds its name until it exits, so a wake's next boot could otherwise find the old one."""
+    import modal
+
+    import app
+
+    calls = []
+
+    class Sandbox:
+        def terminate(self, **kwargs):
+            calls.append(kwargs)
+
+    monkeypatch.setattr(modal.Sandbox, "from_id", staticmethod(lambda sandbox_id: Sandbox()))
+
+    app.ModalCloud().terminate("sb-1")
+
+    assert calls == [{"wait": True}]
