@@ -391,6 +391,7 @@ Authentication:
 | The controller is unreachable during a sleep | The daemon stays up and retries with backoff. Cost continues. If the sandbox nears its 24-hour limit while the controller is still unreachable, the daemon writes the database backup, and the laptop shows a notification if it can reach the daemon. Nothing can save the disk without the controller, so this one case can lose data. It needs Modal's own API to be down for hours |
 | A wake fails from `images[0]` | The controller retries from `images[1]` and flags `restoredFromPrevious`. The laptop shows a notification |
 | A wake finds a sandbox with the same name running | The controller adopts it, makes fresh connect tokens and returns its URLs and tokens |
+| A create's worker is lost after `Sandbox.create`, and Modal runs the create again | The sandbox name is taken, so the create adopts the running sandbox. The operation ends done with one sandbox |
 | A laptop wake and a timer wake race | The lease orders them. The second finds the machine running |
 | A memory snapshot or restore fails | The controller falls back to a disk sleep, or to a fresh boot from `images[0]`. After 3 failures in a row, the laptop shows a notification |
 | A VM sandbox can't start | The wake fails with a clear error. There is no fallback to the default runtime (ADR 0004) |

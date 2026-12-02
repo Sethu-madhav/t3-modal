@@ -85,14 +85,19 @@ class ModalCloud:
     """The real Cloud: Modal's Sandbox and Secret APIs."""
 
     def create_sandbox(self, *, t3_version: str, args: dict, env: dict[str, str], credentials: list[str]) -> str:
-        sb = modal.Sandbox.create(
-            "tini", "--", "/bin/sh", "/opt/t3modal/init.sh",
-            app=modal.App.lookup(APP_NAME),
-            image=machine_image(t3_version),
-            # The env Secret is ephemeral, so the machine secret is never stored in Modal.
-            secrets=[modal.Secret.from_dict(env)] + [modal.Secret.from_name(credential_secret_name(k)) for k in credentials],
-            **args,
-        )
+        try:
+            sb = modal.Sandbox.create(
+                "tini", "--", "/bin/sh", "/opt/t3modal/init.sh",
+                app=modal.App.lookup(APP_NAME),
+                image=machine_image(t3_version),
+                # The env Secret is ephemeral, so the machine secret is never stored in Modal.
+                secrets=[modal.Secret.from_dict(env)] + [modal.Secret.from_name(credential_secret_name(k)) for k in credentials],
+                **args,
+            )
+        except modal.exception.AlreadyExistsError:
+            # Only one running sandbox can hold a name, and the name is the machine's, so an earlier
+            # run of this create started it. A retry after a lost worker gets here.
+            sb = modal.Sandbox.from_name(APP_NAME, args["name"])
         return sb.object_id
 
     def put_credential(self, kind: str, values: dict[str, str]) -> None:

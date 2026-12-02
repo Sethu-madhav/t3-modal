@@ -51,13 +51,15 @@ def on_event_loop() -> bool:
 
 
 class FakeCloud:
-    """Stands in for Modal. Records each sandbox request and hands out connect tokens."""
+    """Stands in for Modal. Records each sandbox request and hands out connect tokens. As on Modal,
+    a sandbox name belongs to one running sandbox, and creating that name again returns it."""
 
     def __init__(self, fail_with: str | None = None, fail_connect: str | None = None):
         self.fail_with = fail_with
         self.fail_connect = fail_connect
         self.created: list[dict] = []
         self.terminated: list[str] = []
+        self.running: dict[str, str] = {}  # sandbox name -> sandbox id
         self.secrets: dict[str, dict] = {}  # kind -> {"values", "setAt"}
         self.put_error: Exception | None = None
         self.put_on_event_loop: bool | None = None
@@ -65,8 +67,11 @@ class FakeCloud:
     def create_sandbox(self, *, t3_version: str, args: dict, env: dict[str, str], credentials: list[str]) -> str:
         if self.fail_with:
             raise RuntimeError(self.fail_with)
+        if args["name"] in self.running:
+            return self.running[args["name"]]
         self.created.append({"t3_version": t3_version, "env": env, "credentials": credentials, **args})
-        return f"sb-{len(self.created)}"
+        self.running[args["name"]] = sandbox_id = f"sb-{len(self.created)}"
+        return sandbox_id
 
     def connect(self, sandbox_id: str, port: int) -> Endpoint:
         if self.fail_connect:
@@ -75,6 +80,7 @@ class FakeCloud:
 
     def terminate(self, sandbox_id: str) -> None:
         self.terminated.append(sandbox_id)
+        self.running = {name: i for name, i in self.running.items() if i != sandbox_id}
 
     def put_credential(self, kind: str, values: dict[str, str]) -> None:
         self.put_on_event_loop = on_event_loop()
@@ -260,11 +266,18 @@ class StoreThatFailsAfter(StateStore):
         super().__init__(root, FakeVolume())
         self.writes_allowed = writes_allowed
 
-    def put(self, machine):
+    def _use_up_a_write(self):
         if self.writes_allowed == 0:
             raise OSError("Volume commit failed")
         self.writes_allowed -= 1
+
+    def put(self, machine):
+        self._use_up_a_write()
         super().put(machine)
+
+    def update(self, machine_id, change):
+        self._use_up_a_write()
+        return super().update(machine_id, change)
 
 
 def test_a_failure_after_the_sandbox_exists_terminates_it(tmp_path):
@@ -302,6 +315,104 @@ def test_running_an_operation_a_second_time_starts_no_second_sandbox(tmp_path, c
     assert len(cloud.created) == 1
     assert ops[op_id]["status"] == "done"
     assert client.get(f"/machines/{ops[op_id]['machineId']}", headers=AUTH).json()["power"] == "running"
+
+
+class CloudWithOverlappingRun(FakeCloud):
+    """Runs a second copy of the operation to its end while the first waits on its sandbox, as
+    Modal's retry of a lost worker can."""
+
+    def __init__(self, *, first_connect_fails: bool = False):
+        super().__init__()
+        self.second_run = None
+        self.first_connect_fails = first_connect_fails
+
+    def create_sandbox(self, **kwargs) -> str:
+        run, self.second_run = self.second_run, None
+        if run:
+            run()
+        return super().create_sandbox(**kwargs)
+
+    def connect(self, sandbox_id: str, port: int) -> Endpoint:
+        if self.first_connect_fails:
+            self.first_connect_fails = False
+            raise RuntimeError("connect token refused")
+        return super().connect(sandbox_id, port)
+
+
+def test_two_overlapping_runs_of_a_create_share_one_sandbox_and_both_end_done(tmp_path):
+    ops, cloud = {}, CloudWithOverlappingRun()
+    store = StateStore(tmp_path, FakeVolume())
+    client = TestClient(api_with(store=store, cloud=cloud, ops=ops, run_op=lambda op_id: None))
+    op_id = create(client).json()["opId"]
+    controller = Controller(
+        store=store, ops=ops, cloud=cloud, clock_ms=lambda: NOW_MS, hmac_key=HMAC_KEY, controller_url=CONTROLLER_URL
+    )
+    cloud.second_run = lambda: controller.perform(op_id)
+
+    controller.perform(op_id)
+
+    machine = client.get(f"/machines/{ops[op_id]['machineId']}", headers=AUTH).json()
+    assert machine["power"] == "running"
+    assert machine["sandboxId"] == "sb-1"
+    assert len(cloud.created) == 1
+    assert cloud.terminated == []
+    assert ops[op_id]["status"] == "done"
+
+
+def test_a_run_that_finds_its_machine_stopped_by_an_overlapping_run_ends_its_own_sandbox(tmp_path):
+    ops, cloud = {}, CloudWithOverlappingRun(first_connect_fails=True)
+    store = StateStore(tmp_path, FakeVolume())
+    client = TestClient(api_with(store=store, cloud=cloud, ops=ops, run_op=lambda op_id: None))
+    op_id = create(client).json()["opId"]
+    controller = Controller(
+        store=store, ops=ops, cloud=cloud, clock_ms=lambda: NOW_MS, hmac_key=HMAC_KEY, controller_url=CONTROLLER_URL
+    )
+    cloud.second_run = lambda: controller.perform(op_id)
+
+    controller.perform(op_id)
+
+    machine = client.get(f"/machines/{ops[op_id]['machineId']}", headers=AUTH).json()
+    assert (machine["power"], machine["sandboxId"]) == ("stopped", None)
+    assert cloud.terminated == ["sb-1", "sb-2"]
+    assert cloud.running == {}
+    assert ops[op_id]["status"] == "failed"
+    assert "connect token refused" in ops[op_id]["error"]
+
+
+class WorkerLost(BaseException):
+    """Modal stops a lost worker mid-call, so no except clause in the run sees it."""
+
+
+class CloudThatLosesTheFirstWorker(FakeCloud):
+    def __init__(self):
+        super().__init__()
+        self.connects = 0
+
+    def connect(self, sandbox_id: str, port: int) -> Endpoint:
+        self.connects += 1
+        if self.connects == 1:
+            raise WorkerLost()
+        return super().connect(sandbox_id, port)
+
+
+def test_a_retried_create_adopts_the_sandbox_its_lost_worker_started(tmp_path):
+    ops, cloud = {}, CloudThatLosesTheFirstWorker()
+    store = StateStore(tmp_path, FakeVolume())
+    client = TestClient(api_with(store=store, cloud=cloud, ops=ops, run_op=lambda op_id: None))
+    op_id = create(client).json()["opId"]
+    controller = Controller(
+        store=store, ops=ops, cloud=cloud, clock_ms=lambda: NOW_MS, hmac_key=HMAC_KEY, controller_url=CONTROLLER_URL
+    )
+    with pytest.raises(WorkerLost):
+        controller.perform(op_id)
+
+    controller.perform(op_id)
+
+    machine = client.get(f"/machines/{ops[op_id]['machineId']}", headers=AUTH).json()
+    assert (machine["power"], machine["sandboxId"]) == ("running", "sb-1")
+    assert len(cloud.created) == 1
+    assert cloud.terminated == []
+    assert ops[op_id]["status"] == "done"
 
 
 def test_a_create_whose_operation_cannot_be_started_fails_it_and_stops_the_machine(tmp_path, cloud):

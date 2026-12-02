@@ -6,7 +6,7 @@ import traceback
 from collections.abc import Callable, MutableMapping
 from typing import Any, Protocol
 
-from .machines import Endpoint, Machine, heartbeat, new_machine, start_failed, started
+from .machines import Endpoint, IllegalTransition, Machine, heartbeat, new_machine, start_failed, started
 from .signing import machine_secret
 from .sizes import Resources, resources
 from .store import StateStore
@@ -75,7 +75,8 @@ class Cloud(Protocol):
 
     def create_sandbox(self, *, t3_version: str, args: dict[str, Any], env: dict[str, str], credentials: list[str]) -> str:
         """env reaches the sandbox in an ephemeral Secret, never in the image or a command line.
-        credentials names the kinds whose Secrets the sandbox also gets."""
+        credentials names the kinds whose Secrets the sandbox also gets. If a sandbox named
+        args["name"] is running, returns its id and creates nothing (§6.6)."""
         ...
     def connect(self, sandbox_id: str, port: int) -> Endpoint: ...
     def terminate(self, sandbox_id: str) -> None: ...
@@ -159,10 +160,7 @@ class Controller:
         m = self.store.get(op["machineId"])
         assert m is not None, f"operation {op_id} names a missing machine"
         if m.power != "starting":
-            if m.power == "running":
-                self.ops[op_id] = {**op, "status": "done"}
-            else:
-                self.ops[op_id] = {**op, "status": "failed", "error": m.error or f"machine is {m.power}"}
+            self._report_end(op_id, m)
             return
         sandbox_id = None
         try:
@@ -174,7 +172,25 @@ class Controller:
                 credentials=sorted(self.cloud.credentials()),
             )
             endpoints = {"t3": self.cloud.connect(sandbox_id, T3_PORT), "daemon": self.cloud.connect(sandbox_id, DAEMON_PORT)}
-            self.store.put(started(m, sandbox_id=sandbox_id, endpoints=endpoints, resources=res, now_ms=self.clock_ms()))
+            now_ms = self.clock_ms()
+
+            def start(current: Machine) -> Machine:
+                return started(current, sandbox_id=sandbox_id, endpoints=endpoints, resources=res, now_ms=now_ms)
+
+            # The machine is read again here, because creating the sandbox takes many seconds and a
+            # second run of this operation may have started the machine in that time.
+            try:
+                if self.store.update(m.id, start) is None:
+                    raise RuntimeError(f"machine {m.id} no longer exists")
+            except IllegalTransition:
+                # Another run of this operation started the machine first, often on this same
+                # sandbox, because create_sandbox returns the running sandbox with the machine's name.
+                current = self.store.get(m.id)
+                if current is None or current.sandbox_id != sandbox_id:
+                    self.cloud.terminate(sandbox_id)
+                sandbox_id = None  # so a later error doesn't end the machine's sandbox
+                self._report_end(op_id, current)
+                return
             self.ops[op_id] = {**op, "status": "done"}
         except Exception as e:
             if sandbox_id is not None:
@@ -184,14 +200,25 @@ class Controller:
                     traceback.print_exc()
             self.fail(op_id, f"{type(e).__name__}: {e}")
 
+    def _report_end(self, op_id: str, m: Machine | None) -> None:
+        """Ends an operation whose machine has already left starting. It is done if the machine is
+        running, and failed otherwise."""
+        op = self.ops[op_id]
+        if m is not None and m.power == "running":
+            self.ops[op_id] = {**op, "status": "done"}
+        else:
+            error = (m.error if m else None) or (f"machine is {m.power}" if m else "machine no longer exists")
+            self.ops[op_id] = {**op, "status": "failed", "error": error}
+
     def fail(self, op_id: str, error: str) -> None:
         """Ends a create operation as failed and stops its machine. The operation ends failed even if
         the state file can't be written, so nobody polls it forever."""
         op = self.ops[op_id]
+        now_ms = self.clock_ms()
         try:
-            m = self.store.get(op["machineId"])
-            if m is not None and m.power == "starting":
-                self.store.put(start_failed(m, error=error, now_ms=self.clock_ms()))
+            self.store.update(op["machineId"], lambda m: start_failed(m, error=error, now_ms=now_ms))
+        except IllegalTransition:
+            pass  # the machine already left starting, and update wrote nothing
         except Exception:
             traceback.print_exc()
         self.ops[op_id] = {**op, "status": "failed", "error": error}
