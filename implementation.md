@@ -228,10 +228,16 @@ If step 5 fails, the controller ends the sandbox anyway, because step 3 already 
 The memory snapshot calls are alpha. The controller pins the Modal SDK version, and only a t3modal release upgrades it. Any error from a memory snapshot or restore falls back to a disk sleep or a fresh boot. After 3 such failures in a row, the laptop shows a notification.
 
 Wake order:
-1. If `memorySnapshotId` exists, its chain is under 6 days old and the size is unchanged, do a memory restore.
+1. If `memorySnapshotId` exists, its chain is under 6 days old, the size is unchanged, and no credential or credential mode changed since the snapshot, do a memory restore. A restore keeps the old process environment and attaches no Secrets, so a credential changed during the sleep would never reach the machine.
 2. Otherwise, or if the restore fails, do a fresh boot from `images[0]`. If that image carries the backup marker, `init.sh` replaces `statev2.sqlite` with the backup before T3 starts.
 
 After a memory restore, the daemon sees its clock jump. t3boat's watchdog treats a tick more than 30 seconds late as a resume and ends any keep-awake. The daemon does the same.
+
+The daemon still holds the old sandbox's `MODAL_SANDBOX_ID` and start time after a restore. Right after the restore, the controller sends the daemon its new sandbox id and start time, because a due wake runs while the laptop may be closed. Without the new id, every heartbeat and sleep request gets 409. Without the new start time, the rollover at 23 hours 40 minutes counts from the first boot. Phase 0 showed that a restore gets a new 24-hour timeout.
+
+Phase 0 showed the wall clock jumps across a memory sleep, while the monotonic clock, such as `/proc/uptime` or `performance.now()`, pauses. The daemon detects a resume from the wall-clock jump and measures idle time, keep-awake and its lockout with the monotonic clock, so a sleep never counts as active time.
+
+Phase 0 didn't check whether a restored sandbox keeps its tags and name. Cost stats and cleanup find sandboxes by tag (§6.4), so the memory wake's integration test checks both, and the wake passes them again if Modal drops them.
 
 #### Mechanism 2: standby
 
@@ -369,7 +375,8 @@ Authentication:
 3. **Checkpoints.** A machine busy for more than 2 hours since its last snapshot gets a checkpoint (§9.7).
 4. **Cleanup.** `Sandbox.list(app_id, tags={"t3modal": ...})` is compared with the state files. A running sandbox that no state file names as current is ended. These come from interrupted creates. A sandbox with no heartbeat for 15 minutes is only logged, because its daemon may be stuck while an agent works. The 24-hour timeout bounds its cost.
 5. **Retries.** A sandbox whose end failed after a successful snapshot is ended again.
-6. **Costs.** Once an hour, `app.sandboxes.stats(since, group_by_tags=["t3modal"])` for the hours since the last run, added to each machine's `costByDay`. One call covers at most 7 days, so the controller never falls behind by more than that. The stats ignore credits.
+6. **Stuck operations.** `run_op` has a 15-minute timeout. A worker that hits it, or is killed, never records how its operation ended, so the operation stays `running` and the machine stays `starting`. Each operation records `startedAt`, and the timer fails an operation still running 20 minutes after it started. Cleanup then ends its sandbox, if it has one.
+7. **Costs.** Once an hour, `app.sandboxes.stats(since, group_by_tags=["t3modal"])` for the hours since the last run, added to each machine's `costByDay`. One call covers at most 7 days, so the controller never falls behind by more than that. The stats ignore credits.
 
 ### 6.5 Budget
 
