@@ -6,7 +6,7 @@ import traceback
 from collections.abc import Callable, MutableMapping
 from typing import Any, Protocol
 
-from .machines import Busy, Endpoint, IllegalTransition, Image, Machine, StaleSandbox, TooSoon, check_connectable, check_idle, checkpoint_failed, checkpointed, checkpointing, end_failed, ending, heartbeat, new_machine, reconnected, sleep_failed, slept, start_failed, started, stopping, terminated, waking, without_dead_marks
+from .machines import Busy, Endpoint, IllegalTransition, Image, Machine, NotDue, StaleSandbox, TooSoon, check_connectable, check_idle, checkpoint_failed, checkpointed, checkpointing, due_wake_undone, end_failed, ending, heartbeat, new_machine, reconnected, sleep_failed, slept, start_failed, started, stopping, terminated, waking, without_dead_marks, work_is_due
 from .signing import machine_secret
 from .sizes import Resources, resources
 from .store import StateStore
@@ -16,7 +16,6 @@ SANDBOX_TIMEOUT_S = 24 * 3600
 T3_PORT = 3773
 DAEMON_PORT = 3774
 BOOT_LIMIT_S = 60  # a wake whose daemon hasn't answered by then failed to boot (§6.6)
-DUE_WAKE_LEAD_MS = 2 * 60_000  # the timer wakes a machine this long before its work is due (§6.4)
 
 
 # A release such as 0.1.10, or a prerelease such as 0.1.11-nightly.20261118.4. The version reaches a
@@ -129,12 +128,6 @@ def sandbox_args(m: Machine, res: Resources) -> dict[str, Any]:
     }
 
 
-def _work_is_due(m: Machine, *, now_ms: int) -> bool:
-    """A sleeping machine whose work is due within DUE_WAKE_LEAD_MS, and became due after it slept."""
-    due = m.next_due_at
-    return m.power == "stopped" and due is not None and due > m.stopped_at and due - now_ms <= DUE_WAKE_LEAD_MS
-
-
 class Controller:
     def __init__(
         self,
@@ -214,20 +207,22 @@ class Controller:
 
     def _wake_if_due(self, machine_id: str, *, now_ms: int, start: Callable[[str], None]) -> None:
         m = self.machine(machine_id)
-        if m is None or not _work_is_due(m, now_ms=now_ms):
+        if m is None or not work_is_due(m, now_ms=now_ms):
             return
         try:
             begun = self.begin_wake(machine_id, due=True)
-        except TooSoon:
+        except (TooSoon, NotDue):
             return
         if begun is None or not begun[1]:
             return
-        op_id = begun[0].start_op_id
+        op_id, logged_at = begun[0].start_op_id, begun[0].wake_log[0]
         try:
             start(op_id)
         except Exception as e:
             # As in the API: an operation that can't start fails, which leaves the machine stopped.
+            # It booted nothing, so the next tick may try again.
             self.fail(op_id, f"{type(e).__name__}: {e}")
+            self.store.update(machine_id, lambda current: due_wake_undone(current, at=logged_at))
             raise
 
     def begin_sleep(self, machine_id: str, *, sandbox_id: str) -> str | None:

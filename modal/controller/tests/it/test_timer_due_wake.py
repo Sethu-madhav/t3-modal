@@ -53,8 +53,9 @@ def test_the_timer_wakes_a_sleeping_machine_whose_work_is_due(controller):
     assert wait_for_op(created["opId"]).get("status") == "done"
     first_sandbox = machine()["sandboxId"]
 
-    # The daemon heartbeats every 60 s too, so the sleep follows this heartbeat at once.
-    due_at = int(time.time() * 1000) + 60_000
+    # The daemon heartbeats every 60 s too, so the sleep follows this heartbeat at once. The work is
+    # due 110 s from now, so it is still due after the snapshot, and within the 2-minute lead.
+    due_at = int(time.time() * 1000) + 110_000
     status, answer = signed(f"/machines/{machine_id}/heartbeat", {"sandboxId": first_sandbox, "nextDueAt": due_at, "keepAwakeUntil": 0})
     assert status == 200, answer
     status, answer = signed(f"/machines/{machine_id}/sleep", {"sandboxId": first_sandbox, "mode": "disk"})
@@ -62,6 +63,7 @@ def test_the_timer_wakes_a_sleeping_machine_whose_work_is_due(controller):
     assert wait_for_op(answer["opId"]).get("status") == "done"
     slept = machine()
     assert (slept["power"], slept["nextDueAt"]) == ("stopped", due_at)
+    assert slept["stoppedAt"] < due_at, "the sleep took longer than the lead, so the work was due before it slept"
     log("the machine slept with work due in under 2 minutes")
 
     timer = modal.Function.from_name(APP_NAME, "timer")
@@ -69,6 +71,7 @@ def test_the_timer_wakes_a_sleeping_machine_whose_work_is_due(controller):
     timer.remote()
     while (m := machine())["power"] != "running" and time.monotonic() - t < 5 * 60:
         assert m["power"] in ("stopped", "starting"), m["power"]
+        assert m["error"] is None, m["error"]
         time.sleep(3)
     log(f"the timer woke it: {m['power']} in {time.monotonic() - t:.1f} s")
     assert m["power"] == "running"
