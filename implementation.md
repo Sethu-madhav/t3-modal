@@ -228,10 +228,16 @@ If step 5 fails, the controller ends the sandbox anyway, because step 3 already 
 The memory snapshot calls are alpha. The controller pins the Modal SDK version, and only a t3modal release upgrades it. Any error from a memory snapshot or restore falls back to a disk sleep or a fresh boot. After 3 such failures in a row, the laptop shows a notification.
 
 Wake order:
-1. If `memorySnapshotId` exists, its chain is under 6 days old and the size is unchanged, do a memory restore.
+1. If `memorySnapshotId` exists, its chain is under 6 days old, the size is unchanged, and no credential or credential mode changed since the machine's last fresh boot, do a memory restore. A restore keeps the process environment from that boot and attaches no Secrets, so a credential changed after it would never reach the machine.
 2. Otherwise, or if the restore fails, do a fresh boot from `images[0]`. If that image carries the backup marker, `init.sh` replaces `statev2.sqlite` with the backup before T3 starts.
 
 After a memory restore, the daemon sees its clock jump. t3boat's watchdog treats a tick more than 30 seconds late as a resume and ends any keep-awake. The daemon does the same.
+
+The daemon still holds the old sandbox's `MODAL_SANDBOX_ID` and start time after a restore. Right after the restore, the controller sends the daemon its new sandbox id and start time, because a due wake runs while the laptop may be closed. Without the new id, every heartbeat and sleep request gets 409. Without the new start time, the rollover at 23 hours 40 minutes counts from the first boot. Phase 0 showed that a restore gets a new 24-hour timeout.
+
+Phase 0 showed the wall clock jumps across a memory sleep, while the monotonic clock, such as `/proc/uptime` or `performance.now()`, pauses. The daemon detects a resume from the wall-clock jump and measures idle time with the monotonic clock, so a sleep never counts as active time. Its lockout stays on the wall clock, so a lockout that began before a sleep has run out by the wake, and the controller's call with the new sandbox id gets through.
+
+Phase 0 didn't check whether a restored sandbox keeps its tags and name. Cost stats and cleanup find sandboxes by tag (§6.4), so the memory wake's integration test checks both. `_experimental_from_snapshot` takes a name but no tags, so the wake passes the name and calls `set_tags` if Modal drops the tags.
 
 #### Mechanism 2: standby
 
@@ -367,9 +373,10 @@ Authentication:
 1. **Due wakes.** A sleeping machine with `nextDueAt` at most 2 minutes away, and later than its `stoppedAt`, gets a wake. At most one due wake per machine every 15 minutes (§15.2). Due wakes obey the budget (§6.5).
 2. **Rollovers.** A running sandbox older than 23 hours 30 minutes, with no sleep in progress, gets a call to the daemon's `/rollover` (§9.6).
 3. **Checkpoints.** A machine busy for more than 2 hours since its last snapshot gets a checkpoint (§9.7).
-4. **Cleanup.** `Sandbox.list(app_id, tags={"t3modal": ...})` is compared with the state files. A running sandbox that no state file names as current is ended. These come from interrupted creates. A sandbox with no heartbeat for 15 minutes is only logged, because its daemon may be stuck while an agent works. The 24-hour timeout bounds its cost.
+4. **Cleanup.** `Sandbox.list(app_id, tags={"t3modal": ...})` is compared with the state files. A running sandbox that no state file names as current is ended, unless its machine is `starting`, because a create or wake saves the sandbox id only after the sandbox starts. These come from interrupted creates. Item 6 fails an operation stuck in `starting`, which stops its machine, so Cleanup ends that sandbox the next minute. A sandbox with no heartbeat for 15 minutes is only logged, because its daemon may be stuck while an agent works. The 24-hour timeout bounds its cost.
 5. **Retries.** A sandbox whose end failed after a successful snapshot is ended again.
-6. **Costs.** Once an hour, `app.sandboxes.stats(since, group_by_tags=["t3modal"])` for the hours since the last run, added to each machine's `costByDay`. One call covers at most 7 days, so the controller never falls behind by more than that. The stats ignore credits.
+6. **Stuck operations.** `run_op` has a 15-minute timeout. A worker that hits it, or is killed, never records how its operation ended, so the operation stays `running` and the machine stays `starting`. Each operation records `startedAt`, and the timer fails an operation still running 20 minutes after it started. Cleanup then ends its sandbox, if it has one (item 4).
+7. **Costs.** Once an hour, `app.sandboxes.stats(since, group_by_tags=["t3modal"])` for the hours since the last run, added to each machine's `costByDay`. One call covers at most 7 days, so the controller never falls behind by more than that. The stats ignore credits.
 
 ### 6.5 Budget
 
@@ -391,6 +398,7 @@ Authentication:
 | The controller is unreachable during a sleep | The daemon stays up and retries with backoff. Cost continues. If the sandbox nears its 24-hour limit while the controller is still unreachable, the daemon writes the database backup, and the laptop shows a notification if it can reach the daemon. Nothing can save the disk without the controller, so this one case can lose data. It needs Modal's own API to be down for hours |
 | A wake fails from `images[0]` | The controller retries from `images[1]` and flags `restoredFromPrevious`. The laptop shows a notification |
 | A wake finds a sandbox with the same name running | The controller adopts it, makes fresh connect tokens and returns its URLs and tokens |
+| A create's worker is lost after `Sandbox.create`, and Modal runs the create again | The sandbox name is taken, so the create adopts the running sandbox. The operation ends done with one sandbox |
 | A laptop wake and a timer wake race | The lease orders them. The second finds the machine running |
 | A memory snapshot or restore fails | The controller falls back to a disk sleep, or to a fresh boot from `images[0]`. After 3 failures in a row, the laptop shows a notification |
 | A VM sandbox can't start | The wake fails with a clear error. There is no fallback to the default runtime (ADR 0004) |
@@ -424,10 +432,12 @@ base = (modal.Image.debian_slim(python_version="3.12")
   .apt_install("git", "curl", "ca-certificates", "build-essential", "sqlite3", "ripgrep", "jq",
                "unzip", "openssh-client", "tini", "sudo", "procps", "gh", "docker.io")
   .run_commands(
-     "curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y nodejs",  # node:sqlite needs 22.5 or later
+     "curl -fsSL -o /tmp/nodesource.sh https://deb.nodesource.com/setup_22.x && bash /tmp/nodesource.sh && rm /tmp/nodesource.sh",
+     f'apt-get install -y nodejs={node_version}-1nodesource1 && test "$(node --version)" = v{node_version}',  # node:sqlite needs 22.5 or later
      "useradd -m -s /bin/bash t3 && echo 't3 ALL=(ALL) NOPASSWD:ALL' >/etc/sudoers.d/t3",
      "usermod -aG docker t3",                     # docker without sudo
-     f"su - t3 -c 'curl -fsSL https://t3.codes/install.sh | T3CODE_VERSION={t3_version} sh'",
+     "su - t3 -c 'curl -fsSL -o /tmp/t3-install.sh https://t3.codes/install.sh'",
+     f"su - t3 -c 'T3CODE_VERSION={t3_version} sh /tmp/t3-install.sh && rm /tmp/t3-install.sh && ~/.local/bin/t3 --version'",
      f"npm i -g @anthropic-ai/claude-code@{claude_version}",
      "git config --system user.name t3modal && git config --system user.email t3modal@localhost")
   .add_local_dir("sandbox/", "/opt/t3modal", copy=True))   # init.sh, daemon.mjs, provision.sh
@@ -438,6 +448,7 @@ base = (modal.Image.debian_slim(python_version="3.12")
 - The image sets a placeholder git identity in the system git config, because T3 can't make a project's first commit without one. `init.sh` replaces it at every boot (§12.2).
 - The image includes Docker, and `init.sh` starts `dockerd` at boot (§7.2). An idle `dockerd` uses about 40 MB and almost no CPU, which fits inside the 1 GiB request that Modal bills anyway.
 - Each t3modal release pins the versions of Node, T3 and Claude Code. The image is keyed by T3 version and provisioning revision.
+- Every download goes to a file before a shell runs it. A failed download piped into `sh` gives it an empty or partial script, which can exit 0 and leave an image with Debian's older Node or no T3. The build also checks the Node version and runs `t3 --version`, so a broken install fails the build.
 
 ### 7.2 `init.sh`, the supervisor
 
@@ -457,7 +468,13 @@ base = (modal.Image.debian_slim(python_version="3.12")
 
 The daemon stops T3 by the PID the loop records, never by matching command text. In Phase 0, `pkill -f 't3 serve'` also matched the sandbox's own start command and ended the sandbox.
 
-T3 never gets `ANTHROPIC_API_KEY`, even if a Secret sets it, because it outranks `CLAUDE_CODE_OAUTH_TOKEN` in Claude Code.
+T3 never gets `ANTHROPIC_API_KEY`, even if a Secret sets it, because it outranks `CLAUDE_CODE_OAUTH_TOKEN` in Claude Code. `init.sh` sets `LANG=C.UTF-8`, which Debian ships, for T3 and the daemon. Without it, T3 would have no locale, because it gets none of the supervisor's variables but the token.
+
+A disk sleep, a checkpoint (§9.7) and the disk snapshot before a memory sleep all save the filesystem while `dockerd` and the daemon still run. A fresh boot can start from any of these images. The work that adds fresh boots from a snapshot must handle 4 things:
+- `/var/run/docker.pid` names a process that no longer exists, or another process with the same PID. `init.sh` removes it before it starts `dockerd`.
+- Logs in `/var/log/t3modal` grow across every snapshot. `init.sh` keeps the last 1 MB of each log at boot.
+- A PID file written in place can be read empty. The loops write it to a temporary file and rename it.
+- A loop may start its process just before the quiesce step creates the hold file. The quiesce step checks the PID again after it creates the hold file.
 
 ### 7.3 The daemon: `apps/daemon`
 
@@ -468,6 +485,7 @@ Phases: `active`, `standby`, `draining`, `quiescing`, `stopping`. During `stoppi
 Operations, all requiring the machine secret:
 - Idle logic: `GET /status`, `POST /activity`, `POST /drain`, `POST /keep-awake`, `POST /sleep-ack`.
 - Setup: `POST /provision`, `POST /restart-t3`, `POST /rollover`.
+- Memory restore (§4.4): `POST /restored {sandboxId, startedAt}` gives the daemon its new sandbox id and start time.
 - Claude Code sign-in (§11): `POST /login/start` returns `{url, needsPaste}`. Also `POST /login/input {text}`, `GET /login/status`, `POST /login/cancel`.
 - GitHub (§12): `POST /github/login/start` returns `{url, code}`. Also `GET /github/status`.
 - Projects: `POST /projects/env {projectPath, contents}` writes a `.env` file with mode 0600.
@@ -514,7 +532,7 @@ State that isn't secret lives in `~/.t3modal/state.json`, written atomically.
 
 The local API listens on `127.0.0.1` only. Every request needs a token from `~/.t3modal/api-token`, mode 0600. Requests with a browser `Origin` header are rejected, so web pages can't call it.
 
-The `t3modal` binary is both the service and the CLI. Commands:
+The `t3modal` binary is both the service and the CLI. A machine name is one word, because commands take it as an argument. It has 1 to 40 lowercase letters, digits and hyphens, and doesn't start with a hyphen. The controller refuses any other name with 400 `invalid_name`. Commands:
 
 | Command | What it does |
 |---|---|
@@ -574,7 +592,8 @@ Power states: `unknown`, `starting`, `running`, `standby`, `stopping`, `stopped`
    - starts it with `name="m-<id>"`, `runtime="vm"`, `_experimental_enable_snapshot=True`, the size's `(request, limit)` pairs, `timeout=24h` and the entrypoint `init.sh`, with no `encrypted_ports`;
    - attaches the machine's ephemeral Secret and each `t3modal-<kind>` Secret that exists;
    - tags it `{"t3modal": id}`;
-   - creates connect tokens for ports 3773 and 3774, stores the URLs and tokens, and opens a new entry in `runs`.
+   - creates connect tokens for ports 3773 and 3774, stores the URLs and tokens, and opens a new entry in `runs`;
+   - after a memory restore, calls the daemon's `/restored` with the new sandbox id and start time (§4.4).
 2. Keep the new connect URLs and tokens in memory. They never go to the state file or the Keychain (§8.5).
 3. Poll `GET {t3Url}/.well-known/t3/environment` until the environment id matches.
 4. If the T3 version or provisioning revision differs, call `/provision`.

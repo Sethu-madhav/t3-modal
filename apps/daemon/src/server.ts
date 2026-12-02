@@ -38,12 +38,22 @@ export function createDaemon(opts: DaemonOptions): Server {
       return send(res, 401, { error: "unauthorized" });
     }
     // Modal's proxy may pass query parameters through, so routes match on the path alone.
-    const path = new URL(req.url ?? "/", "http://daemon").pathname;
+    const path = pathOf(req.url ?? "/");
+    if (path === null) return send(res, 400, { error: "bad_request" });
     if (req.method === "GET" && path === "/status") {
       return send(res, 200, { machineId: opts.machineId, sandboxId: opts.sandboxId, phase: "active", startedAt: opts.startedAt });
     }
     return send(res, 404, { error: "not_found" });
   });
+}
+
+/** The path of a request target, or null if it isn't a URL. A throw here would end the process. */
+function pathOf(target: string): string | null {
+  try {
+    return new URL(target, "http://daemon").pathname;
+  } catch {
+    return null;
+  }
 }
 
 /** Comparing digests keeps the lengths equal, so timingSafeEqual never throws and the time doesn't depend on the input. */

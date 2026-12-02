@@ -42,6 +42,7 @@ keep_only() {
 
 # run_as <how> <command...>: replaces this shell with the command. how is root, t3 for t3 with only
 # the T3_KEEPS variables, or t3+env for t3 with this script's environment. Secrets never go in argv.
+# LANG is C.UTF-8, which Debian ships, so shells in T3's terminal and agents' tools handle UTF-8.
 run_as() {
   how=$1
   shift
@@ -52,7 +53,7 @@ run_as() {
     *) echo "run_as: unknown $how" >&2; exit 1 ;;
   esac
   exec setpriv --reuid="$T3_USER" --regid="$T3_USER" --init-groups \
-    env HOME="$T3_HOME" USER="$T3_USER" LOGNAME="$T3_USER" SHELL=/bin/bash \
+    env HOME="$T3_HOME" USER="$T3_USER" LOGNAME="$T3_USER" SHELL=/bin/bash LANG=C.UTF-8 \
     PATH="$T3_HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@"
 }
 

@@ -8,6 +8,7 @@ a commit from running while another thread has a temporary file open.
 
 import json
 import os
+import re
 import tempfile
 import threading
 from pathlib import Path
@@ -16,6 +17,9 @@ from typing import Callable, Protocol
 from .machines import Machine
 
 _lock = threading.Lock()
+
+# A machine id names a file, so nothing that could leave the folder gets through.
+_MACHINE_ID = re.compile(r"m_[0-9A-Za-z]+")
 
 
 class Volume(Protocol):
@@ -49,6 +53,8 @@ class StateStore:
             return m
 
     def _read(self, machine_id: str) -> Machine | None:
+        if not _MACHINE_ID.fullmatch(machine_id):
+            return None
         self._volume.reload()
         path = self._dir / f"{machine_id}.json"
         if not path.exists():
@@ -56,6 +62,8 @@ class StateStore:
         return Machine.from_json(json.loads(path.read_text()))
 
     def _write(self, machine: Machine) -> None:
+        if not _MACHINE_ID.fullmatch(machine.id):
+            raise ValueError(f"{machine.id!r} is not a machine id")
         self._dir.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self._dir, prefix=f".{machine.id}.", suffix=".tmp")
         try:

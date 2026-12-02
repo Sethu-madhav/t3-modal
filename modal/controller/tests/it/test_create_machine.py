@@ -1,6 +1,6 @@
 """Real-Modal test for #7, #8, #9 and #16: set the Claude token, create a machine through the deployed
-controller, reach its T3, send a signed heartbeat with its machine secret, check the daemon, its
-heartbeats and Docker, and run Claude Code with the token.
+controller, check that a second create adopts its sandbox, reach its T3, send a signed heartbeat
+with its machine secret, check the daemon, its heartbeats and Docker, and run Claude Code with the token.
 
 Opt-in: T3MODAL_IT=1 T3MODAL_IT_CLAUDE_TOKEN_FILE=<file> uv run pytest tests/it -s
 The file holds a Claude Code OAuth token, from claude setup-token.
@@ -165,6 +165,23 @@ def test_a_machine_created_through_the_controller_serves_t3_through_its_connect_
 
     status, machine = http("GET", f"{url}/machines/{created['id']}", token=admin)
     assert machine["power"] == "running"
+
+    # A retried create finds the machine's sandbox running under its name and adopts it, rather
+    # than failing on the taken name and leaving the sandbox with no machine.
+    os.environ["T3MODAL_NAME_SUFFIX"] = "-it"  # app.py reads it at import
+    import app as controller_app
+    from t3modal_controller.controller import sandbox_args
+    from t3modal_controller.machines import new_machine
+    from t3modal_controller.sizes import resources
+
+    assert controller_app.APP_NAME == APP_NAME
+    m = new_machine(id=created["id"], name="it", size="small", t3_version=T3_VERSION)
+    t_adopt = time.monotonic()
+    adopted = controller_app.ModalCloud().create_sandbox(
+        t3_version=T3_VERSION, args=sandbox_args(m, resources("small")), env={"T3MODAL_IT": "1"}, credentials=[]
+    )
+    log(f"a second create with the machine's name returned its sandbox: {adopted == machine['sandboxId']}, in {time.monotonic() - t_adopt:.1f} s")
+    assert adopted == machine["sandboxId"]
     t3 = machine["endpoints"]["t3"]
     env_url = f"{t3['url']}/.well-known/t3/environment"
     with_token = env_url + "?" + urlencode({"_modal_connect_token": t3["token"]})
@@ -311,7 +328,10 @@ def test_a_machine_created_through_the_controller_serves_t3_through_its_connect_
     names = set(run("tr '\\0' '\\n' </proc/$(cat /home/t3/.t3modal/t3.pid)/environ | cut -d= -f1").split())
     log(f"T3's environment holds {sorted(names)}")
     assert "CLAUDE_CODE_OAUTH_TOKEN" in names
-    assert names <= {"CLAUDE_CODE_OAUTH_TOKEN", "HOME", "USER", "LOGNAME", "SHELL", "PATH", "PWD", "_"}
+    assert names <= {"CLAUDE_CODE_OAUTH_TOKEN", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "PATH", "PWD", "_"}
+    lang = run("tr '\\0' '\\n' </proc/$(cat /home/t3/.t3modal/t3.pid)/environ | sed -n 's/^LANG=//p'").strip()
+    log(f"T3's LANG is {lang!r}")
+    assert lang == "C.UTF-8"
     digest = run(f'tok="{t3_token}"; printf %s "$tok" | sha256sum').split()[0]
     log(f"T3's token matches the one set: {digest == hashlib.sha256(claude_token.encode()).hexdigest()}")
     assert digest == hashlib.sha256(claude_token.encode()).hexdigest()

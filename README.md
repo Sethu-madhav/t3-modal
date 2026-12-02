@@ -7,7 +7,7 @@ Cloud machines for [T3 Code](https://t3.codes) running on [Modal](https://modal.
 A machine sleeps when no one uses it and wakes when someone does, so it costs money only while it works. Everything runs in your own Modal workspace under your own Modal login—there is no hosted service in between.
 
 > [!NOTE]
-> **Work in progress.** Phase 0 platform experiments and the design are complete, and Phase 1 (the Modal controller) is underway. The laptop service, CLI, proxy, and machine daemon are not implemented yet—see [implementation.md](implementation.md#16-work-plan) for the roadmap.
+> **Work in progress.** Phase 0 platform experiments and the design are complete, and Phase 1, the Modal controller, is underway. The machine daemon so far reports its status and sends heartbeats. The laptop service, CLI and proxy are not implemented yet. See [implementation.md](implementation.md#16-work-plan) for the roadmap.
 
 ## How it works
 

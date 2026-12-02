@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo } from "node:net";
 import { after, test } from "node:test";
 import { createDaemon } from "./server.ts";
 
@@ -26,7 +26,18 @@ async function daemon() {
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const call = (path: string, secret?: string, init: RequestInit = {}) =>
     fetch(base + path, { ...init, headers: secret === undefined ? {} : { authorization: `Bearer ${secret}` } });
-  return { clock, logs, call };
+  return { clock, logs, call, port: (server.address() as AddressInfo).port };
+}
+
+/** Sends request bytes as written, for a request target that fetch refuses to build. */
+function raw(port: number, request: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let reply = "";
+    const socket = connect(port, "127.0.0.1", () => socket.end(request));
+    socket.on("data", (chunk) => (reply += chunk));
+    socket.on("end", () => resolve(reply));
+    socket.on("error", reject);
+  });
 }
 
 test("GET /status with the machine secret describes the machine", async () => {
@@ -122,6 +133,16 @@ test("GET /status answers when the request has a query string", async () => {
   const r = await call("/status?_modal_connect_token=tok-1", SECRET);
 
   assert.equal(r.status, 200);
+});
+
+test("a request target that isn't a URL gets 400, and the daemon keeps answering", async () => {
+  const { call, port } = await daemon();
+
+  const reply = await raw(port, `GET http://[bad HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${SECRET}\r\nConnection: close\r\n\r\n`);
+
+  assert.match(reply, /^HTTP\/1\.1 400 /);
+  assert.match(reply, /\{"error":"bad_request"\}/);
+  assert.equal((await call("/status", SECRET)).status, 200);
 });
 
 test("an empty secret is refused at startup", () => {
