@@ -101,7 +101,9 @@ def create_api(
         if not all(n in h for n in names):
             raise Unauthorized()
         try:
-            check(
+            # The nonce check writes to Modal's Dict, which blocks, so it runs in a worker thread.
+            await run_in_threadpool(
+                check,
                 hmac_key,
                 machine_id=h["x-t3modal-machine"],
                 timestamp=h["x-t3modal-timestamp"],

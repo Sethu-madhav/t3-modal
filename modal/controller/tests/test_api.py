@@ -32,7 +32,10 @@ class FakeVolume:
 class FakeNonces(dict):
     """Modal's Dict.put with skip_if_exists, which adds a key only if it is absent."""
 
+    put_on_event_loop: bool | None = None
+
     def put(self, key, value, *, skip_if_exists=False):
+        self.put_on_event_loop = on_event_loop()
         if skip_if_exists and key in self:
             return False
         self[key] = value
@@ -91,14 +94,14 @@ def cloud():
     return FakeCloud()
 
 
-def api_with(*, store, cloud, ops=None, run_op=None, admin_token=ADMIN, hmac_key=HMAC_KEY):
+def api_with(*, store, cloud, ops=None, run_op=None, admin_token=ADMIN, hmac_key=HMAC_KEY, nonces=None):
     return create_api(
         admin_token=admin_token,
         hmac_key=hmac_key,
         controller_url=CONTROLLER_URL,
         store=store,
         ops={} if ops is None else ops,
-        nonces=FakeNonces(),
+        nonces=FakeNonces() if nonces is None else nonces,
         cloud=cloud,
         run_op=run_op,  # None runs each operation inline, as the tests need
         revision="test-rev",
@@ -345,6 +348,20 @@ def test_a_signed_heartbeat_from_the_machine_is_recorded(client):
     machine = client.get(f"/machines/{machine_id}", headers=AUTH).json()
     assert machine["lastHeartbeatAt"] == NOW_MS
     assert machine["nextDueAt"] == 1_763_700_000_000
+
+
+def test_the_nonce_check_runs_off_the_event_loop(tmp_path, cloud):
+    # Modal's Dict.put blocks, and the API serves 20 requests on one event loop.
+    nonces = FakeNonces()
+    client = TestClient(api_with(store=StateStore(tmp_path, FakeVolume()), cloud=cloud, nonces=nonces))
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    path = f"/machines/{machine_id}/heartbeat"
+    body = heartbeat_body(sandbox_id)
+
+    r = client.post(path, content=body, headers=signed_headers(machine_id, secret, "POST", path, body))
+
+    assert r.status_code == 200
+    assert nonces.put_on_event_loop is False
 
 
 def heartbeat_as(client, machine_id, secret, sandbox_id, *, path_id=None, drop=None, body=None, send_body=None, **sign_args):
