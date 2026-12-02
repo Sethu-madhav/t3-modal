@@ -5,11 +5,18 @@ from typing import Any, Literal
 
 from .sizes import Resources
 
-Power = Literal["starting", "running", "stopped"]
+KEPT_IMAGES = 2  # a wake can fall back to the older one (§4.1)
+DEAD_MARK_MS = 20 * 60_000  # a stopping mark this old means its worker died (§6.2)
+
+Power = Literal["starting", "running", "stopping", "stopped"]  # stopping while a sleep's snapshot runs
 
 
 class IllegalTransition(Exception):
     pass
+
+
+class Busy(Exception):
+    """Another operation is starting or sleeping the machine (§6.2)."""
 
 
 class StaleSandbox(Exception):
@@ -25,13 +32,29 @@ class Endpoint:
 
 
 @dataclass(frozen=True)
+class Image:
+    """A saved copy of a machine's disk, which a wake can boot from (§4.1)."""
+
+    id: str
+    kind: Literal["sleep", "checkpoint"]
+    taken_at: int
+
+    def to_json(self) -> dict[str, Any]:
+        return {"id": self.id, "kind": self.kind, "takenAt": self.taken_at}
+
+    @classmethod
+    def from_json(cls, doc: dict[str, Any]) -> "Image":
+        return cls(id=doc["id"], kind=doc["kind"], taken_at=doc["takenAt"])
+
+
+@dataclass(frozen=True)
 class Machine:
     id: str
     name: str
     size: str
     t3_version: str
     power: Power
-    images: list[str] = field(default_factory=list)  # newest first, [] means the base image
+    images: list[Image] = field(default_factory=list)  # newest first, [] means the base image
     sandbox_id: str | None = None
     started_at: int = 0
     stopped_at: int = 0
@@ -41,6 +64,9 @@ class Machine:
     last_heartbeat_at: int = 0
     next_due_at: int | None = None  # ms since epoch, from the daemon (§6.4)
     keep_awake_until: int = 0
+    stopping_since: int | None = None  # ms since epoch, while a sleep's snapshot runs
+    failed_images: list[Image] = field(default_factory=list)  # images a wake couldn't boot, kept but never booted
+    restored_from_previous: bool = False  # the last wake fell back to an older image
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -49,7 +75,7 @@ class Machine:
             "size": self.size,
             "t3Version": self.t3_version,
             "power": self.power,
-            "images": list(self.images),
+            "images": [i.to_json() for i in self.images],
             "sandboxId": self.sandbox_id,
             "startedAt": self.started_at,
             "stoppedAt": self.stopped_at,
@@ -61,6 +87,9 @@ class Machine:
             "lastHeartbeatAt": self.last_heartbeat_at,
             "nextDueAt": self.next_due_at,
             "keepAwakeUntil": self.keep_awake_until,
+            "stoppingSince": self.stopping_since,
+            "failedImages": [i.to_json() for i in self.failed_images],
+            "restoredFromPrevious": self.restored_from_previous,
         }
 
     @classmethod
@@ -72,7 +101,7 @@ class Machine:
             size=doc["size"],
             t3_version=doc["t3Version"],
             power=doc["power"],
-            images=list(doc.get("images", [])),
+            images=[Image.from_json(i) for i in doc.get("images", [])],
             sandbox_id=doc.get("sandboxId"),
             started_at=doc.get("startedAt", 0),
             stopped_at=doc.get("stoppedAt", 0),
@@ -82,6 +111,9 @@ class Machine:
             last_heartbeat_at=doc.get("lastHeartbeatAt", 0),
             next_due_at=doc.get("nextDueAt"),
             keep_awake_until=doc.get("keepAwakeUntil", 0),
+            stopping_since=doc.get("stoppingSince"),
+            failed_images=[Image.from_json(i) for i in doc.get("failedImages", [])],
+            restored_from_previous=doc.get("restoredFromPrevious", False),
         )
 
 
@@ -89,7 +121,17 @@ def new_machine(*, id: str, name: str, size: str, t3_version: str) -> Machine:
     return Machine(id=id, name=name, size=size, t3_version=t3_version, power="starting")
 
 
-def started(m: Machine, *, sandbox_id: str, endpoints: dict[str, Endpoint], resources: Resources, now_ms: int) -> Machine:
+def started(
+    m: Machine,
+    *,
+    sandbox_id: str,
+    endpoints: dict[str, Endpoint],
+    resources: Resources,
+    now_ms: int,
+    failed: tuple[Image, ...] = (),
+) -> Machine:
+    """failed holds the newer images this wake couldn't boot. They move to failed_images, so a later
+    sleep can't prune the image that did boot in their favour."""
     if m.power != "starting":
         raise IllegalTransition(f"machine {m.id} is {m.power}, not starting")
     run = {
@@ -100,7 +142,16 @@ def started(m: Machine, *, sandbox_id: str, endpoints: dict[str, Endpoint], reso
         "memLimitGiB": resources.memory_mib[1] // 1024,
     }
     return replace(
-        m, power="running", sandbox_id=sandbox_id, started_at=now_ms, endpoints=endpoints, runs=[*m.runs, run], error=None
+        m,
+        power="running",
+        sandbox_id=sandbox_id,
+        started_at=now_ms,
+        endpoints=endpoints,
+        runs=[*m.runs, run],
+        error=None,
+        images=[i for i in m.images if i not in failed],
+        failed_images=[*m.failed_images, *failed],
+        restored_from_previous=m.restored_from_previous or bool(failed),
     )
 
 
@@ -114,3 +165,50 @@ def heartbeat(m: Machine, *, sandbox_id: str, next_due_at: int | None, keep_awak
     if m.power != "running" or m.sandbox_id != sandbox_id:
         raise StaleSandbox(f"sandbox {sandbox_id} is not machine {m.id}'s current sandbox")
     return replace(m, last_heartbeat_at=now_ms, next_due_at=next_due_at, keep_awake_until=keep_awake_until)
+
+
+def without_dead_marks(m: Machine, *, now_ms: int) -> Machine:
+    """A machine whose sleep's worker died is running again, since its sandbox may still be. Cleanup
+    ends the sandbox if it isn't."""
+    if m.power == "stopping" and m.stopping_since is not None and now_ms - m.stopping_since > DEAD_MARK_MS:
+        return replace(m, power="running", stopping_since=None)
+    return m
+
+
+def stopping(m: Machine, *, sandbox_id: str, now_ms: int) -> Machine:
+    """A sleep has begun. Only the machine's current sandbox can ask for one."""
+    m = without_dead_marks(m, now_ms=now_ms)
+    if m.power in ("starting", "stopping"):
+        raise Busy(f"machine {m.id} is {m.power}")
+    if m.power != "running" or m.sandbox_id != sandbox_id:
+        raise StaleSandbox(f"sandbox {sandbox_id} is not machine {m.id}'s current sandbox")
+    return replace(m, power="stopping", stopping_since=now_ms)
+
+
+def slept(m: Machine, *, image: Image, now_ms: int) -> Machine:
+    if m.power != "stopping":
+        raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
+    return replace(
+        m,
+        power="stopped",
+        sandbox_id=None,
+        endpoints=None,
+        stopped_at=now_ms,
+        stopping_since=None,
+        images=[image, *m.images][:KEPT_IMAGES],
+        restored_from_previous=False,
+    )
+
+
+def sleep_failed(m: Machine) -> Machine:
+    """The sleep saved nothing, so the sandbox keeps running."""
+    if m.power != "stopping":
+        raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
+    return replace(m, power="running", stopping_since=None)
+
+
+def waking(m: Machine, *, now_ms: int) -> Machine:
+    m = without_dead_marks(m, now_ms=now_ms)
+    if m.power != "stopped":
+        raise Busy(f"machine {m.id} is {m.power}")
+    return replace(m, power="starting", error=None)

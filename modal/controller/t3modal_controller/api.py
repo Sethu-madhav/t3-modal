@@ -16,14 +16,18 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from .controller import Cloud, Controller, InvalidCredential, InvalidName, InvalidT3Version, UnknownCredentialKind, credential_keys
-from .machines import StaleSandbox
+from .machines import Busy, StaleSandbox
 from .signing import Nonces, Refused, check
 from .sizes import UnknownSize
 from .store import StateStore
 
 # (method, route path) pairs a machine secret may call. A route added later stays closed to machines
 # until it is listed here.
-MACHINE_ROUTES = {("POST", "/machines/{machine_id}/heartbeat"), ("GET", "/ops/{op_id}")}
+MACHINE_ROUTES = {
+    ("POST", "/machines/{machine_id}/heartbeat"),
+    ("POST", "/machines/{machine_id}/sleep"),
+    ("GET", "/ops/{op_id}"),
+}
 
 
 class Unauthorized(Exception):
@@ -46,6 +50,11 @@ class Heartbeat(BaseModel):
     keepAwakeUntil: int
 
 
+class Sleep(BaseModel):
+    sandboxId: str
+    mode: str
+
+
 class CreateMachine(BaseModel):
     name: str
     size: str
@@ -62,7 +71,7 @@ def signed_path(scope: dict[str, Any]) -> str:
 
 def machine_view(m) -> dict[str, Any]:
     doc = m.to_json()
-    keys = ("id", "name", "size", "power", "sandboxId", "endpoints", "stoppedAt", "error", "lastHeartbeatAt", "nextDueAt", "keepAwakeUntil")
+    keys = ("id", "name", "size", "power", "sandboxId", "endpoints", "images", "failedImages", "restoredFromPrevious", "stoppedAt", "error", "lastHeartbeatAt", "nextDueAt", "keepAwakeUntil")
     return {k: doc[k] for k in keys}
 
 
@@ -90,6 +99,16 @@ def create_api(
     )
     start = run_op or controller.perform
     expected = f"Bearer {admin_token}".encode()
+
+    def launch(op_id: str, **answer: str) -> JSONResponse | None:
+        """Starts an operation. If it can't start, fails it and returns the 503 to send."""
+        try:
+            start(op_id)
+        except Exception as e:
+            error = f"{type(e).__name__}: {e}"
+            controller.fail(op_id, error)
+            return JSONResponse({"error": "start_failed", "message": error, **answer, "opId": op_id}, status_code=503)
+        return None
 
     async def identify(request: Request) -> Caller:
         if "authorization" in request.headers:
@@ -152,12 +171,8 @@ def create_api(
             return JSONResponse({"error": "unknown_size", "message": str(e)}, status_code=400)
         except InvalidT3Version as e:
             return JSONResponse({"error": "invalid_t3_version", "message": str(e)}, status_code=400)
-        try:
-            start(op_id)
-        except Exception as e:
-            error = f"{type(e).__name__}: {e}"
-            controller.fail(op_id, error)
-            return JSONResponse({"error": "start_failed", "message": error, "id": machine_id, "opId": op_id}, status_code=503)
+        if failed := launch(op_id, id=machine_id):
+            return failed
         # The only answer that carries the secret. The controller derives it and never stores it.
         return {"id": machine_id, "opId": op_id, "machineSecret": controller.machine_secret(machine_id)}
 
@@ -181,6 +196,35 @@ def create_api(
         if not found:
             return JSONResponse({"error": "not_found"}, status_code=404)
         return {}
+
+    @api.post("/machines/{machine_id}/wake", status_code=202)
+    def wake(machine_id: str):
+        m = controller.machine(machine_id)
+        if m is not None and m.power == "running":
+            return JSONResponse(machine_view(m), status_code=200)
+        try:
+            op_id = controller.begin_wake(machine_id)
+        except Busy as e:
+            return JSONResponse({"error": "busy", "message": str(e)}, status_code=409)
+        if op_id is None:
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        return launch(op_id) or {"opId": op_id}
+
+    @api.post("/machines/{machine_id}/sleep", status_code=202)
+    def sleep(machine_id: str, body: Sleep, request: Request):
+        if request.state.caller.machine_id != machine_id:
+            raise Forbidden()
+        if body.mode != "disk":  # memory sleeps come with #14
+            return JSONResponse({"error": "invalid_mode", "message": 'mode must be "disk"'}, status_code=400)
+        try:
+            op_id = controller.begin_sleep(machine_id, sandbox_id=body.sandboxId)
+        except Busy as e:
+            return JSONResponse({"error": "busy", "message": str(e)}, status_code=409)
+        except StaleSandbox as e:
+            return JSONResponse({"error": "stale_sandbox", "message": str(e)}, status_code=409)
+        if op_id is None:
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        return launch(op_id) or {"opId": op_id}
 
     @api.get("/credentials")
     def list_credentials():

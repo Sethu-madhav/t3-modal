@@ -60,18 +60,29 @@ class FakeCloud:
         self.created: list[dict] = []
         self.terminated: list[str] = []
         self.running: dict[str, str] = {}  # sandbox name -> sandbox id
+        self.snapshots: list[str] = []  # the sandbox each image was saved from, in order
+        self.booted: dict[str, str | None] = {}  # sandbox id -> the image it booted, None for the base image
+        self.silent_images: set[str] = set()  # images whose daemon never answers
+        self.daemon_waits: list[str] = []
+        self.deleted_images: list[str] = []
+        self.snapshot_error: Exception | None = None
         self.secrets: dict[str, dict] = {}  # kind -> {"values", "setAt"}
         self.put_error: Exception | None = None
         self.put_on_event_loop: bool | None = None
 
-    def create_sandbox(self, *, t3_version: str, args: dict, env: dict[str, str], credentials: list[str]) -> str:
+    def create_sandbox(self, *, t3_version: str, image_id: str | None, args: dict, env: dict[str, str], credentials: list[str]) -> str:
         if self.fail_with:
             raise RuntimeError(self.fail_with)
         if args["name"] in self.running:
             return self.running[args["name"]]
-        self.created.append({"t3_version": t3_version, "env": env, "credentials": credentials, **args})
+        self.created.append({"t3_version": t3_version, "image": image_id, "env": env, "credentials": credentials, **args})
         self.running[args["name"]] = sandbox_id = f"sb-{len(self.created)}"
+        self.booted[sandbox_id] = image_id
         return sandbox_id
+
+    def wait_for_daemon(self, sandbox_id: str, daemon: Endpoint, machine_secret: str) -> bool:
+        self.daemon_waits.append(sandbox_id)
+        return self.booted.get(sandbox_id) not in self.silent_images
 
     def connect(self, sandbox_id: str, port: int) -> Endpoint:
         if self.fail_connect:
@@ -81,6 +92,15 @@ class FakeCloud:
     def terminate(self, sandbox_id: str) -> None:
         self.terminated.append(sandbox_id)
         self.running = {name: i for name, i in self.running.items() if i != sandbox_id}
+
+    def snapshot(self, sandbox_id: str) -> str:
+        if self.snapshot_error:
+            raise self.snapshot_error
+        self.snapshots.append(sandbox_id)
+        return f"im-{len(self.snapshots)}"
+
+    def delete_image(self, image_id: str) -> None:
+        self.deleted_images.append(image_id)
 
     def put_credential(self, kind: str, values: dict[str, str]) -> None:
         self.put_on_event_loop = on_event_loop()
@@ -100,7 +120,7 @@ def cloud():
     return FakeCloud()
 
 
-def api_with(*, store, cloud, ops=None, run_op=None, admin_token=ADMIN, hmac_key=HMAC_KEY, nonces=None):
+def api_with(*, store, cloud, ops=None, run_op=None, admin_token=ADMIN, hmac_key=HMAC_KEY, nonces=None, clock_ms=lambda: NOW_MS):
     return create_api(
         admin_token=admin_token,
         hmac_key=hmac_key,
@@ -112,7 +132,7 @@ def api_with(*, store, cloud, ops=None, run_op=None, admin_token=ADMIN, hmac_key
         run_op=run_op,  # None runs each operation inline, as the tests need
         revision="test-rev",
         modal_version="1.6.4",
-        clock_ms=lambda: NOW_MS,
+        clock_ms=clock_ms,
     )
 
 
@@ -630,9 +650,9 @@ def signed_request(client, machine_id, secret, method, path, body=b""):
     return client.request(method, path, content=body or None, headers=signed_headers(machine_id, secret, method, path, body))
 
 
-def test_a_machine_secret_is_refused_on_every_route_except_heartbeat_and_operations(client):
+def test_a_machine_secret_is_refused_on_every_route_except_heartbeat_sleep_and_operations(client):
     machine_id, secret, _, op_id = a_running_machine(client)
-    allowed = {("POST", "/machines/{machine_id}/heartbeat"), ("GET", "/ops/{op_id}")}
+    allowed = {("POST", "/machines/{machine_id}/heartbeat"), ("POST", "/machines/{machine_id}/sleep"), ("GET", "/ops/{op_id}")}
     routes = [(m, r.path) for r in client.app.routes if isinstance(r, APIRoute) for m in r.methods]
     assert len(routes) >= 8
 

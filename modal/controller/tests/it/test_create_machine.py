@@ -15,42 +15,14 @@ import json
 import os
 import secrets
 import shlex
-import subprocess
-import sys
 import time
-import urllib.error
-import urllib.request
-from pathlib import Path
 from urllib.parse import urlencode
 
 import pytest
 
 pytestmark = pytest.mark.skipif(os.environ.get("T3MODAL_IT") != "1", reason="real-Modal suite, set T3MODAL_IT=1")
 
-CONTROLLER_DIR = Path(__file__).resolve().parents[2]
-APP_NAME = "t3modal-controller-it"
-T3_VERSION = os.environ.get("T3MODAL_IT_T3_VERSION", "0.1.10")
-
-
-def http(
-    method: str, url: str, *, token: str | None = None, body: dict | bytes | None = None, headers: dict | None = None, timeout: float = 60
-):
-    """Returns (status, parsed JSON or text)."""
-    headers = {"Content-Type": "application/json", **(headers or {})}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    data = body if body is None or isinstance(body, bytes) else json.dumps(body).encode()
-    req = urllib.request.Request(url, method=method, headers=headers, data=data)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            status, text = r.status, r.read().decode()
-    except urllib.error.HTTPError as e:
-        status, text = e.code, e.read().decode("utf-8", "replace")
-    try:
-        return status, json.loads(text)
-    except ValueError:
-        return status, text
-
+from conftest import APP_NAME, T3_VERSION, http, log  # noqa: E402
 
 T3_TOKEN = "$(tr '\\0' '\\n' </proc/$(cat /home/t3/.t3modal/t3.pid)/environ | sed -n 's/^CLAUDE_CODE_OAUTH_TOKEN=//p')"
 
@@ -62,65 +34,6 @@ def claude_as_t3(command: str) -> str:
         "cd /home/t3 && timeout 180 setpriv --reuid=t3 --regid=t3 --init-groups env -i HOME=/home/t3 USER=t3 "
         f"LOGNAME=t3 SHELL=/bin/bash PATH=/home/t3/.local/bin:/usr/local/bin:/usr/bin:/bin sh -c {shlex.quote(inner)}"
     )
-
-
-def log(msg: str) -> None:
-    print(f"[it] {msg}", flush=True)
-
-
-@pytest.fixture(scope="module")
-def controller():
-    import modal
-
-    token_file = os.environ.get("T3MODAL_IT_CLAUDE_TOKEN_FILE")
-    assert token_file, "set T3MODAL_IT_CLAUDE_TOKEN_FILE to a file holding a Claude Code OAuth token"
-    claude_token = Path(token_file).read_text().strip()
-    assert claude_token, "the Claude token file is empty"
-
-    admin = secrets.token_urlsafe(32)
-    modal.Secret.objects.delete("t3modal-admin-it", allow_missing=True)
-    modal.Secret.objects.create("t3modal-admin-it", {"ADMIN_TOKEN": admin})
-    modal.Secret.objects.delete("t3modal-hmac-it", allow_missing=True)
-    modal.Secret.objects.create("t3modal-hmac-it", {"HMAC_KEY": secrets.token_urlsafe(32)})
-
-    log("deploying t3modal-controller-it")
-    env = {**os.environ, "T3MODAL_NAME_SUFFIX": "-it"}
-    deploy = subprocess.run(
-        [sys.executable, "-m", "modal", "deploy", "app.py"], cwd=CONTROLLER_DIR, env=env, capture_output=True, text=True
-    )
-    assert deploy.returncode == 0, deploy.stdout[-3000:] + deploy.stderr[-3000:]
-    url = modal.Function.from_name(APP_NAME, "api").get_web_url().rstrip("/")
-    app = modal.App.lookup(APP_NAME)
-    app_id = app.app_id
-    try:
-        yield {"url": url, "admin": admin, "claude_token": claude_token}
-    finally:
-        try:
-            sweep(modal, app, app_id)
-        finally:
-            # After the sweep, so a Modal error here can't leave a sandbox running.
-            modal.Secret.objects.delete("t3modal-claude-it", allow_missing=True)
-
-
-def sweep(modal, app, app_id) -> None:
-    """Stops the app, ends every sandbox in it, and checks that 0 are left."""
-    # Stop the app first, so an operation still running can't create a sandbox after the sweep.
-    app.stop()
-
-    # Sandbox.list still returns a sandbox for a few seconds after terminate(), so a sandbox
-    # counts as running only while poll() has no exit code.
-    def running():
-        return [sb for sb in modal.Sandbox.list(app_id=app_id) if sb.poll() is None]
-
-    left = running()
-    log(f"teardown: {len(left)} sandbox(es) running in {APP_NAME}")
-    for sb in left:
-        sb.terminate()
-    deadline = time.monotonic() + 60
-    while (after := running()) and time.monotonic() < deadline:
-        time.sleep(2)
-    log(f"teardown: {len(after)} sandbox(es) running after terminate")
-    assert after == [], "sandboxes left running"
 
 
 def test_a_machine_created_through_the_controller_serves_t3_through_its_connect_url(controller):
@@ -178,7 +91,7 @@ def test_a_machine_created_through_the_controller_serves_t3_through_its_connect_
     m = new_machine(id=created["id"], name="it", size="small", t3_version=T3_VERSION)
     t_adopt = time.monotonic()
     adopted = controller_app.ModalCloud().create_sandbox(
-        t3_version=T3_VERSION, args=sandbox_args(m, resources("small")), env={"T3MODAL_IT": "1"}, credentials=[]
+        t3_version=T3_VERSION, image_id=None, args=sandbox_args(m, resources("small")), env={"T3MODAL_IT": "1"}, credentials=[]
     )
     log(f"a second create with the machine's name returned its sandbox: {adopted == machine['sandboxId']}, in {time.monotonic() - t_adopt:.1f} s")
     assert adopted == machine["sandboxId"]

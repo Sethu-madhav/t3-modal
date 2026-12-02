@@ -40,7 +40,147 @@ def test_a_create_whose_sandbox_name_is_taken_returns_the_running_sandbox(monkey
     monkeypatch.setattr(modal.Sandbox, "create", staticmethod(name_taken))
     monkeypatch.setattr(modal.Sandbox, "from_name", staticmethod(lambda app_name, name: looked_up.append((app_name, name)) or Running()))
 
-    sandbox_id = app.ModalCloud().create_sandbox(t3_version="0.1.10", args={"name": "m-abc123"}, env={}, credentials=[])
+    sandbox_id = app.ModalCloud().create_sandbox(t3_version="0.1.10", image_id=None, args={"name": "m-abc123"}, env={}, credentials=[])
 
     assert sandbox_id == "sb-running"
     assert looked_up == [("t3modal-controller", "m-abc123")]
+
+
+def test_a_snapshot_saves_the_whole_disk_with_no_expiry_and_a_600_second_limit(monkeypatch):
+    # The default 55 s limit is too short after a large install, and an image must outlive any sleep (§4.1).
+    import modal
+
+    import app
+
+    calls = []
+
+    class Sandbox:
+        def snapshot_filesystem(self, **kwargs):
+            calls.append(kwargs)
+            return type("Image", (), {"object_id": "im-saved"})()
+
+    monkeypatch.setattr(modal.Sandbox, "from_id", staticmethod(lambda sandbox_id: Sandbox()))
+
+    assert app.ModalCloud().snapshot("sb-1") == "im-saved"
+    assert calls == [{"timeout": 600, "ttl": None}]
+
+
+def test_a_wake_boots_the_saved_image_rather_than_the_base_image(monkeypatch):
+    import modal
+
+    import app
+
+    booted = []
+    monkeypatch.setattr(modal.App, "lookup", staticmethod(lambda name: object()))
+    monkeypatch.setattr(modal.Image, "from_id", staticmethod(lambda image_id: f"image {image_id}"))
+    monkeypatch.setattr(app, "machine_image", lambda t3_version: "base image")
+
+    def create(*args, image, **kwargs):
+        booted.append(image)
+        return type("Sandbox", (), {"object_id": "sb-new"})()
+
+    monkeypatch.setattr(modal.Sandbox, "create", staticmethod(create))
+
+    app.ModalCloud().create_sandbox(t3_version="0.1.10", image_id="im-1", args={"name": "m-abc123"}, env={}, credentials=[])
+    app.ModalCloud().create_sandbox(t3_version="0.1.10", image_id=None, args={"name": "m-abc123"}, env={}, credentials=[])
+
+    assert booted == ["image im-1", "base image"]
+
+
+def test_an_image_is_deleted_through_modals_image_delete(monkeypatch):
+    import modal.experimental
+
+    import app
+
+    deleted = []
+    monkeypatch.setattr(modal.experimental, "image_delete", lambda image_id: deleted.append(image_id))
+
+    app.ModalCloud().delete_image("im-old")
+
+    assert deleted == ["im-old"]
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def stub_daemon(monkeypatch, *, answers, exit_code=None):
+    """answers lists the daemon's replies in order: a status, or None for a connection error."""
+    import urllib.error
+    import urllib.request
+
+    import modal
+
+    import app
+
+    seen = []
+
+    class Reply:
+        def __init__(self, status):
+            self.status = status
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def urlopen(request, timeout):
+        seen.append(request)
+        status = answers.pop(0) if answers else None
+        if status is None:
+            raise urllib.error.URLError("connection refused")
+        if status != 200:
+            raise urllib.error.HTTPError(request.full_url, status, "error", {}, None)
+        return Reply(status)
+
+    clock = FakeClock()
+    monkeypatch.setattr(app.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(app.time, "sleep", clock.sleep)
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    sandbox = type("Sandbox", (), {"poll": lambda self: exit_code})()
+    monkeypatch.setattr(modal.Sandbox, "from_id", staticmethod(lambda sandbox_id: sandbox))
+    return seen, clock
+
+
+def wait(app):
+    from t3modal_controller.machines import Endpoint
+
+    return app.ModalCloud().wait_for_daemon("sb-1", Endpoint(url="https://daemon.example", token="tok"), "secret")
+
+
+def test_the_boot_check_asks_the_daemon_until_it_answers(monkeypatch):
+    import app
+
+    seen, _ = stub_daemon(monkeypatch, answers=[None, 401, 200])
+
+    assert wait(app) is True
+    assert len(seen) == 3
+    # Modal's token goes in the query, and the machine secret in the header (ADR 0003, §7.3).
+    assert seen[0].full_url == "https://daemon.example/status?_modal_connect_token=tok"
+    assert seen[0].get_header("Authorization") == "Bearer secret"
+
+
+def test_the_boot_check_stops_when_the_sandbox_exits(monkeypatch):
+    import app
+
+    seen, _ = stub_daemon(monkeypatch, answers=[], exit_code=1)
+
+    assert wait(app) is False
+    assert seen == []
+
+
+def test_the_boot_check_gives_up_after_60_seconds(monkeypatch):
+    import app
+
+    seen, clock = stub_daemon(monkeypatch, answers=[])
+
+    assert wait(app) is False
+    assert 60 <= clock.now < 62
