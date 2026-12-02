@@ -10,6 +10,7 @@ DAY_MS = 24 * HOUR_MS
 NEW_MACHINE_USD_PER_HOUR = 0.10  # the estimate for a machine with too little history (§6.5)
 AVERAGE_DAYS = 7  # the estimate uses the machine's average hourly cost over this many UTC days
 MIN_AVERAGED_MS = HOUR_MS  # with less awake time than this in those days, a machine counts as new
+SANDBOX_LIMIT_MS = DAY_MS  # Modal ends a sandbox this long after it starts (§9.2)
 
 
 @dataclass(frozen=True)
@@ -21,9 +22,20 @@ class Usage:
     cost_by_day: dict[str, float] = field(default_factory=dict)  # UTC day "YYYY-MM-DD" -> dollars
     runs: list[dict[str, Any]] = field(default_factory=list)
     deleted_at: int | None = None  # ms since epoch, None while the machine exists
+    # The end of the last stats that reached cost_by_day, None before any did. The estimate counts
+    # from here. It is the machine's own, so a run that wrote some machines and failed on others
+    # leaves each machine's costs and estimate in step.
+    stats_until: int | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {"id": self.id, "name": self.name, "deletedAt": self.deleted_at, "costByDay": dict(self.cost_by_day), "runs": [dict(r) for r in self.runs]}
+        return {
+            "id": self.id,
+            "name": self.name,
+            "deletedAt": self.deleted_at,
+            "costByDay": dict(self.cost_by_day),
+            "statsUntil": self.stats_until,
+            "runs": [dict(r) for r in self.runs],
+        }
 
     @classmethod
     def from_json(cls, doc: dict[str, Any]) -> "Usage":
@@ -33,6 +45,7 @@ class Usage:
             cost_by_day=dict(doc.get("costByDay", {})),
             runs=[dict(r) for r in doc.get("runs", [])],
             deleted_at=doc.get("deletedAt"),
+            stats_until=doc.get("statsUntil"),
         )
 
 
@@ -78,27 +91,33 @@ def closed_runs(runs: list[dict[str, Any]], *, now_ms: int) -> list[dict[str, An
 
 
 def awake_ms(runs: list[dict[str, Any]], *, start: int, end: int, now_ms: int) -> int:
-    """How long the runs were awake between start and end. A run still open lasts until now_ms."""
-    return sum(max(0, min(r["end"] or now_ms, end) - max(r["start"], start)) for r in runs)
+    """How long the runs were awake between start and end. A run still open lasts until now_ms, but
+    no later than the next run's start, since a machine has one sandbox at a time, and no longer than
+    SANDBOX_LIMIT_MS. So a run left open, by a sandbox Modal ended or by a state file from before
+    runs ended, counts no more than it could have run."""
+    ends = [*(r["start"] for r in runs[1:]), now_ms]
+    return sum(max(0, min(r["end"] or now_ms, next_start, r["start"] + SANDBOX_LIMIT_MS, end) - max(r["start"], start)) for r, next_start in zip(runs, ends))
 
 
-def hourly_rate(u: Usage, *, stats_until: int | None, now_ms: int) -> float:
-    """The machine's average cost per awake hour over the AVERAGE_DAYS UTC days through the last
-    hour the stats cover, or NEW_MACHINE_USD_PER_HOUR with less than MIN_AVERAGED_MS awake in them."""
-    if stats_until is None:
+def hourly_rate(u: Usage, *, now_ms: int) -> float:
+    """The machine's average cost per awake hour over the AVERAGE_DAYS UTC days through the end of
+    its stats, or NEW_MACHINE_USD_PER_HOUR with less than MIN_AVERAGED_MS awake in them or no cost
+    reported yet."""
+    if u.stats_until is None:
         return NEW_MACHINE_USD_PER_HOUR
-    window_start = day_start(stats_until - 1) - (AVERAGE_DAYS - 1) * DAY_MS
-    awake = awake_ms(u.runs, start=window_start, end=stats_until, now_ms=now_ms)
-    if awake < MIN_AVERAGED_MS:
-        return NEW_MACHINE_USD_PER_HOUR
-    # No day after stats_until has costs yet, so the window ends there.
+    window_start = day_start(u.stats_until - 1) - (AVERAGE_DAYS - 1) * DAY_MS
+    awake = awake_ms(u.runs, start=window_start, end=u.stats_until, now_ms=now_ms)
+    # costByDay gets a day's total and stats_until in the same write, so no day holds costs from
+    # after stats_until, and the window ends there.
     first = day_key(window_start)
     cost = sum(usd for d, usd in u.cost_by_day.items() if d >= first)
+    if awake < MIN_AVERAGED_MS or cost <= 0:  # Modal can list a sandbox before its cost
+        return NEW_MACHINE_USD_PER_HOUR
     return cost / (awake / HOUR_MS)
 
 
-def estimate(u: Usage, *, stats_until: int | None, since_ms: int, now_ms: int) -> float:
-    """Dollars for the machine's awake time from since_ms that the stats don't cover yet (§6.5)."""
-    start = since_ms if stats_until is None else max(since_ms, stats_until)
+def estimate(u: Usage, *, since_ms: int, now_ms: int) -> float:
+    """Dollars for the machine's awake time from since_ms that its stats don't cover yet (§6.5)."""
+    start = since_ms if u.stats_until is None else max(since_ms, u.stats_until)
     awake = awake_ms(u.runs, start=start, end=now_ms, now_ms=now_ms)
-    return awake / HOUR_MS * hourly_rate(u, stats_until=stats_until, now_ms=now_ms)
+    return awake / HOUR_MS * hourly_rate(u, now_ms=now_ms)

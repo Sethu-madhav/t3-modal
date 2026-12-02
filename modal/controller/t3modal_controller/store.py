@@ -116,11 +116,12 @@ class StateStore:
             found += [r for r in (Usage.from_json(_load(p)) for p in _files(self._deleted_dir)) if r.id not in ids]
             return found
 
-    def update_usage(self, machine_id: str, change: Callable[[Usage], Usage | None], *, now_ms: int) -> None:
-        """Applies change to the costs and runs of the machine, or of its record if it was deleted.
-        With neither, change gets an empty record with no name, deleted at now_ms, and the result is
-        kept as a record. A record that change turns into None is removed. change never turns a
-        machine into None. Writes nothing if change leaves it as it was."""
+    def update_usage(self, machine_id: str, change: Callable[[Usage], Usage | None], *, new_record_at: int | None = None) -> None:
+        """Applies change to the costs, stats end and runs of the machine, or of its record if it was
+        deleted. With neither, it writes nothing, unless new_record_at is set: then change gets an
+        empty record with no name, deleted at new_record_at, and the result is kept as a record. A
+        record that change turns into None is removed. change never turns a machine into None.
+        Writes nothing if change leaves it as it was."""
         if not _MACHINE_ID.fullmatch(machine_id):
             raise ValueError(f"{machine_id!r} is not a machine id")
         with self._leased(machine_id), self._lock:
@@ -129,12 +130,15 @@ class StateStore:
                 before = _usage_of(m)
                 after = change(before)
                 if after != before:
-                    self._write(replace(m, cost_by_day=after.cost_by_day, runs=after.runs))
+                    self._write(replace(m, cost_by_day=after.cost_by_day, stats_until=after.stats_until, runs=after.runs))
                 return
             self._volume.reload()
             path = self._deleted_dir / f"{machine_id}.json"
             before = Usage.from_json(_load(path)) if path.exists() else None
-            after = change(before or Usage(id=machine_id, name=None, deleted_at=now_ms))
+            if before is None and new_record_at is None:
+                # Another timer run dropped the record after this one read it.
+                return
+            after = change(before or Usage(id=machine_id, name=None, deleted_at=new_record_at))
             if after is None:  # never a new record, which was deleted just now
                 path.unlink()
                 self._volume.commit()
@@ -188,7 +192,10 @@ class StateStore:
 
 
 def _usage_of(m: Machine) -> Usage:
-    return Usage(id=m.id, name=m.name, cost_by_day=m.cost_by_day, runs=m.runs)
+    # A stopped machine has no sandbox, so a run still open ended by the time it stopped. Only a
+    # state file from before runs ended at sleep holds one.
+    runs = closed_runs(m.runs, now_ms=m.stopped_at) if m.power == "stopped" else m.runs
+    return Usage(id=m.id, name=m.name, cost_by_day=m.cost_by_day, runs=runs, stats_until=m.stats_until)
 
 
 def _files(folder: Path) -> list[Path]:

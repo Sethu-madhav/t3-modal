@@ -1,10 +1,14 @@
 """Costs from Modal's per-tag stats, read by the timer once an hour, and GET /usage with an estimate
 for the hours the stats don't cover yet (implementation.md §6.4 item 6, §6.5)."""
 
-import pytest
+from dataclasses import replace
 
-from test_api import AUTH, a_running_machine
-from test_power import wake
+import pytest
+from t3modal_controller.lease import StateLocked
+from t3modal_controller.store import StateStore
+
+from test_api import AUTH, FakeVolume, a_running_machine
+from test_power import sleep, wake
 from test_timer import MINUTE, Controllers
 
 HOUR = 60 * MINUTE
@@ -420,3 +424,203 @@ def test_a_record_with_no_name_keeps_its_recent_costs_after_its_first_ones_are_p
     c.tick()
 
     assert costs(usage(c, since_ms=0)) == {"m_gone": {"2025-11-19": 0.25}}
+
+
+class StoreWithARunBetween(StateStore):
+    """Once armed, its next read of every usage lets another timer run start and finish before it
+    returns, as a run in another container would while this one still has its writes to make."""
+
+    between = None
+
+    def usages(self):
+        found = super().usages()
+        between, self.between = self.between, None
+        if between:
+            between()
+        return found
+
+
+def another_timer_run_during_the_next(c, *, now_ms):
+    """Another container's timer, sharing c's state, runs whole at now_ms during c's next run."""
+    other = Controllers(c.tmp_path, cloud=c.cloud, ops=c.ops, store=StateStore(c.tmp_path, FakeVolume()))
+    other.now_ms = now_ms
+    c.store.between = other.tick
+
+
+def test_a_run_that_writes_after_a_later_overlapping_run_keeps_the_later_totals_and_stats_end(tmp_path):
+    c = Controllers(tmp_path, store=StoreWithARunBetween(tmp_path, FakeVolume()))
+    c.now_ms = NOV_20
+    m = a_running_machine(c.client)[0]
+    c.cloud.bill(m, NOV_20, 0.5)
+    c.cloud.bill(m, NOV_20 + HOUR, 0.25)  # read only by the later run, which reaches this hour
+    c.now_ms = NOV_20 + HOUR + 5 * MINUTE
+    another_timer_run_during_the_next(c, now_ms=NOV_20 + 2 * HOUR + 5 * MINUTE)
+
+    c.tick()
+
+    c.now_ms = NOV_20 + 2 * HOUR + 5 * MINUTE
+    u = usage(c)
+    assert (u["statsUntil"], costs(u)) == (NOV_20 + 2 * HOUR, {m: {"2025-11-20": 0.75}})
+    assert machine_usage(u, m)["estimatedUsd"] == pytest.approx(5 / 60 * 0.375)  # 5 minutes at $0.75 over 2 hours
+
+
+def test_a_run_that_overlaps_one_that_dropped_a_record_does_not_bring_it_back(tmp_path):
+    c = Controllers(tmp_path, store=StoreWithARunBetween(tmp_path, FakeVolume()))
+    c.now_ms = AUG_31
+    old = a_running_machine(c.client)[0]
+    deletes(c, old)
+    c.now_ms = NOV_20 + HOUR + 5 * MINUTE
+    another_timer_run_during_the_next(c, now_ms=c.now_ms)
+
+    c.tick()
+
+    assert usage(c, since_ms=0)["machines"] == []
+    assert sorted(p.name for p in tmp_path.rglob("*.json")) == ["usage.json"]
+
+
+class StoreWithUsageLockedFor(StateStore):
+    """A store whose cost writes to one machine find its lease held for the whole wait."""
+
+    locked: str | None = None
+
+    def update_usage(self, machine_id, change, **kwargs):
+        if machine_id == self.locked:
+            raise StateLocked(f"another writer held the lease on {machine_id}")
+        return super().update_usage(machine_id, change, **kwargs)
+
+
+def test_a_machine_whose_costs_cannot_be_written_keeps_its_estimate_and_the_others_get_theirs(tmp_path, capsys):
+    c = Controllers(tmp_path, store=StoreWithUsageLockedFor(tmp_path, FakeVolume()))
+    c.now_ms = NOV_20
+    first, second = sorted(a_running_machine(c.client)[0] for _ in range(2))
+    for m in (first, second):
+        c.cloud.bill(m, NOV_20, 0.4)
+        c.cloud.bill(m, NOV_20 + HOUR, 0.4)
+    c.now_ms = NOV_20 + HOUR + 5 * MINUTE
+    c.tick()
+    c.store.locked = first
+    c.now_ms = NOV_20 + 2 * HOUR + 5 * MINUTE
+
+    c.tick()
+
+    assert "StateLocked" in capsys.readouterr().err
+    c.now_ms = NOV_20 + 2 * HOUR + 30 * MINUTE
+    u = usage(c)
+    assert u["statsUntil"] == NOV_20 + HOUR  # so the next run reads these stats again
+    locked, written = machine_usage(u, first), machine_usage(u, second)
+    # Each counts its 2.5 awake hours at $0.40 once, from its own stats or the estimate.
+    assert (locked["reportedUsd"], locked["estimatedUsd"]) == (pytest.approx(0.4), pytest.approx(0.6))
+    assert (written["reportedUsd"], written["estimatedUsd"]) == (pytest.approx(0.8), pytest.approx(0.2))
+    c.store.locked = None
+    c.tick()
+    u = usage(c)
+    assert (u["statsUntil"], costs(u)) == (NOV_20 + 2 * HOUR, {first: {"2025-11-20": 0.8}, second: {"2025-11-20": 0.8}})
+
+
+def test_a_machine_whose_stats_show_no_cost_yet_is_estimated_at_10_cents_an_hour(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_20
+    m = a_running_machine(c.client)[0]
+    c.cloud.bill(m, NOV_20, 0.0)
+    c.cloud.bill(m, NOV_20 + HOUR, 0.0)  # Modal reported the hours before their costs
+    c.now_ms = NOV_20 + 2 * HOUR + 5 * MINUTE
+    c.tick()
+    c.now_ms = NOV_20 + 2 * HOUR + 30 * MINUTE
+
+    assert machine_usage(usage(c), m)["estimatedUsd"] == pytest.approx(0.05)
+
+
+def test_a_record_with_costs_and_no_awake_time_has_no_estimate(tmp_path):
+    c = Controllers(tmp_path)
+    c.cloud.bill("m_gone", NOV_20, 0.5)
+    c.now_ms = NOV_20 + HOUR + 5 * MINUTE
+    c.tick()
+
+    found = machine_usage(usage(c), "m_gone")
+    assert (found["reportedUsd"], found["estimatedUsd"]) == (0.5, 0)
+
+
+def test_a_sandbox_still_open_after_24_hours_counts_24_hours_since_modal_ends_it_then(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_19
+    m = a_running_machine(c.client)[0]
+    c.now_ms = NOV_20 + 10 * HOUR
+
+    assert machine_usage(usage(c), m)["estimatedUsd"] == pytest.approx(2.4)
+
+
+def test_runs_left_open_before_runs_ended_count_until_the_next_run_and_the_last_until_the_sleep(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_20
+    m = a_running_machine(c.client)[0]
+    c.now_ms = NOV_20 + 6 * HOUR
+    sleeps(c, m)
+    # A state file from before runs ended at sleep holds every run open.
+    c.store.update(m, lambda current: replace(current, runs=[{"start": NOV_20, "end": 0}, {"start": NOV_20 + 5 * HOUR, "end": 0}]))
+    c.now_ms = NOV_20 + 10 * HOUR
+
+    assert machine_usage(usage(c), m)["estimatedUsd"] == pytest.approx(0.6)  # 5 hours and 1 hour at $0.10
+
+
+def test_usage_across_midnight_into_a_new_month_counts_each_hour_once_before_and_after_the_midnight_run(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = OCT_31 + 22 * HOUR
+    m = a_running_machine(c.client)[0]
+    c.cloud.bill(m, OCT_31 + 22 * HOUR, 0.4)
+    c.now_ms = OCT_31 + 23 * HOUR + 5 * MINUTE
+    c.tick()
+    c.cloud.bill(m, OCT_31 + 23 * HOUR, 0.4)
+    c.now_ms = NOV_1 + 30 * MINUTE  # the timer runs late after midnight
+
+    october, november = machine_usage(usage(c, since_ms=OCT_31), m), machine_usage(usage(c, since_ms=NOV_1), m)
+    assert (october["reportedUsd"], october["estimatedUsd"]) == (pytest.approx(0.4), pytest.approx(0.6))
+    assert (november["reportedUsd"], november["estimatedUsd"]) == (0, pytest.approx(0.2))
+    c.now_ms = NOV_1 + 35 * MINUTE
+    c.tick()
+
+    october, november = machine_usage(usage(c, since_ms=OCT_31), m), machine_usage(c.client.get("/usage", headers=AUTH).json(), m)
+    assert (october["costByDay"], october["estimatedUsd"]) == ({"2025-10-31": 0.8}, pytest.approx(35 / 60 * 0.4))
+    assert (november["reportedUsd"], november["estimatedUsd"]) == (0, pytest.approx(35 / 60 * 0.4))
+
+
+@pytest.mark.parametrize("since, status", [(-1, 400), (0, 200), (253_402_300_799, 200), (253_402_300_800, 400)])
+def test_a_since_outside_the_times_a_utc_day_can_name_is_refused(tmp_path, since, status):
+    c = Controllers(tmp_path)
+
+    r = c.client.get(f"/usage?since={since}", headers=AUTH)
+
+    assert r.status_code == status
+    if status == 400:
+        assert r.json()["error"] == "invalid_since"
+
+
+def test_a_deleted_machine_is_estimated_only_for_the_awake_time_after_its_stats(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_20
+    m = a_running_machine(c.client)[0]
+    c.cloud.bill(m, NOV_20, 0.4)
+    c.now_ms = NOV_20 + HOUR + 5 * MINUTE
+    c.tick()
+    c.now_ms = NOV_20 + HOUR + 30 * MINUTE
+    deletes(c, m)
+    c.now_ms = NOV_20 + 2 * HOUR
+
+    found = machine_usage(usage(c), m)
+    assert (found["reportedUsd"], found["estimatedUsd"]) == (pytest.approx(0.4), pytest.approx(0.2))  # 30 minutes at $0.40
+
+
+def test_a_machine_whose_sleep_is_saving_its_disk_counts_as_awake(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_20
+    m, secret, _, _ = a_running_machine(c.client)
+    c.now_ms = NOV_20 + HOUR
+    sleeps(c, m)
+    c.now_ms = NOV_20 + 2 * HOUR
+    assert wake(c.client, m).status_code == 202
+    c.now_ms = NOV_20 + 3 * HOUR
+    held = c.held()
+    assert sleep(held.client, m, secret, c.machine(m)["sandboxId"], now_ms=c.now_ms).status_code == 202
+    c.now_ms = NOV_20 + 3 * HOUR + 12 * MINUTE
+
+    assert c.machine(m)["power"] == "stopping"
+    assert machine_usage(usage(c), m)["estimatedUsd"] == pytest.approx(0.22)  # 1 hour and 1.2 hours at $0.10

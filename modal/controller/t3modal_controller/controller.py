@@ -11,10 +11,10 @@ from .machines import Busy, Endpoint, IllegalTransition, Image, Machine, NotDue,
 from .signing import machine_secret
 from .sizes import Resources, resources
 from .store import StateStore, is_machine_id
-from .usage import DAY_MS, HOUR_MS, Usage, day_key, day_start, estimate, hour_start, kept_from, month_start, pruned
+from .usage import DAY_MS, HOUR_MS, SANDBOX_LIMIT_MS, Usage, day_key, day_start, estimate, hour_start, kept_from, month_start, pruned
 
 SANDBOX_TAG = "t3modal"  # the tag key on every sandbox, with the machine id as its value (§6.4)
-SANDBOX_TIMEOUT_S = 24 * 3600
+SANDBOX_TIMEOUT_S = SANDBOX_LIMIT_MS // 1000
 T3_PORT = 3773
 DAEMON_PORT = 3774
 SILENT_MS = 15 * 60_000  # the timer logs a running machine with no heartbeat for this long (§6.4)
@@ -282,9 +282,8 @@ class Controller:
             return
         # Each run reads whole UTC days again from midnight and replaces their totals, so stats that
         # arrive late still land. It starts STATS_LATE_MS before the last run's end, so a late hour
-        # before midnight lands too. Replacing makes the step safe to repeat, so usage.json needs no
-        # lease. Two overlapping runs read the same stats and write the same totals, and a run that
-        # stops partway leaves statsUntil behind, so the next run reads those days again.
+        # before midnight lands too. A run that fails for any machine leaves statsUntil behind, so the
+        # next run reads those days again.
         start = hour - STATS_REACH_MS if stats_until is None else max(stats_until - STATS_LATE_MS, hour - STATS_REACH_MS)
         found: dict[str, dict[str, float]] = {}
         day = day_start(start)
@@ -299,12 +298,29 @@ class Controller:
         keep_from_ms = kept_from(now_ms)
 
         def change(u: Usage) -> Usage | None:
-            return pruned(replace(u, cost_by_day={**u.cost_by_day, **found.get(u.id, {})}), keep_from_ms=keep_from_ms)
+            days = found.get(u.id)
+            if days is not None:
+                # A day's total only grows, and so does a machine's stats end. Keeping the larger of
+                # each lets a run that read older stats write after a later run without undoing it.
+                cost_by_day = {**u.cost_by_day, **{d: max(usd, u.cost_by_day.get(d, usd)) for d, usd in days.items()}}
+                u = replace(u, cost_by_day=cost_by_day, stats_until=max(hour, u.stats_until or hour))
+            return pruned(u, keep_from_ms=keep_from_ms)
 
         # Every machine and record is pruned too. One read of them all finds which need a write.
+        failed = False
         for machine_id in sorted({u.id for u in self.store.usages() if change(u) != u} | set(found)):
-            self.store.update_usage(machine_id, change, now_ms=now_ms)
-        self.store.put_doc("usage", {"statsUntil": hour})
+            try:
+                # Only stats may make a record, for a tag no machine or record holds.
+                self.store.update_usage(machine_id, change, new_record_at=now_ms if machine_id in found else None)
+            except Exception:
+                # One machine's failure, such as a held lease, must not stop the rest.
+                traceback.print_exc()
+                failed = True
+        # usage.json has no lease. A run that read older stats keeps a later run's statsUntil, unless
+        # the later one writes between this read and this write. Then the next run only reads some
+        # days again, since each machine's estimate counts from its own stats end.
+        if not failed and (self.store.get_doc("usage") or {}).get("statsUntil", hour - 1) < hour:
+            self.store.put_doc("usage", {"statsUntil": hour})
 
     def usage(self, *, since_ms: int | None = None) -> dict[str, Any]:
         """Dollars per machine from costByDay for the UTC days from since_ms, plus an estimate for the
@@ -319,7 +335,7 @@ class Controller:
         for u in self.store.usages():
             days = {d: usd for d, usd in sorted(u.cost_by_day.items()) if d >= first}
             reported = sum(days.values())
-            estimated = estimate(u, stats_until=stats_until, since_ms=since_ms, now_ms=now_ms)
+            estimated = estimate(u, since_ms=since_ms, now_ms=now_ms)
             if u.deleted_at is not None and u.deleted_at < since_ms and not reported + estimated:
                 continue
             machines.append(
@@ -746,13 +762,19 @@ class Controller:
             elif current.power != "stopping" or current.stopping_since != m.stopping_since:
                 raise Busy(f"machine {machine_id} is {current.power}")
 
+        def ended(current: Machine) -> Machine:
+            # The sandbox has ended, so the machine is stopped, not running. A stopping mark that
+            # isn't this delete's belongs to an operation that began after this one's expired.
+            if current.power == "stopping" and current.stopping_since != m.stopping_since:
+                return current
+            return terminated(current, now_ms=now_ms)
+
         try:
             removed = self.store.delete(machine_id, check=still_ours, deleted_at=now_ms)
         except Exception:
             if m.power == "stopping":
                 try:
-                    # The sandbox has ended, so the machine is stopped, not running.
-                    self.store.update(machine_id, lambda current: terminated(current, now_ms=now_ms))
+                    self.store.update(machine_id, ended)
                 except Exception:
                     traceback.print_exc()
             raise

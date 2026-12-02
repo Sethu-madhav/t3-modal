@@ -88,6 +88,7 @@ class Machine:
     start_op_id: str | None = None  # the create or wake operation, while starting. A second wake joins it
     wake_log: list[int] = field(default_factory=list)  # ms since epoch of the timer's recent due wakes, newest first
     cost_by_day: dict[str, float] = field(default_factory=dict)  # UTC day "YYYY-MM-DD" -> dollars, from per-tag stats (§6.4)
+    stats_until: int | None = None  # ms since epoch, the end of the last stats that reached cost_by_day
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -115,6 +116,7 @@ class Machine:
             "startOpId": self.start_op_id,
             "wakeLog": list(self.wake_log),
             "costByDay": dict(self.cost_by_day),
+            "statsUntil": self.stats_until,
         }
 
     @classmethod
@@ -143,6 +145,7 @@ class Machine:
             start_op_id=doc.get("startOpId"),
             wake_log=list(doc.get("wakeLog", [])),
             cost_by_day=dict(doc.get("costByDay", {})),
+            stats_until=doc.get("statsUntil"),
         )
 
 
