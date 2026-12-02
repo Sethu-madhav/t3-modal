@@ -9,16 +9,20 @@ real-Modal test suite never touches the real controller, its state or its admin 
 
 import os
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import modal
+import modal.experimental
 
 SUFFIX = os.environ.get("T3MODAL_NAME_SUFFIX", "")
 if SUFFIX not in ("", "-it"):
     raise ValueError(f"T3MODAL_NAME_SUFFIX must be empty or -it, not {SUFFIX!r}")
 
 APP_NAME = f"t3modal-controller{SUFFIX}"
-REVISION = "5"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
+SNAPSHOT_TIMEOUT_S = 600
+REVISION = "6"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
 CLAUDE_CODE_VERSION = "2.1.329"  # pinned per release (§7.1)
 NODE_VERSION = "22.23.5"  # pinned per release (§7.1), as NodeSource's nodejs package NODE_VERSION-1nodesource1
 STATE_ROOT = "/state"
@@ -84,12 +88,12 @@ def credential_secret_name(kind: str) -> str:
 class ModalCloud:
     """The real Cloud: Modal's Sandbox and Secret APIs."""
 
-    def create_sandbox(self, *, t3_version: str, args: dict, env: dict[str, str], credentials: list[str]) -> str:
+    def create_sandbox(self, *, t3_version: str, image_id: str | None, args: dict, env: dict[str, str], credentials: list[str]) -> str:
         try:
             sb = modal.Sandbox.create(
                 "tini", "--", "/bin/sh", "/opt/t3modal/init.sh",
                 app=modal.App.lookup(APP_NAME),
-                image=machine_image(t3_version),
+                image=machine_image(t3_version) if image_id is None else modal.Image.from_id(image_id),
                 # The env Secret is ephemeral, so the machine secret is never stored in Modal.
                 secrets=[modal.Secret.from_dict(env)] + [modal.Secret.from_name(credential_secret_name(k)) for k in credentials],
                 **args,
@@ -99,6 +103,34 @@ class ModalCloud:
             # run of this create started it. A retry after a lost worker gets here.
             sb = modal.Sandbox.from_name(APP_NAME, args["name"])
         return sb.object_id
+
+    def wait_for_daemon(self, sandbox_id: str, daemon, machine_secret: str) -> bool:
+        from t3modal_controller.controller import BOOT_LIMIT_S
+
+        sb = modal.Sandbox.from_id(sandbox_id)
+        # Modal's token goes in the query, so the Authorization header can carry the secret (ADR 0003).
+        url = f"{daemon.url}/status?" + urllib.parse.urlencode({"_modal_connect_token": daemon.token})
+        request = urllib.request.Request(url, headers={"Authorization": f"Bearer {machine_secret}"})
+        deadline = time.monotonic() + BOOT_LIMIT_S
+        while time.monotonic() < deadline:
+            if sb.poll() is not None:
+                return False
+            try:
+                with urllib.request.urlopen(request, timeout=5) as reply:
+                    if reply.status == 200:
+                        return True
+            except OSError:  # URLError, HTTPError and timeouts: the daemon isn't up yet
+                pass
+            time.sleep(1)
+        return False
+
+    def snapshot(self, sandbox_id: str) -> str:
+        # Phase 0 measured 199 s for 200,000 small files, so the 55 s default is too short (§4.1).
+        image = modal.Sandbox.from_id(sandbox_id).snapshot_filesystem(timeout=SNAPSHOT_TIMEOUT_S, ttl=None)
+        return image.object_id
+
+    def delete_image(self, image_id: str) -> None:
+        modal.experimental.image_delete(image_id)
 
     def put_credential(self, kind: str, values: dict[str, str]) -> None:
         # Delete then create, rather than update, so the Secret holds no stale key and its created_at
