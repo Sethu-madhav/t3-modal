@@ -174,3 +174,29 @@ def test_update_writes_nothing_if_the_change_raises(tmp_path):
         pass
     assert volume.events.count("commit") == commits
     assert store.get("m_1") == a_machine()
+
+
+def test_a_deleted_machine_is_gone_from_the_volume_after_one_commit(tmp_path):
+    volume = FakeVolume(tmp_path)
+    store = StateStore(tmp_path, volume)
+    store.put(a_machine())
+    store.put(a_machine(id="m_2"))
+
+    assert store.delete("m_1") is True
+
+    assert store.get("m_1") is None
+    assert volume.events.count("commit") == 3
+    assert list(volume.at_commit[-1]) == ["machines/m_2.json"]
+
+
+@pytest.mark.parametrize("machine_id", ["m_nope", "../budget"])
+def test_deleting_an_unknown_machine_or_a_path_that_is_not_one_removes_nothing(tmp_path, machine_id):
+    (tmp_path / "budget.json").write_text("{}")
+    volume = FakeVolume(tmp_path)
+    store = StateStore(tmp_path, volume)
+    store.put(a_machine())
+
+    assert store.delete(machine_id) is False
+
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()) == ["budget.json", "machines/m_1.json"]
+    assert volume.events.count("commit") == 1
