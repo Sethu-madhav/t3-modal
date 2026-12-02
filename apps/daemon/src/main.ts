@@ -2,10 +2,16 @@
  * The daemon's entry point. init.sh runs it as the user t3 and restarts it when it exits (§7.2).
  * bun run build:daemon bundles it into modal/sandbox/daemon.mjs, which the machine image copies.
  */
+import { readFileSync } from "node:fs";
+import { availableParallelism, homedir } from "node:os";
+import { join } from "node:path";
 import { createHeartbeat } from "./heartbeat.ts";
+import { createIdle } from "./idle.ts";
 import { createDaemon } from "./server.ts";
 
 const PORT = 3774;
+/** The idle tracker looks at T3 and the CPU this often. */
+const TICK_MS = 5_000;
 const NAMES = ["T3MODAL_MACHINE_ID", "T3MODAL_MACHINE_SECRET", "T3MODAL_CONTROLLER_URL", "MODAL_SANDBOX_ID"] as const;
 
 function log(line: string): void {
@@ -19,13 +25,30 @@ if (missing.length > 0) {
 }
 const env = Object.fromEntries(NAMES.map((name) => [name, process.env[name]!])) as Record<(typeof NAMES)[number], string>;
 
+const startedAt = Date.now();
+const home = homedir();
+const idle = createIdle({
+  clock: Date.now,
+  monotonic: () => performance.now(),
+  t3Url: "http://127.0.0.1:3773",
+  configPath: join(home, ".t3modal", "config.json"),
+  dbPath: join(home, ".t3", "userdata", "statev2.sqlite"),
+  readProcStat: () => readFileSync("/proc/stat", "utf8"),
+  cpuCount: availableParallelism(),
+  keepAwakePath: join(home, ".t3modal", "keep-awake-until"),
+  bootId: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+  startedAt,
+  log,
+});
+
 const server = createDaemon({
   secret: env.T3MODAL_MACHINE_SECRET,
   machineId: env.T3MODAL_MACHINE_ID,
   sandboxId: env.MODAL_SANDBOX_ID,
-  startedAt: Date.now(),
+  startedAt,
   clock: Date.now,
   log,
+  idle,
 });
 server.listen(PORT, "0.0.0.0", () => log(`listening on ${PORT}`));
 
@@ -36,4 +59,12 @@ createHeartbeat({
   secret: env.T3MODAL_MACHINE_SECRET,
   clock: Date.now,
   log,
+  schedule: idle.schedule,
 }).start();
+
+// One tick at a time, so a slow T3 check never overlaps the next tick.
+async function loop(): Promise<void> {
+  await idle.tick().catch((e: unknown) => log(`tick failed: ${e instanceof Error ? e.message : String(e)}`));
+  setTimeout(loop, TICK_MS);
+}
+void loop();

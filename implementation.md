@@ -525,9 +525,22 @@ Every request carries the machine secret as `Authorization: Bearer <secret>`, ne
 
 After 20 failed authentication attempts in a minute, the daemon refuses all requests for 5 minutes, even ones with the right secret, and logs the event. It answers 429 `{"error":"locked_out"}` with `Retry-After` in seconds, so the laptop can tell a lockout from a wrong secret.
 
-`GET /status` returns `{machineId, sandboxId, phase, startedAt}` today. The idle logic adds its fields later.
+#### Busy and idle
 
-The daemon sends a signed heartbeat (§6.7) at start and every 60 s after. It names its sandbox with `MODAL_SANDBOX_ID`. A heartbeat that fails or gets 409 is logged, and the next one tries again. A memory restore starts a new sandbox but keeps the daemon's old environment, so the memory sleep work must give the daemon its new sandbox id.
+The daemon checks the machine every 5 s, one check at a time. A machine is busy when something holds it awake. Each cause has its own field in `GET /status`:
+- **Agents.** T3's `GET /api/orchestration/shell` lists the threads. A thread with a run in flight counts, and so does a thread with a pending background task. A watched pull request counts only while T3 awaits its checks. `workingThreads` and `workingSubagents` count them. The check sends the read-only T3 token from `~/.t3modal/config.json`.
+- **Can't tell.** After T3 has answered once, a failed check counts as busy for at most 30 minutes, so a broken T3 can't keep the machine billing. `agentsUnknown` shows it. A failed check before T3's first answer, or with no token yet, isn't "can't tell", because no agent can be mid-turn.
+- **CPU load.** `/proc/stat` gives the cores in use, averaged over about 30 s. More than 0.5 cores holds the machine for at most 30 minutes after the last use by an agent, a person or a keep-awake. `cpuBusy` shows it.
+- **Keep-awake.** `POST /keep-awake {minutes}` holds the machine for 1 to 1440 minutes. `null` holds it until the sandbox ends, and 0 ends it. Anything else gets 400 `{"error":"invalid_minutes"}`. The time is on the machine's wall clock. It is kept in `~/.t3modal/keep-awake-until` with the boot id, so it outlives a daemon restart, and a new boot voids it. `keepAwakeSecs` and `keepAwakeForever` show it.
+- **Work due.** `nextDueAt` is the earliest of T3's enabled scheduled tasks, held webhooks, and usage-limit resets and snoozes on threads that resume on their own. Times more than 2 minutes overdue don't count. Work due within 5 minutes holds the machine. `workDue` shows it.
+
+A person's event in T3's database, such as `thread.created` or `thread.visited`, restarts the idle time but isn't a cause of busy. `POST /activity` does the same and takes no body. The daemon opens T3's database read-only for each check and closes it before the check ends, so T3 never meets a lock held by the daemon.
+
+The daemon measures idle time with the monotonic clock and reports it as `idleSecs`. A check more than 30 s late on the wall clock means a memory restore. It ends any keep-awake and counts as use. A check that fails is logged once until its message changes or it works again.
+
+`GET /status` returns `{machineId, sandboxId, phase, startedAt}` and the fields above, along with `waitingThreads`. `phase` stays `active` until the sleep work adds the others. `POST /activity` and `POST /keep-awake` answer 200 with the same body.
+
+The daemon sends a signed heartbeat (§6.7) at start and every 60 s after. It carries `nextDueAt` and `keepAwakeUntil`, both ms since epoch. A keep-awake until the sandbox ends goes as `startedAt` plus 24 hours, because JSON has no infinity. It names its sandbox with `MODAL_SANDBOX_ID`. A heartbeat that fails or gets 409 is logged, and the next one tries again. A memory restore starts a new sandbox but keeps the daemon's old environment, so the memory sleep work must give the daemon its new sandbox id.
 
 `apps/daemon` is TypeScript. `bun run build:daemon` bundles it into `modal/sandbox/daemon.mjs`, which is committed, and `bun run test` fails if the bundle is stale. The machine image copies it to `/opt/t3modal`.
 

@@ -5,6 +5,13 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
+/** The part of the idle tracker the routes use. */
+export type IdleRoutes = {
+  status: () => object;
+  activity: () => void;
+  keepAwake: (minutes: number | null) => void;
+};
+
 export type DaemonOptions = {
   secret: string;
   machineId: string;
@@ -12,12 +19,17 @@ export type DaemonOptions = {
   startedAt: number;
   clock: () => number;
   log: (line: string) => void;
+  idle: IdleRoutes;
 };
 
 /** After MAX_FAILURES failed requests within FAILURE_WINDOW_MS, every request gets 429 for LOCKOUT_MS. */
 export const MAX_FAILURES = 20;
 export const FAILURE_WINDOW_MS = 60_000;
 export const LOCKOUT_MS = 5 * 60_000;
+/** The largest request body the daemon reads. */
+export const MAX_BODY_BYTES = 64 * 1024;
+/** The longest keep-awake, in minutes. */
+export const MAX_KEEP_AWAKE_MINUTES = 24 * 60;
 
 export function createDaemon(opts: DaemonOptions): Server {
   if (!opts.secret) throw new Error("createDaemon needs a machine secret");
@@ -40,10 +52,49 @@ export function createDaemon(opts: DaemonOptions): Server {
     // Modal's proxy may pass query parameters through, so routes match on the path alone.
     const path = pathOf(req.url ?? "/");
     if (path === null) return send(res, 400, { error: "bad_request" });
-    if (req.method === "GET" && path === "/status") {
-      return send(res, 200, { machineId: opts.machineId, sandboxId: opts.sandboxId, phase: "active", startedAt: opts.startedAt });
+    const status = () => ({ machineId: opts.machineId, sandboxId: opts.sandboxId, phase: "active", startedAt: opts.startedAt, ...opts.idle.status() });
+    if (req.method === "GET" && path === "/status") return send(res, 200, status());
+    if (req.method === "POST" && path === "/activity") {
+      opts.idle.activity();
+      return send(res, 200, status());
+    }
+    if (req.method === "POST" && path === "/keep-awake") {
+      return void readJson(req).then((body) => {
+        if (body === undefined) return send(res, 400, { error: "bad_request" });
+        // Minutes count on this machine's clock, never the laptop's. null holds it until the sandbox ends.
+        const minutes = typeof body === "object" && body !== null && !Array.isArray(body) ? (body as { minutes?: unknown }).minutes : undefined;
+        const valid = minutes === null || (Number.isInteger(minutes) && (minutes as number) >= 0 && (minutes as number) <= MAX_KEEP_AWAKE_MINUTES);
+        if (!valid) return send(res, 400, { error: "invalid_minutes" });
+        opts.idle.keepAwake(minutes as number | null);
+        send(res, 200, status());
+      });
     }
     return send(res, 404, { error: "not_found" });
+  });
+}
+
+/**
+ * The request's body parsed as JSON, or undefined if it isn't JSON or is over MAX_BODY_BYTES. An
+ * empty body is null. It reads the whole body, so the answer never races the upload.
+ */
+function readJson(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size <= MAX_BODY_BYTES) chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (size > MAX_BODY_BYTES) return resolve(undefined);
+      const text = Buffer.concat(chunks).toString("utf8");
+      try {
+        resolve(text === "" ? null : JSON.parse(text));
+      } catch {
+        resolve(undefined);
+      }
+    });
+    req.on("error", () => resolve(undefined));
   });
 }
 

@@ -1,0 +1,159 @@
+/**
+ * Fakes for the daemon's tests: T3's shell endpoint, a T3 database with the columns the idle
+ * tracker reads, /proc/stat text and clocks. The table definitions follow T3's own migrations
+ * (apps/server/src/persistence/Migrations in T3 at 315b06c5ec), trimmed to the columns used here.
+ */
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingHttpHeaders } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { createIdle, type IdleOptions } from "./idle.ts";
+
+export const T0 = 1_763_600_000_000;
+export const T3_TOKEN = "t3-token-for-tests";
+
+const cleanups: (() => void)[] = [];
+/** Ends every fake made since the last call. Each test file passes it to after(). */
+export function cleanUp(): void {
+  for (const c of cleanups.splice(0)) c();
+}
+
+export function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "t3modal-daemon-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+export type ShellThread = Record<string, unknown>;
+
+/** T3's GET /api/orchestration/shell. Answers with `threads`, or with `status` when it is set. */
+export async function fakeT3() {
+  const state = { threads: [] as ShellThread[], status: 200, seen: [] as IncomingHttpHeaders[] };
+  const server = createServer((req, res) => {
+    state.seen.push(req.headers);
+    if (req.url !== "/api/orchestration/shell") {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(state.status, { "content-type": "application/json" });
+    res.end(JSON.stringify(state.status === 200 ? { threads: state.threads } : { error: "nope" }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  cleanups.push(() => server.close());
+  return Object.assign(state, { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
+}
+
+/** A thread with a turn in progress. */
+export function runningThread(id: string, extra: ShellThread = {}): ShellThread {
+  return { id, status: "running", activeRunId: `run-${id}`, activityRunStatus: "running", creationSource: "user", lineage: { relationshipToParent: null }, ...extra };
+}
+
+/** A thread with nothing in progress. */
+export function idleThread(id: string, extra: ShellThread = {}): ShellThread {
+  return { id, status: "idle", activeRunId: null, activityRunStatus: null, creationSource: "user", lineage: { relationshipToParent: null }, ...extra };
+}
+
+/** A T3 database in WAL mode, as T3 keeps it, with the tables the idle tracker reads. */
+export function fakeDatabase(dir: string, tables: { scheduled?: boolean; webhooks?: boolean; threads?: boolean } = {}) {
+  const path = join(dir, "statev2.sqlite");
+  const db = new DatabaseSync(path);
+  db.exec("PRAGMA journal_mode = WAL");
+  db.exec(`CREATE TABLE orchestration_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, aggregate_kind TEXT NOT NULL,
+    stream_id TEXT NOT NULL, stream_version INTEGER NOT NULL, event_type TEXT NOT NULL, occurred_at TEXT NOT NULL,
+    actor_kind TEXT NOT NULL, payload_json TEXT NOT NULL, metadata_json TEXT NOT NULL)`);
+  if (tables.scheduled !== false) {
+    db.exec(`CREATE TABLE scheduled_tasks (
+      task_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL, next_run_at TEXT, last_run_status TEXT NOT NULL)`);
+  }
+  if (tables.webhooks !== false) {
+    db.exec(`CREATE TABLE scheduled_task_webhook_pending (
+      delivery_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, due_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending')`);
+  }
+  if (tables.threads !== false) {
+    db.exec(`CREATE TABLE orchestration_v2_projection_threads (
+      thread_id TEXT PRIMARY KEY, deleted_at TEXT, payload_json TEXT NOT NULL)`);
+  }
+  let n = 0;
+  const handle = {
+    path,
+    /** Appends an orchestration event of this type. */
+    event(type: string) {
+      n++;
+      db.prepare(
+        `INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json)
+         VALUES (?, 'thread', 'thread-1', ?, ?, '2026-12-02T00:00:00.000Z', 'client', '{}', '{}')`,
+      ).run(`event-${n}`, n, type);
+    },
+    task(id: string, nextRunAt: string | null, opts: { enabled?: boolean; status?: string } = {}) {
+      db.prepare("INSERT INTO scheduled_tasks (task_id, enabled, next_run_at, last_run_status) VALUES (?, ?, ?, ?)").run(
+        id,
+        opts.enabled === false ? 0 : 1,
+        nextRunAt,
+        opts.status ?? "succeeded",
+      );
+    },
+    webhook(id: string, dueAt: number, state = "pending") {
+      db.prepare("INSERT INTO scheduled_task_webhook_pending (delivery_id, task_id, due_at, state) VALUES (?, 'task-1', ?, ?)").run(id, dueAt, state);
+    },
+    thread(id: string, payload: unknown, deletedAt: string | null = null) {
+      db.prepare("INSERT INTO orchestration_v2_projection_threads (thread_id, deleted_at, payload_json) VALUES (?, ?, ?)").run(id, deletedAt, JSON.stringify(payload));
+    },
+    close() {
+      if (db.isOpen) db.close();
+    },
+  };
+  cleanups.push(() => handle.close());
+  return handle;
+}
+
+/** The first line of /proc/stat after `busy` and `idle` jiffies across all cores. */
+export function procStat(busy: number, idle: number): string {
+  return `cpu  ${busy} 0 0 ${idle} 0 0 0 0 0 0\ncpu0 ${busy} 0 0 ${idle} 0 0 0 0 0 0\n`;
+}
+
+/** A tracker on fakes, with clocks and /proc/stat the test moves. */
+export async function tracker(overrides: Partial<IdleOptions> = {}, opts: { token?: string | null } = {}) {
+  const dir = tempDir();
+  const t3 = await fakeT3();
+  const db = fakeDatabase(dir);
+  const configPath = join(dir, "config.json");
+  if (opts.token !== null) writeFileSync(configPath, JSON.stringify({ t3Token: opts.token ?? T3_TOKEN }));
+  const clock = { wall: T0, mono: 1_000 };
+  const cpu = { cores: 0, busy: 0, total: 0 };
+  const logs: string[] = [];
+  const options: IdleOptions = {
+    clock: () => clock.wall,
+    monotonic: () => clock.mono,
+    t3Url: t3.url,
+    configPath,
+    dbPath: db.path,
+    readProcStat: () => procStat(cpu.busy, cpu.total - cpu.busy),
+    cpuCount: 4,
+    keepAwakePath: join(dir, "keep-awake-until"),
+    bootId: "boot-1",
+    startedAt: T0,
+    log: (line) => logs.push(line),
+    ...overrides,
+  };
+  const idle = createIdle(options);
+  /**
+   * Lets ms pass with a tick every 5 s at most, as the daemon ticks, and a tick at the end. Both
+   * clocks move, and CPU time grows by `cpu.cores` busy cores out of 4.
+   */
+  const after = async (ms: number) => {
+    let left = ms;
+    do {
+      const step = Math.min(left, 5_000);
+      clock.wall += step;
+      clock.mono += step;
+      cpu.total += step * 4;
+      cpu.busy += step * cpu.cores;
+      left -= step;
+      await idle.tick();
+    } while (left > 0);
+  };
+  return { idle, t3, db, dir, clock, cpu, logs, options, after };
+}

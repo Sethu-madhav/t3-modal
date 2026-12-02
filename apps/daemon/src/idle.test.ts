@@ -1,0 +1,417 @@
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { after as afterAll, test } from "node:test";
+import { cleanUp, fakeDatabase, idleThread, runningThread, T0, T3_TOKEN, tempDir, tracker } from "./testkit.ts";
+
+type Db = ReturnType<typeof fakeDatabase>;
+
+afterAll(cleanUp);
+
+test("a machine with no agent, no person and no CPU load is idle, and its idle time grows", async () => {
+  const { idle, after } = await tracker();
+
+  await after(5_000);
+  await after(5_000);
+
+  const s = idle.status();
+  assert.equal(s.busy, false);
+  assert.equal(s.idleSecs, 10);
+  assert.equal(s.workingThreads, 0);
+  assert.equal(s.agentsUnknown, false);
+  assert.equal(s.cpuBusy, false);
+  assert.equal(s.workDue, false);
+  assert.equal(s.nextDueAt, null);
+});
+
+test("a thread with a running turn makes the machine busy, and it is idle again once the turn ends", async () => {
+  const { idle, t3, after } = await tracker();
+  await after(60_000);
+  t3.threads = [runningThread("thread-1"), idleThread("thread-2")];
+
+  await after(5_000);
+  assert.equal(idle.status().busy, true);
+  assert.equal(idle.status().workingThreads, 1);
+  assert.equal(idle.status().idleSecs, 0);
+  assert.equal(t3.seen.at(-1)?.authorization, `Bearer ${T3_TOKEN}`);
+  assert.equal(t3.seen.at(-1)?.["x-t3-orchestration-protocol"], "2");
+
+  t3.threads = [idleThread("thread-1"), idleThread("thread-2")];
+  await after(5_000);
+  assert.equal(idle.status().busy, false);
+  assert.equal(idle.status().workingThreads, 0);
+  assert.equal(idle.status().idleSecs, 5);
+});
+
+test("a running subagent thread counts under workingSubagents, not workingThreads", async () => {
+  const { idle, t3, after } = await tracker();
+  t3.threads = [runningThread("parent"), runningThread("child", { lineage: { relationshipToParent: "subagent" } })];
+
+  await after(5_000);
+
+  assert.equal(idle.status().workingThreads, 1);
+  assert.equal(idle.status().workingSubagents, 1);
+});
+
+test("a pending background task holds the machine, but not an unawaited pull request watch or a subagent that runs here", async () => {
+  const { idle, t3, after } = await tracker();
+  const task = (taskId: string, extra = {}) => ({ taskId, kind: "command", ...extra });
+
+  t3.threads = [idleThread("a", { pendingBackgroundTasks: [task("cmd-1")] })];
+  await after(5_000);
+  assert.equal(idle.status().busy, true);
+  assert.equal(idle.status().workingThreads, 1);
+
+  t3.threads = [
+    idleThread("a", {
+      pendingBackgroundTasks: [task("pull-request-watch:42", { awaited: false }), task("sub-1", { kind: "subagent", childThreadId: "child" })],
+    }),
+    idleThread("child", { lineage: { relationshipToParent: "subagent" } }),
+  ];
+  await after(5_000);
+  assert.equal(idle.status().busy, false);
+
+  t3.threads = [idleThread("a", { pendingBackgroundTasks: [task("pull-request-watch:42", { awaited: true })] })];
+  await after(5_000);
+  assert.equal(idle.status().busy, true);
+
+  // A subagent T3 started for a provider has no runs of its own here, so its task holds the parent.
+  t3.threads = [
+    idleThread("a", { pendingBackgroundTasks: [task("sub-1", { kind: "subagent", childThreadId: "child" })] }),
+    idleThread("child", { creationSource: "provider", lineage: { relationshipToParent: "subagent" } }),
+  ];
+  await after(5_000);
+  assert.equal(idle.status().busy, true);
+});
+
+test("a failed check before T3's first good answer doesn't count as can't tell", async () => {
+  const { idle, t3, after } = await tracker();
+  t3.status = 503;
+
+  await after(5_000);
+
+  assert.equal(idle.status().agentsUnknown, false);
+  assert.equal(idle.status().busy, false);
+});
+
+test("with no T3 token yet, the check counts as T3 not having answered, and the failure is logged once", async () => {
+  const { idle, t3, logs, after } = await tracker({}, { token: null });
+
+  await after(5_000);
+  await after(5_000);
+
+  assert.equal(idle.status().agentsUnknown, false);
+  assert.equal(idle.status().busy, false);
+  assert.equal(t3.seen.length, 0);
+  assert.equal(logs.filter((l) => l.includes("no T3 token")).length, 1);
+});
+
+test("after T3 has answered, a failed check keeps the machine busy for up to 30 minutes without restarting its idle time", async () => {
+  const { idle, t3, after } = await tracker();
+  await after(5_000);
+  t3.status = 500;
+
+  await after(5_000);
+  assert.equal(idle.status().agentsUnknown, true);
+  assert.equal(idle.status().busy, true);
+  assert.equal(idle.status().idleSecs, 10);
+
+  // Can't tell since the tick at 10 s. At 30 minutes after it, can't tell has run out.
+  await after(30 * 60_000 - 1);
+  assert.equal(idle.status().agentsUnknown, true);
+  await after(1);
+  assert.equal(idle.status().agentsUnknown, false);
+  assert.equal(idle.status().busy, false);
+  assert.equal(idle.status().idleSecs, 1810);
+});
+
+test("a good check ends can't tell", async () => {
+  const { idle, t3, after } = await tracker();
+  await after(5_000);
+  t3.status = 500;
+  await after(5_000);
+  t3.status = 200;
+
+  await after(5_000);
+  assert.equal(idle.status().agentsUnknown, false);
+
+  // A later failure, from the tick at 20 s, starts a new 30 minutes. At 30 min 15 s the first
+  // failure would be over 30 minutes old.
+  t3.status = 500;
+  await after(30 * 60_000);
+  assert.equal(idle.status().agentsUnknown, true);
+});
+
+test("a person's event in T3's database restarts the idle time, other events don't, and the first look skips older events", async () => {
+  const { idle, db, after } = await tracker();
+  db.event("thread.created");
+  await after(60_000);
+  assert.equal(idle.status().idleSecs, 60);
+
+  db.event("thread.message-sent");
+  await after(5_000);
+  assert.equal(idle.status().idleSecs, 65);
+
+  db.event("thread.visited");
+  await after(5_000);
+  assert.equal(idle.status().idleSecs, 0);
+  assert.equal(idle.status().busy, false);
+
+  await after(5_000);
+  assert.equal(idle.status().idleSecs, 5);
+});
+
+const MIN = 60_000;
+/** The wall clock at a tracker's first tick after 5 s. */
+const W = T0 + 5_000;
+const iso = (ms: number) => new Date(ms).toISOString();
+
+for (const [source, fill] of [
+  ["a scheduled task", (db: Db) => db.task("task-1", iso(W + 10 * MIN))],
+  ["a held webhook", (db: Db) => db.webhook("delivery-1", W + 10 * MIN)],
+  ["a usage limit's reset", (db: Db) => db.thread("t-1", { limitRecovery: { autoResume: true, resetAt: iso(W + 10 * MIN) } })],
+  ["a snooze on a thread that resumes on its own", (db: Db) => db.thread("t-1", { limitRecovery: { autoResume: true }, snoozedUntil: iso(W + 10 * MIN) })],
+] as const) {
+  test(`nextDueAt comes from ${source}`, async () => {
+    const { idle, db, after } = await tracker();
+    fill(db);
+
+    await after(5_000);
+
+    assert.equal(idle.status().nextDueAt, W + 10 * MIN);
+  });
+}
+
+test("nextDueAt is the earliest due time", async () => {
+  const { idle, db, after } = await tracker();
+  db.task("task-1", iso(W + 30 * MIN));
+  db.task("task-2", iso(W + 20 * MIN));
+  db.webhook("delivery-1", W + 40 * MIN);
+  db.thread("t-1", { limitRecovery: { autoResume: true, resetAt: iso(W + 25 * MIN) } });
+
+  await after(5_000);
+
+  assert.equal(idle.status().nextDueAt, W + 20 * MIN);
+});
+
+test("nextDueAt skips work that is 2 minutes overdue, disabled, running, delivered, deleted or not resuming on its own", async () => {
+  const { idle, db, after } = await tracker();
+  db.task("overdue", iso(W - 2 * MIN));
+  db.task("disabled", iso(W + MIN), { enabled: false });
+  db.task("running", iso(W + MIN), { status: "running" });
+  db.task("no-time", null);
+  db.webhook("delivered", W + MIN, "delivered");
+  db.thread("deleted", { limitRecovery: { autoResume: true, resetAt: iso(W + MIN) } }, iso(W - MIN));
+  db.thread("manual", { limitRecovery: { autoResume: false, resetAt: iso(W + MIN) }, snoozedUntil: iso(W + MIN) });
+
+  await after(5_000);
+  assert.equal(idle.status().nextDueAt, null);
+
+  db.task("just-due", iso(W - 2 * MIN + 1));
+  await after(0);
+  assert.equal(idle.status().nextDueAt, W - 2 * MIN + 1);
+});
+
+test("a table this T3 lacks has nothing due", async () => {
+  const dir = tempDir();
+  const db = fakeDatabase(dir, { scheduled: false, threads: false });
+  db.webhook("delivery-1", W + 10 * MIN);
+  const { idle, after } = await tracker({ dbPath: db.path });
+
+  await after(5_000);
+
+  assert.equal(idle.status().nextDueAt, W + 10 * MIN);
+});
+
+test("work due within 5 minutes holds the machine", async () => {
+  const { idle, db, after } = await tracker();
+  db.task("task-1", iso(W + 5 * MIN));
+
+  await after(5_000);
+  assert.equal(idle.status().workDue, false);
+  assert.equal(idle.status().busy, false);
+
+  await after(1);
+  assert.equal(idle.status().workDue, true);
+  assert.equal(idle.status().busy, true);
+  assert.equal(idle.status().idleSecs, 0);
+});
+
+test("an unreadable database is logged once, and the tick goes on", async () => {
+  const dir = tempDir();
+  const { idle, t3, logs, after } = await tracker({ dbPath: `${dir}/missing.sqlite` });
+  t3.threads = [runningThread("thread-1")];
+
+  await after(5_000);
+  await after(5_000);
+
+  assert.equal(idle.status().busy, true);
+  assert.equal(logs.filter((l) => l.startsWith("T3 state unavailable")).length, 1);
+});
+
+test("the daemon closes T3's database after each look, so T3 can checkpoint and remove its WAL", async () => {
+  const { db, after } = await tracker();
+  db.event("thread.created");
+  await after(5_000);
+  db.event("thread.visited");
+  await after(5_000);
+
+  // SQLite removes the WAL file when the last connection to the database closes.
+  db.close();
+
+  assert.equal(existsSync(`${db.path}-wal`), false);
+});
+
+test("CPU load above half a core, averaged over about 30 s, holds the machine, but a short spike doesn't", async () => {
+  const { idle, cpu, after } = await tracker();
+  cpu.cores = 1;
+
+  // The average moves a fifth of the way to each tick's load: 0.2, 0.36, 0.488, then 0.59 cores.
+  for (let i = 0; i < 3; i++) await after(5_000);
+  assert.equal(idle.status().cpuBusy, false);
+  assert.equal(idle.status().busy, false);
+
+  await after(5_000);
+  assert.equal(idle.status().cpuBusy, true);
+  assert.equal(idle.status().busy, true);
+  assert.equal(idle.status().idleSecs, 0);
+});
+
+test("CPU load holds the machine for at most 30 minutes after the last use", async () => {
+  const { idle, cpu, after } = await tracker();
+  cpu.cores = 2;
+  await after(5_000);
+  await after(5_000);
+  assert.equal(idle.status().cpuBusy, true);
+
+  await after(30 * MIN - 10_000 - 1);
+  assert.equal(idle.status().cpuBusy, true);
+  await after(1);
+  assert.equal(idle.status().cpuBusy, false);
+  assert.equal(idle.status().busy, false);
+});
+
+test("an unreadable /proc/stat is logged once, and the tick goes on", async () => {
+  const { idle, t3, logs, after } = await tracker({
+    readProcStat: () => {
+      throw new Error("ENOENT");
+    },
+  });
+  t3.threads = [runningThread("thread-1")];
+
+  await after(5_000);
+  await after(5_000);
+
+  assert.equal(idle.status().busy, true);
+  assert.equal(idle.status().cpuBusy, false);
+  assert.equal(logs.filter((l) => l.startsWith("CPU load unavailable")).length, 1);
+});
+
+test("a keep-awake holds the machine until its time passes", async () => {
+  const { idle, clock, after } = await tracker();
+  await after(60_000);
+
+  idle.keepAwake(10);
+  assert.equal(idle.status().busy, true);
+  assert.equal(idle.status().keepAwakeSecs, 600);
+  assert.equal(idle.status().keepAwakeForever, false);
+  assert.equal(idle.status().idleSecs, 0);
+  assert.deepEqual(idle.schedule(), { nextDueAt: null, keepAwakeUntil: clock.wall + 10 * MIN });
+
+  await after(10 * MIN - 1);
+  assert.equal(idle.status().busy, true);
+  assert.equal(idle.status().keepAwakeSecs, 1);
+  await after(1);
+  assert.equal(idle.status().busy, false);
+  assert.equal(idle.status().keepAwakeSecs, 0);
+  await after(5_000);
+  assert.equal(idle.status().idleSecs, 5);
+});
+
+test("a keep-awake of 0 minutes ends one", async () => {
+  const { idle, after } = await tracker();
+  idle.keepAwake(10);
+  await after(5_000);
+
+  idle.keepAwake(0);
+
+  assert.equal(idle.status().busy, false);
+  assert.equal(idle.status().keepAwakeSecs, 0);
+  assert.equal(idle.schedule().keepAwakeUntil, 0);
+});
+
+test("a keep-awake with no minutes lasts until the sandbox ends, which the heartbeat sends as 24 hours after its start", async () => {
+  const { idle, after } = await tracker();
+
+  idle.keepAwake(null);
+  await after(30 * MIN);
+
+  assert.equal(idle.status().busy, true);
+  assert.equal(idle.status().keepAwakeForever, true);
+  assert.equal(idle.status().keepAwakeSecs, 0);
+  assert.equal(idle.schedule().keepAwakeUntil, T0 + 24 * 60 * MIN);
+});
+
+test("a keep-awake outlives a daemon restart on the same boot, and not a new boot", async () => {
+  const first = await tracker();
+  first.idle.keepAwake(10);
+  const forever = await tracker();
+  forever.idle.keepAwake(null);
+
+  const restarted = await tracker({ keepAwakePath: first.options.keepAwakePath });
+  assert.equal(restarted.idle.status().busy, true);
+  assert.equal(restarted.idle.status().keepAwakeSecs, 600);
+  const restartedForever = await tracker({ keepAwakePath: forever.options.keepAwakePath });
+  assert.equal(restartedForever.idle.status().keepAwakeForever, true);
+
+  const newBoot = await tracker({ keepAwakePath: first.options.keepAwakePath, bootId: "boot-2" });
+  assert.equal(newBoot.idle.status().busy, false);
+  assert.equal(newBoot.idle.status().keepAwakeSecs, 0);
+});
+
+test("a tick more than 30 s late, as after a memory restore, ends any keep-awake and counts as use", async () => {
+  const { idle, clock, options, after } = await tracker();
+  idle.keepAwake(60);
+  await after(5_000);
+
+  // Exactly 30 s late is still on time.
+  clock.wall += 30_000;
+  await idle.tick();
+  assert.equal(idle.status().keepAwakeSecs, 3600 - 35);
+
+  // During a memory sleep the wall clock jumps and the monotonic clock pauses.
+  await after(60_000);
+  clock.wall += 30_001;
+  await idle.tick();
+  assert.equal(idle.status().keepAwakeSecs, 0);
+  assert.equal(idle.status().busy, false);
+  assert.equal(idle.status().idleSecs, 0);
+  assert.equal(idle.schedule().keepAwakeUntil, 0);
+  const restarted = await tracker({ keepAwakePath: options.keepAwakePath });
+  assert.equal(restarted.idle.status().keepAwakeSecs, 0);
+});
+
+test("a resume counts as use, so CPU load can hold the machine again", async () => {
+  const { idle, clock, cpu, after } = await tracker();
+  cpu.cores = 2;
+  await after(30 * MIN);
+  assert.equal(idle.status().cpuBusy, false);
+
+  clock.wall += 60_000;
+  await idle.tick();
+
+  assert.equal(idle.status().cpuBusy, true);
+});
+
+test("activity restarts the idle time and lets CPU load hold the machine again", async () => {
+  const { idle, cpu, after } = await tracker();
+  cpu.cores = 2;
+  // CPU load held the machine until the tick at 30 minutes less 5 s.
+  await after(31 * MIN);
+  assert.equal(idle.status().cpuBusy, false);
+  assert.equal(idle.status().idleSecs, 65);
+
+  idle.activity();
+
+  assert.equal(idle.status().idleSecs, 0);
+  assert.equal(idle.status().cpuBusy, true);
+});
