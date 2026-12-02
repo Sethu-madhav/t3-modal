@@ -7,6 +7,7 @@ from typing import Any, Literal
 from .sizes import Resources
 
 KEPT_IMAGES = 2  # a wake can fall back to the older one (§4.1)
+DUE_WAKE_GAP_MS = 15 * 60_000  # the timer wakes a machine for due work at most this often (§15.2)
 DEAD_MARK_MS = 20 * 60_000  # a stopping or checkpointing mark this old means its worker died (§6.2)
 
 Power = Literal["starting", "running", "stopping", "stopped"]  # stopping while a sleep's snapshot runs
@@ -22,6 +23,10 @@ class Busy(Exception):
 
 class NotRunning(Exception):
     """The machine has no sandbox to act on."""
+
+
+class TooSoon(Exception):
+    """The timer woke this machine for due work less than 15 minutes ago (§15.2)."""
 
 
 class StaleSandbox(Exception):
@@ -74,6 +79,7 @@ class Machine:
     restored_from_previous: bool = False  # the last wake fell back to an older image
     checkpointing_since: int | None = None  # ms since epoch, while a checkpoint's snapshot runs
     start_op_id: str | None = None  # the create or wake operation, while starting. A second wake joins it
+    wake_log: list[int] = field(default_factory=list)  # ms since epoch of the timer's recent due wakes, newest first
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -99,6 +105,7 @@ class Machine:
             "restoredFromPrevious": self.restored_from_previous,
             "checkpointingSince": self.checkpointing_since,
             "startOpId": self.start_op_id,
+            "wakeLog": list(self.wake_log),
         }
 
     @classmethod
@@ -125,6 +132,7 @@ class Machine:
             restored_from_previous=doc.get("restoredFromPrevious", False),
             checkpointing_since=doc.get("checkpointingSince"),
             start_op_id=doc.get("startOpId"),
+            wake_log=list(doc.get("wakeLog", [])),
         )
 
 
@@ -294,10 +302,11 @@ def terminated(m: Machine, *, now_ms: int) -> Machine:
     return replace(m, power="stopped", sandbox_id=None, endpoints=None, stopped_at=now_ms, stopping_since=None)
 
 
-def waking(m: Machine, *, op_id: str, now_ms: int, is_running: Callable[[str], bool]) -> Machine:
+def waking(m: Machine, *, op_id: str, now_ms: int, is_running: Callable[[str], bool], due: bool = False) -> Machine:
     """A machine that is already starting keeps its operation while is_running says that operation
     still runs, and this wake joins it. If the operation ended without writing the machine, this
-    wake replaces it. A running machine is returned unchanged, since another wake finished first."""
+    wake replaces it. A running machine is returned unchanged, since another wake finished first.
+    A due wake, from the timer, is refused with TooSoon within DUE_WAKE_GAP_MS of the last one."""
     m = without_dead_marks(m, now_ms=now_ms)
     if m.power == "running":
         return m
@@ -307,4 +316,8 @@ def waking(m: Machine, *, op_id: str, now_ms: int, is_running: Callable[[str], b
         return replace(m, error=None, start_op_id=op_id)
     if m.power != "stopped":
         raise Busy(f"machine {m.id} is {m.power}")
-    return replace(m, power="starting", error=None, start_op_id=op_id)
+    if not due:
+        return replace(m, power="starting", error=None, start_op_id=op_id)
+    if m.wake_log and now_ms - m.wake_log[0] < DUE_WAKE_GAP_MS:
+        raise TooSoon(f"the timer woke machine {m.id} for due work less than 15 minutes ago")
+    return replace(m, power="starting", error=None, start_op_id=op_id, wake_log=[now_ms, *m.wake_log][:2])

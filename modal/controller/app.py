@@ -23,7 +23,7 @@ if SUFFIX not in ("", "-it"):
 
 APP_NAME = f"t3modal-controller{SUFFIX}"
 SNAPSHOT_TIMEOUT_S = 600
-REVISION = "10"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
+REVISION = "11"  # CONTROLLER_REVISION: bump on every controller change, so setup redeploys (§6.1)
 CLAUDE_CODE_VERSION = "2.1.329"  # pinned per release (§7.1)
 NODE_VERSION = "22.23.5"  # pinned per release (§7.1), as NodeSource's nodejs package NODE_VERSION-1nodesource1
 STATE_ROOT = "/state"
@@ -170,6 +170,12 @@ class ModalCloud:
         modal.Sandbox.from_id(sandbox_id).terminate(wait=True)
 
 
+def timer_schedule(suffix: str) -> modal.Period | None:
+    """Every minute in the real deploy (§6.4). The test deploy gets no schedule, so the timer never
+    runs during the other real-Modal tests at times they don't control. Those tests call it themselves."""
+    return None if suffix else modal.Period(minutes=1)
+
+
 def now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -194,6 +200,27 @@ def run_op(op_id: str) -> None:
         hmac_key=os.environ["HMAC_KEY"],
         controller_url=api.get_web_url().rstrip("/"),
     ).perform(op_id)
+
+
+@app.function(
+    image=controller_image,
+    volumes={STATE_ROOT: state_volume},
+    secrets=[hmac_secret],
+    schedule=timer_schedule(SUFFIX),
+    timeout=5 * 60,
+)
+def timer() -> None:
+    """Wakes machines whose work is due (§6.4)."""
+    from t3modal_controller.controller import Controller
+
+    Controller(
+        store=store(),
+        ops=ops_dict,
+        cloud=ModalCloud(),
+        clock_ms=now_ms,
+        hmac_key=os.environ["HMAC_KEY"],
+        controller_url=api.get_web_url().rstrip("/"),
+    ).tick(start=lambda op_id: run_op.spawn(op_id))
 
 
 @app.function(

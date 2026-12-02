@@ -41,6 +41,14 @@ class StateStore:
         with self._lock:
             return self._read(machine_id)
 
+    def ids(self) -> list[str]:
+        """The id of every machine with a state file."""
+        with self._lock:
+            self._volume.reload()
+            if not self._dir.exists():
+                return []
+            return sorted(p.stem for p in self._dir.glob("*.json") if _MACHINE_ID.fullmatch(p.stem))
+
     def put(self, machine: Machine) -> None:
         with self._leased(machine.id), self._lock:
             self._write(machine)

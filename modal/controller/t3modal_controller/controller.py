@@ -6,7 +6,7 @@ import traceback
 from collections.abc import Callable, MutableMapping
 from typing import Any, Protocol
 
-from .machines import Busy, Endpoint, IllegalTransition, Image, Machine, StaleSandbox, check_connectable, check_idle, checkpoint_failed, checkpointed, checkpointing, end_failed, ending, heartbeat, new_machine, reconnected, sleep_failed, slept, start_failed, started, stopping, terminated, waking, without_dead_marks
+from .machines import Busy, Endpoint, IllegalTransition, Image, Machine, StaleSandbox, TooSoon, check_connectable, check_idle, checkpoint_failed, checkpointed, checkpointing, end_failed, ending, heartbeat, new_machine, reconnected, sleep_failed, slept, start_failed, started, stopping, terminated, waking, without_dead_marks
 from .signing import machine_secret
 from .sizes import Resources, resources
 from .store import StateStore
@@ -16,6 +16,7 @@ SANDBOX_TIMEOUT_S = 24 * 3600
 T3_PORT = 3773
 DAEMON_PORT = 3774
 BOOT_LIMIT_S = 60  # a wake whose daemon hasn't answered by then failed to boot (§6.6)
+DUE_WAKE_LEAD_MS = 2 * 60_000  # the timer wakes a machine this long before its work is due (§6.4)
 
 
 # A release such as 0.1.10, or a prerelease such as 0.1.11-nightly.20261118.4. The version reaches a
@@ -128,6 +129,12 @@ def sandbox_args(m: Machine, res: Resources) -> dict[str, Any]:
     }
 
 
+def _work_is_due(m: Machine, *, now_ms: int) -> bool:
+    """A sleeping machine whose work is due within DUE_WAKE_LEAD_MS, and became due after it slept."""
+    due = m.next_due_at
+    return m.power == "stopped" and due is not None and due > m.stopped_at and due - now_ms <= DUE_WAKE_LEAD_MS
+
+
 class Controller:
     def __init__(
         self,
@@ -170,18 +177,19 @@ class Controller:
         self.ops[op_id] = {"id": op_id, "kind": "create", "machineId": m.id, "status": "running", "error": None}
         return m.id, op_id
 
-    def begin_wake(self, machine_id: str) -> tuple[Machine, bool] | None:
+    def begin_wake(self, machine_id: str, *, due: bool = False) -> tuple[Machine, bool] | None:
         """Marks a stopped machine starting and records an operation to wake it. Returns the machine
         and whether this call started its operation, or None if the machine doesn't exist. A machine
         that is already starting names its create's or wake's operation in start_op_id, which the
-        caller joins. A machine that is running has no operation."""
+        caller joins. A machine that is running has no operation. due marks a wake by the timer for
+        due work, which raises TooSoon within 15 minutes of the last one."""
         now_ms = self.clock_ms()
         op_id = self.new_id("op")
         # The operation goes in first, so a startOpId never names an operation that doesn't exist.
         # A wake that joins another, or fails, removes it again.
         self.ops[op_id] = {"id": op_id, "kind": "wake", "machineId": machine_id, "status": "running", "error": None}
         try:
-            m = self.store.update(machine_id, lambda m: waking(m, op_id=op_id, now_ms=now_ms, is_running=self._op_is_running))
+            m = self.store.update(machine_id, lambda m: waking(m, op_id=op_id, now_ms=now_ms, is_running=self._op_is_running, due=due))
         except BaseException:
             self.ops.pop(op_id, None)
             raise
@@ -193,6 +201,34 @@ class Controller:
     def _op_is_running(self, op_id: str) -> bool:
         op = self.ops.get(op_id)
         return op is not None and op["status"] == "running"
+
+    def tick(self, *, start: Callable[[str], None]) -> None:
+        """The timer's run every minute (§6.4). start runs an operation, as run_op does."""
+        now_ms = self.clock_ms()
+        for machine_id in self.store.ids():
+            try:
+                self._wake_if_due(machine_id, now_ms=now_ms, start=start)
+            except Exception:
+                # One machine's failure, such as a held lease, must not stop the rest.
+                traceback.print_exc()
+
+    def _wake_if_due(self, machine_id: str, *, now_ms: int, start: Callable[[str], None]) -> None:
+        m = self.machine(machine_id)
+        if m is None or not _work_is_due(m, now_ms=now_ms):
+            return
+        try:
+            begun = self.begin_wake(machine_id, due=True)
+        except TooSoon:
+            return
+        if begun is None or not begun[1]:
+            return
+        op_id = begun[0].start_op_id
+        try:
+            start(op_id)
+        except Exception as e:
+            # As in the API: an operation that can't start fails, which leaves the machine stopped.
+            self.fail(op_id, f"{type(e).__name__}: {e}")
+            raise
 
     def begin_sleep(self, machine_id: str, *, sandbox_id: str) -> str | None:
         """Marks the machine stopping and records an operation to sleep it. None if the machine

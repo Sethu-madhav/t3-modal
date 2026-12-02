@@ -217,3 +217,14 @@ def test_terminate_waits_until_the_sandbox_has_exited(monkeypatch):
     app.ModalCloud().terminate("sb-1")
 
     assert calls == [{"wait": True}]
+
+
+def test_the_timer_runs_every_minute_in_the_real_deploy_and_only_when_called_in_the_test_deploy():
+    # A schedule in the test deploy would run the timer during the other real-Modal tests, at times
+    # they don't control, and take one of the 5 crons Starter allows. Those tests call it directly.
+    import modal
+
+    from app import timer_schedule
+
+    assert timer_schedule("").proto_message == modal.Period(minutes=1).proto_message
+    assert timer_schedule("-it") is None
