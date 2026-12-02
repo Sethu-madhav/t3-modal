@@ -92,6 +92,10 @@ class FakeCloud:
         self.tokens_made[(sandbox_id, port)] = n = self.tokens_made.get((sandbox_id, port), 0) + 1
         return Endpoint(url=f"https://{sandbox_id}-{port}.example", token=f"tok-{sandbox_id}-{port}" + ("" if n == 1 else f"-{n}"))
 
+    def list_sandboxes(self) -> dict[str, str]:
+        tags = {f"sb-{i + 1}": c["tags"]["t3modal"] for i, c in enumerate(self.created)}
+        return {sandbox_id: tags[sandbox_id] for sandbox_id in self.running.values()}
+
     def terminate(self, sandbox_id: str) -> None:
         self.terminated.append(sandbox_id)
         self.running = {name: i for name, i in self.running.items() if i != sandbox_id}
