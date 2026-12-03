@@ -125,13 +125,17 @@ def test_the_daemon_tells_busy_from_idle_on_a_real_machine(controller):
     # The query for work beside a prompt runs only while the shell lists a waiting run, which needs
     # #12's T3 token. So it runs here as the daemon writes it, with the image's node:sqlite, on T3's
     # real tables. A thread whose prompt T3 doesn't know comes back as working through the run row.
-    beside_sql = re.search(r"const WORK_BESIDE_PROMPT = `(.*?)`;", IDLE_TS.read_text(), re.S).group(1)
+    idle_ts = IDLE_TS.read_text()
+    beside_sql = re.search(r"const WORK_BESIDE_PROMPT = `(.*?)`;", idle_ts, re.S).group(1)
     assert "${" not in beside_sql
-    waiting = json.dumps([{"id": "it-thread", "activeProviderThreadId": None, "activeRunId": "it-run", "requestId": "it-request"}])
+    self_settled = json.dumps(json.loads(re.search(r"const SELF_SETTLED = (\[.*?\]);", idle_ts).group(1)))
+    waiting = json.dumps(
+        [{"id": "it-thread", "activeProviderThreadId": None, "activeRunId": "it-run", "requestId": "it-request", "delegated": False}]
+    )
     script = (
         'const { DatabaseSync } = require("node:sqlite");'
         f"const db = new DatabaseSync({json.dumps(DB)}, {{ readOnly: true, timeout: 1000 }});"
-        f"console.log(JSON.stringify(db.prepare({json.dumps(beside_sql)}).all({json.dumps(waiting)})));"
+        f"console.log(JSON.stringify(db.prepare({json.dumps(beside_sql)}).all({json.dumps(waiting)}, {json.dumps(self_settled)})));"
     )
     encoded = base64.b64encode(script.encode()).decode()
     rows = run(f"echo {encoded} | base64 -d > /tmp/work-beside-prompt.js && node /tmp/work-beside-prompt.js 2>/dev/null")

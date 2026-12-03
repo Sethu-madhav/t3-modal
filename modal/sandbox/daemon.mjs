@@ -84,21 +84,20 @@ var PERSON_EVENTS = [
   "thread.model-selection-updated"
 ];
 var SELF_SETTLED = ["auth_refresh", "dynamic_tool_call"];
+var SELF_SETTLED_JSON = JSON.stringify(SELF_SETTLED);
+var delegated = (thread) => thread.lineage?.relationshipToParent === "subagent" || thread.delegatedFrom != null;
 function waitsOnPerson(thread) {
   const request = thread.pendingRuntimeRequest;
   if (request == null || request.blocking === false)
     return false;
   if (SELF_SETTLED.includes(request.kind ?? ""))
     return false;
-  if (request.userOnly === true)
-    return false;
-  const delegated = thread.lineage?.relationshipToParent === "subagent" || thread.delegatedFrom != null;
-  return !(delegated && request.kind === "user_input");
+  return !(delegated(thread) && request.kind === "user_input" && request.userOnly !== true);
 }
-var WORK_BESIDE_PROMPT = `WITH waiting(thread_id, provider_thread_id, run_id, request_id) AS (
+var WORK_BESIDE_PROMPT = `WITH waiting(thread_id, provider_thread_id, run_id, request_id, delegated) AS (
     SELECT json_extract(value, '$.id'), json_extract(value, '$.activeProviderThreadId'),
-      json_extract(value, '$.activeRunId'), json_extract(value, '$.requestId')
-    FROM json_each(?)
+      json_extract(value, '$.activeRunId'), json_extract(value, '$.requestId'), json_extract(value, '$.delegated')
+    FROM json_each(?1)
   )
   SELECT waiting.thread_id AS threadId, item.type AS kind,
     json_extract(item.payload_json, '$.childThreadId') AS childThreadId
@@ -113,7 +112,9 @@ var WORK_BESIDE_PROMPT = `WITH waiting(thread_id, provider_thread_id, run_id, re
       SELECT 1 FROM orchestration_v2_projection_runtime_requests AS request
       JOIN orchestration_v2_projection_nodes AS gate ON gate.node_id = request.node_id
       WHERE request.thread_id = waiting.thread_id AND request.status = 'pending'
-        AND request.kind NOT IN ('auth_refresh', 'dynamic_tool_call')
+        AND request.kind NOT IN (SELECT value FROM json_each(?2))
+        AND json_extract(request.payload_json, '$.responseCapability.type') IN ('live', 'not_resumable')
+        AND (waiting.delegated IS NOT 1 OR request.kind <> 'user_input')
         AND (gate.parent_node_id = item.node_id
           OR request.provider_turn_id = item.provider_turn_id
             AND json_extract(request.payload_json, '$.nativeRequestRef.nativeId')
@@ -126,12 +127,48 @@ var WORK_BESIDE_PROMPT = `WITH waiting(thread_id, provider_thread_id, run_id, re
     ON roster.thread_id = waiting.thread_id
     AND roster.provider_thread_id = COALESCE(waiting.provider_thread_id, roster.provider_thread_id)
   JOIN json_each(roster.payload_json, '$.pendingBackgroundTasks') AS task
+  WHERE json_type(roster.payload_json, '$.pendingBackgroundTasks') = 'array'
+    AND (substr(json_extract(task.value, '$.taskId'), 1, 19) IS NOT 'pull-request-watch:'
+      OR json_extract(task.value, '$.awaited') IS 1)
   UNION ALL
   SELECT waiting.thread_id, 'run', NULL
   FROM waiting
-  LEFT JOIN orchestration_v2_projection_runtime_requests AS request ON request.runtime_request_id = waiting.request_id
-  LEFT JOIN orchestration_v2_projection_nodes AS gate ON gate.node_id = request.node_id
-  WHERE gate.run_id IS NOT waiting.run_id`;
+  WHERE NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_runtime_requests AS request
+      JOIN orchestration_v2_projection_nodes AS gate ON gate.node_id = request.node_id
+      WHERE request.runtime_request_id = waiting.request_id AND request.status = 'pending'
+        AND gate.run_id = waiting.run_id
+    ) AND NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_turn_items AS card
+      WHERE card.turn_item_id = waiting.request_id AND card.type = 'secret_request'
+        AND card.status = 'waiting' AND card.run_id = waiting.run_id
+    )`;
+function tickDatabase(path) {
+  let db = null;
+  let error = null;
+  return {
+    get() {
+      if (error !== null)
+        throw error;
+      if (db === null) {
+        try {
+          db = new DatabaseSync(path, { readOnly: true, timeout: DB_BUSY_MS });
+          db.exec("BEGIN");
+          db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get();
+        } catch (e) {
+          db?.close();
+          db = null;
+          error = e;
+          throw e;
+        }
+      }
+      return db;
+    },
+    close() {
+      db?.close();
+    }
+  };
+}
 function failures(log) {
   let last = null;
   return {
@@ -193,7 +230,7 @@ function createIdle(opts) {
       return null;
     }
   }
-  async function checkWorking() {
+  async function checkWorking(t3db) {
     const token = t3Token();
     if (token === null)
       throw new Error("agents unknown: no T3 token yet");
@@ -212,29 +249,26 @@ function createIdle(opts) {
     const holds = (task) => ownWork(task) && !(task.taskId.startsWith("pull-request-watch:") && task.awaited !== true);
     const running = (t) => t.activeRunId != null || t.activityRunStatus != null || LIVE_STATUSES.has(t.status ?? "");
     const waiting = shell.filter((t) => running(t) && waitsOnPerson(t));
-    const besidePrompt = workingBesidePrompt(waiting, ownWork);
+    const besidePrompt = workingBesidePrompt(waiting, ownWork, t3db);
     const live = shell.filter((t) => (t.pendingBackgroundTasks ?? []).some(holds) || running(t) && (!waiting.includes(t) || besidePrompt.has(t.id)));
     const subagents = live.filter((t) => t.lineage?.relationshipToParent === "subagent").length;
     return { threads: live.length - subagents, subagents, waiting: waiting.length };
   }
   const workCheck = failures(opts.log);
-  function workingBesidePrompt(waiting, ownWork) {
+  function workingBesidePrompt(waiting, ownWork, t3db) {
     if (waiting.length === 0)
       return new Set;
     try {
-      const db = new DatabaseSync(opts.dbPath, { readOnly: true, timeout: DB_BUSY_MS });
-      try {
-        const rows = db.prepare(WORK_BESIDE_PROMPT).all(JSON.stringify(waiting.map((t) => ({
-          id: t.id,
-          activeProviderThreadId: t.activeProviderThreadId ?? null,
-          activeRunId: t.activeRunId ?? null,
-          requestId: t.pendingRuntimeRequest?.id ?? null
-        }))));
-        workCheck.worked();
-        return new Set(rows.filter(ownWork).map((r) => r.threadId));
-      } finally {
-        db.close();
-      }
+      const threads = waiting.map((t) => ({
+        id: t.id,
+        activeProviderThreadId: t.activeProviderThreadId ?? null,
+        activeRunId: t.activeRunId ?? null,
+        requestId: t.pendingRuntimeRequest?.id ?? null,
+        delegated: delegated(t)
+      }));
+      const rows = t3db.get().prepare(WORK_BESIDE_PROMPT).all(JSON.stringify(threads), SELF_SETTLED_JSON);
+      workCheck.worked();
+      return new Set(rows.filter(ownWork).map((r) => r.threadId));
     } catch (e) {
       workCheck.failed(`background work unavailable: ${e instanceof Error ? e.message : String(e)}`);
       return new Set(waiting.map((t) => t.id));
@@ -242,9 +276,9 @@ function createIdle(opts) {
   }
   const agentCheck = failures(opts.log);
   const stateCheck = failures(opts.log);
-  async function refreshWorking() {
+  async function refreshWorking(t3db) {
     try {
-      working = await checkWorking();
+      working = await checkWorking(t3db);
       agentCheck.worked();
       unknownSince = null;
       t3Answered = true;
@@ -262,40 +296,38 @@ function createIdle(opts) {
     const at = dueAt(now);
     return at !== null && at - now < DUE_SOON_MS;
   };
-  function readT3State(now) {
-    const db = new DatabaseSync(opts.dbPath, { readOnly: true, timeout: DB_BUSY_MS });
-    try {
-      db.exec("BEGIN");
-      let personActed = false;
-      if (eventCursor === null) {
-        eventCursor = Number(db.prepare("SELECT MAX(sequence) AS s FROM orchestration_events").get()?.s ?? 0);
-      } else {
-        const events = db.prepare(`SELECT MAX(sequence) AS last, SUM(event_type IN (${PERSON_EVENTS.map(() => "?").join(",")})) AS person
-             FROM orchestration_events WHERE sequence > ?`).get(...PERSON_EVENTS, eventCursor);
-        eventCursor = events?.last ?? eventCursor;
-        personActed = Number(events?.person ?? 0) > 0;
-      }
-      const times = (sql, ...params) => {
-        try {
-          return db.prepare(sql).all(...params).map((r) => typeof r.t === "string" ? Date.parse(r.t) : Number(r.t ?? NaN));
-        } catch {
-          return [];
-        }
-      };
-      const recovering = `FROM orchestration_v2_projection_threads
-        WHERE deleted_at IS NULL AND json_extract(payload_json, '$.limitRecovery.autoResume') = 1`;
-      const due = [
-        ...times(`SELECT next_run_at AS t FROM scheduled_tasks
-          WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'`),
-        ...times(`SELECT MIN(due_at) AS t FROM scheduled_task_webhook_pending WHERE state = 'pending' AND due_at > ?`, now - OVERDUE_MS),
-        ...times(`SELECT json_extract(payload_json, '$.limitRecovery.resetAt') AS t ${recovering}`),
-        ...times(`SELECT json_extract(payload_json, '$.snoozedUntil') AS t ${recovering}`)
-      ].filter((t) => Number.isFinite(t) && now - t < OVERDUE_MS);
-      nextDueAt = due.length > 0 ? Math.min(...due) : null;
-      return personActed;
-    } finally {
-      db.close();
+  function readT3State(now, t3db) {
+    const db = t3db.get();
+    let personActed = false;
+    if (eventCursor === null) {
+      eventCursor = Number(db.prepare("SELECT MAX(sequence) AS s FROM orchestration_events").get()?.s ?? 0);
+    } else {
+      const events = db.prepare(`SELECT MAX(sequence) AS last, SUM(event_type IN (${PERSON_EVENTS.map(() => "?").join(",")})
+             OR event_type = 'runtime-request.updated' AND CASE WHEN json_valid(payload_json) THEN
+               json_extract(payload_json, '$.status') = 'resolved'
+                 AND json_extract(payload_json, '$.kind') NOT IN (SELECT value FROM json_each(?)) END) AS person
+           FROM orchestration_events WHERE sequence > ?`).get(...PERSON_EVENTS, SELF_SETTLED_JSON, eventCursor);
+      eventCursor = events?.last ?? eventCursor;
+      personActed = Number(events?.person ?? 0) > 0;
     }
+    const times = (sql, ...params) => {
+      try {
+        return db.prepare(sql).all(...params).map((r) => typeof r.t === "string" ? Date.parse(r.t) : Number(r.t ?? NaN));
+      } catch {
+        return [];
+      }
+    };
+    const recovering = `FROM orchestration_v2_projection_threads
+      WHERE deleted_at IS NULL AND json_extract(payload_json, '$.limitRecovery.autoResume') = 1`;
+    const due = [
+      ...times(`SELECT next_run_at AS t FROM scheduled_tasks
+        WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'`),
+      ...times(`SELECT MIN(due_at) AS t FROM scheduled_task_webhook_pending WHERE state = 'pending' AND due_at > ?`, now - OVERDUE_MS),
+      ...times(`SELECT json_extract(payload_json, '$.limitRecovery.resetAt') AS t ${recovering}`),
+      ...times(`SELECT json_extract(payload_json, '$.snoozedUntil') AS t ${recovering}`)
+    ].filter((t) => Number.isFinite(t) && now - t < OVERDUE_MS);
+    nextDueAt = due.length > 0 ? Math.min(...due) : null;
+    return personActed;
   }
   let keepAwakeUntil = (() => {
     try {
@@ -346,13 +378,18 @@ function createIdle(opts) {
     const now = wallClock();
     const kept = keptAwake(now);
     sampleCpu();
-    await refreshWorking();
+    const t3db = tickDatabase(opts.dbPath);
     let personActed = false;
     try {
-      personActed = readT3State(now);
-      stateCheck.worked();
-    } catch (e) {
-      stateCheck.failed(`T3 state unavailable: ${e instanceof Error ? e.message : String(e)}`);
+      await refreshWorking(t3db);
+      try {
+        personActed = readT3State(now, t3db);
+        stateCheck.worked();
+      } catch (e) {
+        stateCheck.failed(`T3 state unavailable: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    } finally {
+      t3db.close();
     }
     if (agentsWorking())
       return touch();

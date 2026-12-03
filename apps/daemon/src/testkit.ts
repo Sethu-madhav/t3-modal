@@ -117,13 +117,13 @@ export function fakeDatabase(dir: string, tables: { scheduled?: boolean; webhook
   let n = 0;
   const handle = {
     path,
-    /** Appends an orchestration event of this type. */
-    event(type: string) {
+    /** Appends an orchestration event of this type. A string payload goes in as written. */
+    event(type: string, payload: unknown = {}) {
       n++;
       db.prepare(
         `INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json)
-         VALUES (?, 'thread', 'thread-1', ?, ?, '2026-12-02T00:00:00.000Z', 'client', '{}', '{}')`,
-      ).run(`event-${n}`, n, type);
+         VALUES (?, 'thread', 'thread-1', ?, ?, '2026-12-02T00:00:00.000Z', 'client', ?, '{}')`,
+      ).run(`event-${n}`, n, type, typeof payload === "string" ? payload : JSON.stringify(payload));
     },
     task(id: string, nextRunAt: string | null, opts: { enabled?: boolean; status?: string } = {}) {
       db.prepare("INSERT INTO scheduled_tasks (task_id, enabled, next_run_at, last_run_status) VALUES (?, ?, ?, ?)").run(
@@ -150,8 +150,17 @@ export function fakeDatabase(dir: string, tables: { scheduled?: boolean; webhook
         parentNodeId,
       );
     },
-    /** A runtime request, such as an approval, under the node `nodeId`. */
-    request(id: string, threadId: string, nodeId: string, opts: { kind?: string; status?: string; providerTurnId?: string; nativeId?: string } = {}) {
+    /**
+     * A runtime request, such as an approval, under the node `nodeId`. Its response capability is
+     * "live" unless given, and null leaves it out.
+     */
+    request(
+      id: string,
+      threadId: string,
+      nodeId: string,
+      opts: { kind?: string; status?: string; providerTurnId?: string; nativeId?: string; capability?: string | null } = {},
+    ) {
+      const capability = opts.capability === undefined ? "live" : opts.capability;
       db.prepare(
         "INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, node_id, provider_turn_id, kind, status, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
       ).run(
@@ -161,8 +170,20 @@ export function fakeDatabase(dir: string, tables: { scheduled?: boolean; webhook
         opts.providerTurnId ?? null,
         opts.kind ?? "command",
         opts.status ?? "pending",
-        JSON.stringify({ nativeRequestRef: opts.nativeId === undefined ? null : { nativeId: opts.nativeId } }),
+        JSON.stringify({
+          nativeRequestRef: opts.nativeId === undefined ? null : { nativeId: opts.nativeId },
+          ...(capability === null ? {} : { responseCapability: { type: capability } }),
+        }),
       );
+    },
+    /** Sets a runtime request's status, as when a person answers it. */
+    settle(id: string, status: string) {
+      db.prepare("UPDATE orchestration_v2_projection_runtime_requests SET status = ? WHERE runtime_request_id = ?").run(status, id);
+    },
+    /** Makes a row's payload_json something that isn't JSON. */
+    corrupt(table: "runtime_requests" | "turn_items" | "provider_threads", id: string) {
+      const key = { runtime_requests: "runtime_request_id", turn_items: "turn_item_id", provider_threads: "provider_thread_id" }[table];
+      db.prepare(`UPDATE orchestration_v2_projection_${table} SET payload_json = 'not json' WHERE ${key} = ?`).run(id);
     },
     /** A turn item, such as a command, in a thread. */
     item(
@@ -179,8 +200,11 @@ export function fakeDatabase(dir: string, tables: { scheduled?: boolean; webhook
         "INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, provider_turn_id, type, status, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       ).run(id, threadId, opts.runId ?? null, opts.nodeId ?? null, opts.providerTurnId ?? null, opts.type ?? "command_execution", opts.status ?? "running", JSON.stringify(payload));
     },
-    /** A provider thread whose roster lists background tasks, as Claude's background commands. */
-    roster(providerThreadId: string, threadId: string, tasks: { taskId: string; kind?: string; childThreadId?: string }[]) {
+    /**
+     * A provider thread whose roster lists background tasks, as Claude's background commands. Any
+     * other value goes in as the roster's pendingBackgroundTasks.
+     */
+    roster(providerThreadId: string, threadId: string, tasks: { taskId: string; kind?: string; childThreadId?: string; awaited?: boolean }[] | unknown) {
       db.prepare("INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id, thread_id, payload_json) VALUES (?, ?, ?)").run(
         providerThreadId,
         threadId,
