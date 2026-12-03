@@ -30,9 +30,9 @@ from test_api import (  # noqa: F401 (client and cloud are fixtures)
 )
 
 
-def sleep(client, machine_id, secret, sandbox_id, *, mode="disk", now_ms=NOW_MS):
+def sleep(client, machine_id, secret, sandbox_id, *, mode="disk", now_ms=NOW_MS, **extra):
     path = f"/machines/{machine_id}/sleep"
-    body = json.dumps({"sandboxId": sandbox_id, "mode": mode}).encode()
+    body = json.dumps({"sandboxId": sandbox_id, "mode": mode, **extra}).encode()
     return client.post(path, content=body, headers=signed_headers(machine_id, secret, "POST", path, body, timestamp=now_ms // 1000))
 
 
@@ -315,6 +315,7 @@ class Hold:
         )
         self.on = False
         self.ops = ops
+        self.controller = controller
         self.perform = controller.perform
         self.client = TestClient(
             api_with(
@@ -1345,3 +1346,190 @@ def test_a_delete_whose_sandbox_took_20_minutes_to_end_keeps_a_machine_another_o
     assert (r.status_code, r.json()["error"]) == (409, "busy")
     assert client.get(f"/machines/{machine_id}", headers=AUTH).status_code == 200
     assert cloud.deleted_images == []
+
+
+def test_a_disk_sleep_records_last_sleep_sequence_and_acked(client):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+
+    r = sleep(client, machine_id, secret, sandbox_id, sequence=7, acked=True)
+
+    assert r.status_code == 202
+    assert machine(client, machine_id)["lastSleep"] == {"sequence": 7, "acked": True}
+
+
+def test_a_disk_sleep_without_sequence_clears_last_sleep(client):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    sleep(client, machine_id, secret, sandbox_id, sequence=7, acked=True)
+    wake(client, machine_id)
+
+    sleep(client, machine_id, secret, machine(client, machine_id)["sandboxId"])
+
+    assert machine(client, machine_id)["lastSleep"] is None
+
+
+@pytest.mark.parametrize("sequence", [-1, 0, True, False, "7", 1.5])
+def test_a_sleep_with_an_invalid_sequence_is_refused(client, cloud, sequence):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+
+    r = sleep(client, machine_id, secret, sandbox_id, sequence=sequence)
+
+    assert r.status_code == 400
+    assert r.json()["error"] == "invalid_sequence"
+    assert machine(client, machine_id)["power"] == "running"
+    assert cloud.snapshots == []
+
+
+def test_a_failed_disk_sleep_leaves_last_sleep_unchanged(client, cloud):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    sleep(client, machine_id, secret, sandbox_id, sequence=3, acked=True)
+    wake(client, machine_id)
+    cloud.snapshot_error = RuntimeError("snapshot failed")
+
+    r = sleep(client, machine_id, secret, machine(client, machine_id)["sandboxId"], sequence=4, acked=False)
+
+    assert r.status_code == 202
+    assert client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()["status"] == "failed"
+    assert machine(client, machine_id)["lastSleep"] == {"sequence": 3, "acked": True}
+
+
+def test_a_disk_sleep_with_wake_after_wakes_the_machine_and_records_wake_op_id(client, cloud):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+
+    r = sleep(client, machine_id, secret, sandbox_id, sequence=1, acked=True, wakeAfter=True)
+
+    assert r.status_code == 202
+    op = client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()
+    assert (op["status"], op["mode"]) == ("done", "disk")
+    assert op["wakeOpId"] is not None
+    wake_op = client.get(f"/ops/{op['wakeOpId']}", headers=AUTH).json()
+    assert (wake_op["kind"], wake_op["status"]) == ("wake", "done")
+    m = machine(client, machine_id)
+    assert (m["power"], m["sandboxId"]) == ("running", "sb-2")
+    assert m["lastSleep"] == {"sequence": 1, "acked": True}
+    assert cloud.terminated == ["sb-1"]
+
+
+def test_a_second_wake_after_within_10_minutes_sleeps_and_leaves_the_machine_stopped(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+
+    first = sleep(client, machine_id, secret, sandbox_id, wakeAfter=True, now_ms=hold.now_ms)
+    assert first.status_code == 202
+    assert machine(client, machine_id)["power"] == "running"
+
+    hold.now_ms += 10 * 60_000 - 1
+    second = sleep(client, machine_id, secret, machine(client, machine_id)["sandboxId"], wakeAfter=True, now_ms=hold.now_ms)
+
+    assert second.status_code == 202
+    op = client.get(f"/ops/{second.json()['opId']}", headers=AUTH).json()
+    assert (op["status"], op["mode"], op.get("wakeOpId"), op.get("wakeSkipped")) == ("done", "disk", None, "too_soon")
+    assert machine(client, machine_id)["power"] == "stopped"
+
+
+def test_a_wake_after_10_minutes_later_wakes_the_machine_again(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+
+    sleep(client, machine_id, secret, sandbox_id, wakeAfter=True, now_ms=hold.now_ms)
+    assert machine(client, machine_id)["sandboxId"] == "sb-2"
+
+    hold.now_ms += 10 * 60_000
+    second = sleep(client, machine_id, secret, "sb-2", wakeAfter=True, now_ms=hold.now_ms)
+
+    op = client.get(f"/ops/{second.json()['opId']}", headers=AUTH).json()
+    assert (op["status"], op["mode"]) == ("done", "disk")
+    assert op["wakeOpId"] is not None
+    assert (machine(client, machine_id)["power"], machine(client, machine_id)["sandboxId"]) == ("running", "sb-3")
+
+
+def test_a_wake_after_over_the_budget_finishes_the_sleep_records_blocked_at_and_does_not_use_the_10_minute_window(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    assert client.put("/budget", json={"monthlyUsd": 0}, headers=AUTH).status_code == 200
+
+    first = sleep(client, machine_id, secret, sandbox_id, wakeAfter=True, now_ms=hold.now_ms)
+    op = client.get(f"/ops/{first.json()['opId']}", headers=AUTH).json()
+    assert (op["status"], op["mode"], op.get("wakeSkipped")) == ("done", "disk", "budget_exceeded")
+    assert machine(client, machine_id)["power"] == "stopped"
+    assert client.get("/budget", headers=AUTH).json()["blockedAt"] == hold.now_ms
+
+    # Raising the budget and waking via admin, then doing a wakeAfter within 10 minutes must succeed
+    # because the budget-refused wakeAfter did not consume the 10-minute window.
+    assert client.put("/budget", json={"monthlyUsd": 20}, headers=AUTH).status_code == 200
+    assert wake(client, machine_id).status_code == 202
+    hold.now_ms += 60_000
+    second = sleep(client, machine_id, secret, machine(client, machine_id)["sandboxId"], wakeAfter=True, now_ms=hold.now_ms)
+    op2 = client.get(f"/ops/{second.json()['opId']}", headers=AUTH).json()
+    assert op2["wakeOpId"] is not None
+    assert machine(client, machine_id)["power"] == "running"
+
+
+def test_admin_and_due_wakes_do_not_share_rate_limits_with_wake_after(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+
+    # Admin wake right before a wakeAfter sleep does not block wakeAfter.
+    sleep(client, machine_id, secret, sandbox_id, now_ms=hold.now_ms)
+    wake(client, machine_id)
+    hold.now_ms += 60_000
+    r = sleep(client, machine_id, secret, machine(client, machine_id)["sandboxId"], wakeAfter=True, now_ms=hold.now_ms)
+    assert client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()["wakeOpId"] is not None
+    assert machine(client, machine_id)["power"] == "running"
+
+    # A wakeAfter does not consume the timer's 15-minute due-wake limit.
+    hold.now_ms += 60_000
+    due_at = hold.now_ms + 60_000
+    sb = machine(client, machine_id)["sandboxId"]
+    hb_path = f"/machines/{machine_id}/heartbeat"
+    hb_body = heartbeat_body(sb, nextDueAt=due_at)
+    assert client.post(hb_path, content=hb_body, headers=signed_headers(machine_id, secret, "POST", hb_path, hb_body, timestamp=hold.now_ms // 1000)).status_code == 200
+    sleep(client, machine_id, secret, sb, now_ms=hold.now_ms)
+    hold.controller.tick(start=hold.perform)
+    assert machine(client, machine_id)["power"] == "running"
+
+
+def test_a_wake_after_skips_the_wake_if_ending_the_sandbox_failed(client, cloud):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    cloud.terminate = lambda sid: (_ for _ in ()).throw(RuntimeError("terminate timed out"))
+
+    r = sleep(client, machine_id, secret, sandbox_id, wakeAfter=True)
+
+    op = client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()
+    assert (op["status"], op["mode"], op.get("wakeOpId"), op.get("wakeSkipped")) == ("done", "disk", None, "terminate_failed")
+    assert machine(client, machine_id)["power"] == "stopped"
+    assert len(cloud.created) == 1
+
+
+def test_a_wake_after_whose_wake_spawn_fails_fails_the_wake_and_restores_the_10_minute_window(tmp_path, cloud):
+    store, ops = StateStore(tmp_path, FakeVolume()), {}
+    now = [NOW_MS]
+    controller = Controller(store=store, ops=ops, cloud=cloud, clock_ms=lambda: now[0], hmac_key=HMAC_KEY, controller_url=CONTROLLER_URL)
+    fail_wake_spawn = [False]
+
+    def run_op(op_id):
+        if ops[op_id]["kind"] == "wake" and fail_wake_spawn[0]:
+            raise RuntimeError("spawn failed")
+        controller.perform(op_id, start=run_op)
+
+    client = TestClient(api_with(store=store, cloud=cloud, ops=ops, run_op=run_op, clock_ms=lambda: now[0]))
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    fail_wake_spawn[0] = True
+
+    r = sleep(client, machine_id, secret, sandbox_id, wakeAfter=True, now_ms=now[0])
+    op = client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()
+    assert (op["status"], op["mode"], op.get("wakeSkipped")) == ("done", "disk", "start_failed")
+    assert machine(client, machine_id)["power"] == "stopped"
+    wake_ops = [o for o in ops.values() if o["kind"] == "wake"]
+    assert len(wake_ops) == 1 and wake_ops[0]["status"] == "failed"
+
+    # Because the wake never spawned, the 10-minute window was restored.
+    fail_wake_spawn[0] = False
+    assert wake(client, machine_id).status_code == 202
+    now[0] += 60_000
+    r2 = sleep(client, machine_id, secret, machine(client, machine_id)["sandboxId"], wakeAfter=True, now_ms=now[0])
+    assert client.get(f"/ops/{r2.json()['opId']}", headers=AUTH).json()["wakeOpId"] is not None
+    assert machine(client, machine_id)["power"] == "running"

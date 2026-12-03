@@ -130,3 +130,22 @@ def test_a_checkpoint_in_progress_round_trips_with_the_plans_field_name():
     assert Machine.from_json(doc) == m
     del doc["checkpointingSince"]
     assert Machine.from_json(doc).checkpointing_since is None  # a file written before PR 2 still loads
+
+
+def test_last_sleep_and_wake_after_log_round_trip_and_default_cleanly_for_older_files():
+    from t3modal_controller.machines import LastSleep
+
+    m = Machine(
+        id="m_1", name="dev", size="default", t3_version="0.1.10", power="stopped",
+        last_sleep=LastSleep(sequence=9, acked=True), wake_after_log=[90_000, 10_000],
+    )
+
+    doc = m.to_json()
+
+    assert doc["lastSleep"] == {"sequence": 9, "acked": True}
+    assert doc["wakeAfterLog"] == [90_000, 10_000]
+    assert Machine.from_json(doc) == m
+    del doc["lastSleep"]
+    del doc["wakeAfterLog"]
+    loaded = Machine.from_json(doc)
+    assert (loaded.last_sleep, loaded.wake_after_log) == (None, [])

@@ -16,10 +16,10 @@ def a_running_machine(c):
     return r["id"]
 
 
-def memory_sleep(c, machine_id, *, mode="memory"):
+def memory_sleep(c, machine_id, *, mode="memory", **extra):
     """The machine's daemon asks for a sleep at the current time, and the operation runs inline."""
     secret, sandbox_id = c.controller.machine_secret(machine_id), c.machine(machine_id)["sandboxId"]
-    r = sleep(c.client, machine_id, secret, sandbox_id, mode=mode, now_ms=c.now_ms)
+    r = sleep(c.client, machine_id, secret, sandbox_id, mode=mode, now_ms=c.now_ms, **extra)
     assert r.status_code == 202, r.text
     return c.ops[r.json()["opId"]]
 
@@ -804,3 +804,44 @@ def test_a_replayed_sleep_whose_machine_already_stopped_reports_the_mode_that_ha
     c.controller.perform(op_id)
 
     assert (c.ops[op_id]["status"], c.ops[op_id]["mode"]) == ("done", expected_mode)
+
+
+def test_a_memory_sleep_with_wake_after_wakes_the_machine_and_records_last_sleep(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id = a_running_machine(c)
+
+    op = memory_sleep(c, machine_id, sequence=5, acked=True, wakeAfter=True)
+
+    assert (op["status"], op["mode"]) == ("done", "memory")
+    assert op["wakeOpId"] is not None
+    m = c.machine(machine_id)
+    assert (m["power"], m["sandboxId"]) == ("running", "sb-2")
+    assert m["lastSleep"] == {"sequence": 5, "acked": True}
+    assert c.cloud.restored == ["sb-2"]
+
+
+def test_a_memory_sleep_fallback_with_wake_after_still_wakes_the_machine(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id = a_running_machine(c)
+    c.cloud.memory_snapshot_error = RuntimeError("alpha failed")
+
+    op = memory_sleep(c, machine_id, sequence=6, acked=False, wakeAfter=True)
+
+    assert (op["status"], op["mode"]) == ("done", "disk")
+    assert op["wakeOpId"] is not None
+    m = c.machine(machine_id)
+    assert (m["power"], m["sandboxId"]) == ("running", "sb-2")
+    assert m["lastSleep"] == {"sequence": 6, "acked": False}
+    assert c.cloud.restored == []
+
+
+def test_a_memory_sleep_fallback_with_wake_after_skips_wake_if_terminate_fails(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id = a_running_machine(c)
+    c.cloud.memory_snapshot_error = RuntimeError("alpha failed")
+    c.cloud.terminate = lambda sid: (_ for _ in ()).throw(RuntimeError("terminate failed"))
+
+    op = memory_sleep(c, machine_id, sequence=7, acked=True, wakeAfter=True)
+
+    assert (op["status"], op["mode"], op.get("wakeOpId"), op.get("wakeSkipped")) == ("done", "disk", None, "terminate_failed")
+    assert c.machine(machine_id)["power"] == "stopped"

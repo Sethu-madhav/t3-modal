@@ -309,7 +309,7 @@ def run_op(op_id: str) -> None:
         clock_ms=now_ms,
         hmac_key=os.environ["HMAC_KEY"],
         controller_url=api.get_web_url().rstrip("/"),
-    ).perform(op_id)
+    ).perform(op_id, start=lambda next_op_id: run_op.spawn(next_op_id))
 
 
 @app.function(
