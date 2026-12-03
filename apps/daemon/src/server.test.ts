@@ -2,14 +2,15 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect, type AddressInfo } from "node:net";
 import { after, test } from "node:test";
-import type { Server } from "node:http";
+import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import { createProvisioner } from "./provision.ts";
 import { loadRestored, saveRestored } from "./restored.ts";
 import { createRestarter } from "./restart.ts";
-import type { ProvisionRoutes } from "./server.ts";
+import type { ProvisionRoutes, SleepRoutes } from "./server.ts";
 import { createDaemon } from "./server.ts";
-import { alive, cleanUp, fakeInstallSite, fakeSupervisor, machineFiles, runningThread, tracker } from "./testkit.ts";
+import { createSleeper, type SleepOptions } from "./sleep.ts";
+import { alive, cleanUp, fakeInstallSite, fakeSupervisor, machineFiles, runningThread, tempDir, tracker } from "./testkit.ts";
 
 const SECRET = "b3fb340d8e907cf8e3f170ae47ddae81133e3fe4de72f292a82333dfb7f25289";
 const T0 = 1_763_600_000_000;
@@ -37,6 +38,9 @@ async function daemon(
     bootId?: string;
     onRestored?: (sandboxId: string, startedAt: number) => void;
     onStatus?: () => void;
+    sleeper?: SleepRoutes;
+    sleepOverrides?: Partial<SleepOptions>;
+    controllerUrl?: string;
   } = {},
 ) {
   const clock = { now: T0 };
@@ -68,6 +72,30 @@ async function daemon(
   const idleRoutes = opts.onStatus
     ? { ...idle.idle, status: () => { opts.onStatus!(); return idle.idle.status(); } }
     : idle.idle;
+  const realSleeper = opts.sleeper
+    ? null
+    : createSleeper({
+        controllerUrl: opts.controllerUrl ?? "http://127.0.0.1:9",
+        machineId: "m_1",
+        sandboxId: "sb-1",
+        secret: SECRET,
+        clock: () => idle.clock.wall,
+        monotonic: () => idle.clock.mono,
+        configPath: idle.options.configPath,
+        sequencePath: join(tempDir(), "sleep-sequence"),
+        dbPath: idle.db.path,
+        idle: idle.idle,
+        stopAndHold: async () => {},
+        releaseAndStart: async () => 4242,
+        sync: async () => {},
+        opPollMs: 15,
+        opTimeoutMs: 60_000,
+        stoppingRecoveryMs: 60_000,
+        postRetryDelaysMs: [],
+        log: (line) => logs.push(line),
+        ...opts.sleepOverrides,
+      });
+  if (realSleeper) servers.push({ close: () => realSleeper.close() });
   const server: Server = createDaemon({
     onRestored: (sandboxId, startedAt) => {
       restores.push([sandboxId, startedAt]);
@@ -82,6 +110,7 @@ async function daemon(
     clock: () => clock.now,
     log: (line) => logs.push(line),
     idle: idleRoutes,
+    sleeper: opts.sleeper ?? realSleeper!,
     provisioner,
     restartT3,
     restartSelf: () => {
@@ -96,7 +125,7 @@ async function daemon(
     fetch(base + path, { ...init, headers: secret === undefined ? {} : { authorization: `Bearer ${secret}` } });
   const post = (path: string, body?: string, secret = SECRET) =>
     fetch(base + path, { method: "POST", body, headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" } }) as Promise<Answer>;
-  return { clock, logs, call, post, idle, files, restarts, restores, restoredPath, t3Restarts, port: (server.address() as AddressInfo).port };
+  return { clock, logs, call, post, idle, sleeper: realSleeper, files, restarts, restores, restoredPath, t3Restarts, port: (server.address() as AddressInfo).port };
 }
 
 /** Sends request bytes as written, for a request target that fetch refuses to build. */
@@ -122,6 +151,7 @@ test("GET /status with the machine secret describes the machine and whether it i
     machineId: "m_1",
     sandboxId: "sb-1",
     phase: "active",
+    drain: null,
     startedAt: T0,
     busy: true,
     cpuBusy: false,
@@ -899,4 +929,167 @@ test("POST /provision with a failed T3 install leaves T3 running and answers 500
   assert.equal((await r.json()).error, "provision_failed");
   assert.equal(alive(first!), true);
   assert.equal(sup.started.length, 1);
+});
+
+async function sleepController() {
+  const bodies: Record<string, unknown>[] = [];
+  let notify!: (b: Record<string, unknown>) => void;
+  const firstSleep = new Promise<Record<string, unknown>>((resolve) => (notify = resolve));
+  const srv = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "POST" && req.url?.endsWith("/sleep")) {
+        const body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
+        bodies.push(body);
+        if (bodies.length === 1) notify(body);
+        res.writeHead(202, { "content-type": "application/json" }).end(JSON.stringify({ opId: "op_1" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "op_1", status: "running" }));
+    });
+  });
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  servers.push(srv);
+  return { bodies, firstSleep, url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}` };
+}
+
+test("POST /drain starts draining at once, upgrades wakeAfter while draining, and POST /sleep-ack sends sleep to the controller", async () => {
+  const ctrl = await sleepController();
+  const { post } = await daemon({ controllerUrl: ctrl.url, sleepOverrides: { timers: { drainTimeoutMs: 60_000 } } });
+
+  const d1 = await post("/drain");
+  assert.equal(d1.status, 200);
+  const s1 = await d1.json();
+  assert.equal(s1.phase, "draining");
+  assert.equal((s1.drain as { sequence: number; wakeAfter: boolean }).sequence, 1);
+  assert.equal((s1.drain as { wakeAfter: boolean }).wakeAfter, false);
+
+  const d2 = await post("/drain", JSON.stringify({ wakeAfter: true }));
+  assert.equal(d2.status, 200);
+  assert.equal(((await d2.json()).drain as { wakeAfter: boolean }).wakeAfter, true);
+
+  const ack = await post("/sleep-ack", JSON.stringify({ sequence: 1 }));
+  assert.equal(ack.status, 200);
+
+  const sent = await ctrl.firstSleep;
+  assert.deepEqual(sent, { sandboxId: "sb-1", sequence: 1, acked: true, mode: "disk", wakeAfter: true });
+});
+
+test("POST /drain returns 409 busy when the machine is busy, quiescing, or stopping", async () => {
+  const { post, idle } = await daemon({ sleepOverrides: { timers: { drainTimeoutMs: 60_000 } } });
+  idle.t3.threads = [runningThread("t1")];
+  await idle.after(5_000);
+
+  const busy = await post("/drain");
+  assert.equal(busy.status, 409);
+  assert.deepEqual(await busy.json(), { error: "busy" });
+
+  // Also refused when kept awake.
+  idle.t3.threads = [];
+  await idle.after(5_000);
+  await post("/keep-awake", JSON.stringify({ minutes: 5 }));
+  assert.equal((await post("/drain")).status, 409);
+  await post("/keep-awake", JSON.stringify({ minutes: 0 }));
+
+  // Refused during quiescing.
+  let releaseSync!: () => void;
+  const syncGate = new Promise<void>((resolve) => (releaseSync = resolve));
+  let enteredQuiesce!: () => void;
+  const inQuiesce = new Promise<void>((resolve) => (enteredQuiesce = resolve));
+  const d = await daemon({
+    sleepOverrides: {
+      timers: { drainTimeoutMs: 60_000 },
+      sync: async () => {
+        enteredQuiesce();
+        await syncGate;
+      },
+    },
+  });
+  assert.equal((await d.post("/drain")).status, 200);
+  assert.equal((await d.post("/sleep-ack", JSON.stringify({ sequence: 1 }))).status, 200);
+  await inQuiesce;
+  assert.equal((await d.post("/drain")).status, 409);
+  releaseSync();
+});
+
+test("POST /drain and POST /sleep-ack reject malformed or invalid bodies with 400 and stale acks with 409", async () => {
+  const { post } = await daemon({ sleepOverrides: { timers: { drainTimeoutMs: 60_000 } } });
+
+  for (const body of ["[]", JSON.stringify({ wakeAfter: "yes" }), JSON.stringify({ mode: "memory" }), JSON.stringify({ mode: "bogus" })]) {
+    const r = await post("/drain", body);
+    assert.equal(r.status, 400, body);
+    assert.deepEqual(await r.json(), { error: "invalid_drain" });
+  }
+  assert.equal((await post("/drain", "{ bad json")).status, 400);
+
+  for (const body of ["", "[]", "{}", JSON.stringify({ sequence: 0 }), JSON.stringify({ sequence: -1 }), JSON.stringify({ sequence: 1.5 }), JSON.stringify({ sequence: "1" })]) {
+    const r = await post("/sleep-ack", body);
+    assert.equal(r.status, 400, body);
+    assert.deepEqual(await r.json(), { error: "invalid_sequence" });
+  }
+  assert.equal((await post("/sleep-ack", "{ bad json")).status, 400);
+
+  const stale = await post("/sleep-ack", JSON.stringify({ sequence: 1 }));
+  assert.equal(stale.status, 409);
+  assert.deepEqual(await stale.json(), { error: "stale_sequence" });
+});
+
+test("POST /activity and non-zero POST /keep-awake cancel draining while keep-awake 0 does not", async () => {
+  const { post } = await daemon({ sleepOverrides: { timers: { drainTimeoutMs: 60_000 } } });
+
+  assert.equal((await post("/drain")).status, 200);
+  const k0 = await post("/keep-awake", JSON.stringify({ minutes: 0 }));
+  assert.equal((await k0.json()).phase, "draining");
+
+  const act = await post("/activity");
+  assert.equal((await act.json()).phase, "active");
+
+  assert.equal((await post("/drain")).status, 200);
+  const k5 = await post("/keep-awake", JSON.stringify({ minutes: 5 }));
+  assert.equal((await k5.json()).phase, "active");
+});
+
+test("POST /provision and POST /restart-t3 cancel draining and return 409 busy during quiescing", async () => {
+  const { post, call } = await daemon({ sleepOverrides: { timers: { drainTimeoutMs: 60_000 } } });
+  assert.equal((await post("/drain")).status, 200);
+  assert.equal((await post("/restart-t3")).status, 200);
+  assert.equal(((await (await call("/status", SECRET)).json()) as { phase: string }).phase, "active");
+
+  let releaseSync!: () => void;
+  const syncGate = new Promise<void>((resolve) => (releaseSync = resolve));
+  let enteredQuiesce!: () => void;
+  const inQuiesce = new Promise<void>((resolve) => (enteredQuiesce = resolve));
+  const d = await daemon({
+    sleepOverrides: {
+      timers: { drainTimeoutMs: 60_000 },
+      sync: async () => {
+        enteredQuiesce();
+        await syncGate;
+      },
+    },
+  });
+  assert.equal((await d.post("/drain")).status, 200);
+  assert.equal((await d.post("/sleep-ack", JSON.stringify({ sequence: 1 }))).status, 200);
+  await inQuiesce;
+
+  const prov = await d.post("/provision", PROVISION);
+  assert.equal(prov.status, 409);
+  assert.deepEqual(await prov.json(), { error: "busy" });
+  const rest = await d.post("/restart-t3");
+  assert.equal(rest.status, 409);
+  assert.deepEqual(await rest.json(), { error: "busy" });
+  releaseSync();
+});
+
+test("POST /restored updates the sleeper sandboxId so a later drain sleeps the restored sandbox", async () => {
+  const ctrl = await sleepController();
+  const { post } = await daemon({ controllerUrl: ctrl.url, sleepOverrides: { timers: { drainTimeoutMs: 60_000 } } });
+
+  assert.equal((await post("/restored", JSON.stringify({ sandboxId: "sb-restored", startedAt: T0 + 10_000 }))).status, 200);
+  assert.equal((await post("/drain")).status, 200);
+  assert.equal((await post("/sleep-ack", JSON.stringify({ sequence: 1 }))).status, 200);
+
+  const sent = await ctrl.firstSleep;
+  assert.equal(sent.sandboxId, "sb-restored");
 });

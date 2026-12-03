@@ -339,6 +339,7 @@ One file per machine, `/state/machines/<machineId>.json`:
   "lastHeartbeatAt": 0, "keepAwakeUntil": 0, // ms since epoch, from the daemon's last heartbeat
   "credentialMode": {"github": "all", "claude": "all"},
   "wakeLog": [0, 0],               // the timer's 2 most recent due wakes, newest first, for the 15-minute limit
+  "wakeAfterLog": [0, 0],          // the 2 most recent wakeAfter wakes, newest first, for the 10-minute limit
   "runs": [{"sandboxId": "sb-…", "start": 0, "end": 0, "cpuLimit": 4, "memLimitGiB": 8}], // end stays 0 until a sleep, terminate or delete
   "costByDay": {"2026-11-18": 0.21}, // UTC day to dollars, from per-tag stats (§6.4)
   "statsUntil": null               // ms since epoch: the end of the stats in costByDay, null before any (§6.5)
@@ -376,7 +377,7 @@ Authentication:
 | `POST /machines` `{name, size, t3Version, force}` | laptop | Registers the machine, builds or reuses the base image (§7.1), and wakes it. Returns `{id, opId, machineSecret}`. No other answer carries the secret. Over the budget, answers 402 `budget_exceeded` and writes nothing, unless `force` is true (§6.5) |
 | `POST /machines/{id}/wake` `{force}` | laptop, timer | If running, answers 200 with the connect URLs and tokens. If starting, answers 202 with the running create's or wake's `opId`, or starts a new wake if that operation has ended. A wake records its operation before it marks the machine `starting`. If stopped, checks the budget (§6.5), starts a sandbox (§9.2) and answers 202 `{opId}`. A new wake over the budget answers 402 `budget_exceeded` with `spentUsd` and `monthlyUsd`, unless `force` is true. Only the admin token can call this route, so a machine secret can't set `force` |
 | `POST /machines/{id}/checkpoint` | laptop, timer | Disk snapshot without ending the sandbox (§9.7). Answers 202 `{opId}`. A machine that isn't running gets 409 `not_running` |
-| `POST /machines/{id}/sleep` `{sandboxId, sequence, mode, wakeAfter}` | daemon | Snapshots and ends the sandbox (§9.3). `mode` is `"disk"` or `"memory"`, and any other gets 400 `invalid_mode`. The operation's result names the sleep that happened in `mode`, since a memory sleep can turn into a disk sleep (§4.4). Answers 202 `{opId}`. A `sandboxId` that isn't the machine's current one gets 409 `stale_sandbox` |
+| `POST /machines/{id}/sleep` `{sandboxId, sequence, acked, mode, wakeAfter}` | daemon | Snapshots and ends the sandbox (§9.3). `mode` is `"disk"` or `"memory"`, and any other gets 400 `invalid_mode`. A non-positive or non-integer `sequence` gets 400 `invalid_sequence`. Records `lastSleep` with `sequence` and `acked`, or clears it when `sequence` is omitted. When `wakeAfter` is true and the sandbox ended, starts a wake through `begin_wake` subject to the monthly budget and the 10-minute per-machine limit, recording `wakeOpId` or `wakeSkipped` on the sleep operation. The operation's result names the sleep that happened in `mode`, since a memory sleep can turn into a disk sleep (§4.4). Answers 202 `{opId}`. A `sandboxId` that isn't the machine's current one gets 409 `stale_sandbox` |
 | `POST /machines/{id}/heartbeat` `{sandboxId, nextDueAt, keepAwakeUntil}` | daemon, every 60 s | Liveness for cleanup and schedule data for the timer |
 | `GET /machines` | laptop | Every machine's power state, sandbox id, connect URLs and tokens, `stoppedAt`, `lastSleep`, `pendingSize`, image count and `memoryFallbacks` |
 | `GET /machines/{id}` | laptop | The same for one machine |
@@ -513,11 +514,12 @@ The daemon stops T3 by the PID the loop records, never by matching command text.
 
 T3 never gets `ANTHROPIC_API_KEY`, even if a Secret sets it, because it outranks `CLAUDE_CODE_OAUTH_TOKEN` in Claude Code. `init.sh` sets `LANG=C.UTF-8`, which Debian ships, for T3 and the daemon. Without it, T3 would have no locale, because it gets none of the supervisor's variables but the tokens.
 
-A disk sleep, a checkpoint (§9.7) and the disk snapshot before a memory sleep all save the filesystem while `dockerd` and the daemon still run. A fresh boot can start from any of these images. The work that adds fresh boots from a snapshot must handle 4 things:
-- `/var/run/docker.pid` names a process that no longer exists, or another process with the same PID. `init.sh` removes it before it starts `dockerd`.
-- Logs in `/var/log/t3modal` grow across every snapshot. `init.sh` keeps the last 1 MB of each log at boot.
-- A PID file written in place can be read empty. The loops write it to a temporary file and rename it.
-- A loop may start its process just before the quiesce step creates the hold file. The quiesce step checks the PID again after it creates the hold file.
+A disk sleep, a checkpoint (§9.7) and the disk snapshot before a memory sleep all save the filesystem while `dockerd` and the daemon still run. A fresh boot can start from any of these images. `init.sh` handles these at every boot:
+- Removes stale `~/.t3modal/*.hold`, `~/.t3modal/*.pid`, and `~/.t3modal/*.pid.tmp` files so T3 starts after a disk sleep.
+- Removes `/var/run/docker.pid` before it starts `dockerd`.
+- Keeps the last 1 MiB of each log in `/var/log/t3modal`.
+- Writes PID files to a temporary file and renames them into place.
+- The quiesce step checks the PID again after it creates the hold file, so a process started just before the hold is stopped too.
 
 ### 7.3 The daemon: `apps/daemon`
 
@@ -566,7 +568,7 @@ A person's event in T3's database, such as `thread.created` or `thread.visited`,
 
 The daemon measures idle time with the monotonic clock and reports it as `idleSecs`. A wall-clock read more than 30 s after the last one means a memory restore. It ends any keep-awake, counts as use, and starts the CPU average over. Every check, `GET /status`, `POST /activity`, `POST /keep-awake` and each heartbeat looks for it first, so none acts on state from before the freeze. A keep-awake in force when a check starts counts for that check. A check that fails is logged once until its message changes or it works again.
 
-`GET /status` returns `{machineId, sandboxId, phase, startedAt}`, the fields above, and `provisioned`. That is `{t3Version, revision}` from the last provisioning run that succeeded, or null before one (§7.4). `phase` stays `active` until the sleep work adds the others. `POST /activity` and `POST /keep-awake` answer 200 with the same body.
+`GET /status` returns `{machineId, sandboxId, phase, drain, startedAt}`, the fields above, and `provisioned`. `provisioned` is `{t3Version, revision}` from the last provisioning run that succeeded, or null before one (§7.4). `phase` is `active`, `standby`, `draining`, `quiescing`, or `stopping`. `drain` is `{sequence, mode, wakeAfter, startedAt, deadlineAt, acked}` during `draining`, `quiescing`, and `stopping`, and null otherwise. `POST /activity`, `POST /keep-awake`, `POST /drain`, and `POST /sleep-ack` answer 200 with the same body. Optional `idleBeforeStandbySecs`, `standbySecs`, and `drainTimeoutSecs` fields in `~/.t3modal/config.json` override the default 5-minute idle period, 1-hour standby period, and 30-second drain timeout, with `standbySecs` of 0 skipping standby. Each drain increments a monotonic sequence stored atomically in `~/.t3modal/sleep-sequence`. `POST /drain` returns 409 `busy` while the machine is busy, `quiescing`, or `stopping`, and upgrades `wakeAfter` to true when already `draining`. `POST /sleep-ack {sequence}` returns 409 `stale_sequence` unless the sequence matches the active drain. `POST /provision` and `POST /restart-t3` cancel `standby` or `draining` and return 409 `busy` during `quiescing` or `stopping`.
 
 The daemon sends a signed heartbeat (§6.7) at start and every 60 s after. It carries `nextDueAt` and `keepAwakeUntil`, both ms since epoch. A keep-awake until the sandbox ends goes as `startedAt` plus 24 hours, because JSON has no infinity. It names its sandbox with `MODAL_SANDBOX_ID`. A heartbeat that fails or gets 409 is logged, and the next one tries again. A memory restore starts a new sandbox but keeps the daemon's old environment, so the memory sleep work must give the daemon its new sandbox id.
 

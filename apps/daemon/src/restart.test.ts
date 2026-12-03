@@ -254,3 +254,50 @@ test("restarts run one at a time", async () => {
   assert.notEqual(a, b);
   assert.deepEqual(sup.started.slice(1), [a, b]);
 });
+
+test("stopAndHold creates t3.hold, stops T3 by PID, and leaves t3.hold in place", async () => {
+  const sup = fakeSupervisor();
+  const [first] = await sup.startedCount(1);
+  const r = restarter(sup.stateDir);
+
+  await r.stopAndHold();
+
+  assert.equal(alive(first!), false);
+  assert.equal(existsSync(sup.holdPath), true);
+  assert.deepEqual(sup.started, [first]);
+});
+
+test("aborting stopAndHold stops waiting at once and removes t3.hold", async () => {
+  const sup = fakeSupervisor({ ignoreTerm: true });
+  await sup.startedCount(1);
+  const r = restarter(sup.stateDir, { pollMs: 2_000, killAfterMs: 5_000, giveUpMs: 5_000 });
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 80);
+
+  const t = performance.now();
+  await assert.rejects(r.stopAndHold(ac.signal), /aborted/i);
+
+  assert.ok(performance.now() - t < 500, `abort took ${performance.now() - t} ms`);
+  assert.equal(existsSync(sup.holdPath), false);
+
+  // An already-aborted signal rejects without signaling T3 or creating t3.hold.
+  let signals = 0;
+  const r2 = restarter(sup.stateDir, { kill: () => { signals++; } });
+  await assert.rejects(r2.stopAndHold(ac.signal), /aborted/i);
+  assert.equal(signals, 0);
+  assert.equal(existsSync(sup.holdPath), false);
+});
+
+test("releaseAndStart removes t3.hold and waits for the supervisor to start a new T3 PID", async () => {
+  const sup = fakeSupervisor();
+  const [first] = await sup.startedCount(1);
+  const r = restarter(sup.stateDir);
+  await r.stopAndHold();
+  assert.equal(existsSync(sup.holdPath), true);
+
+  const second = await r.releaseAndStart();
+
+  assert.equal(existsSync(sup.holdPath), false);
+  assert.notEqual(second, first);
+  assert.deepEqual(sup.started, [first, second]);
+});

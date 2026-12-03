@@ -262,6 +262,8 @@ function failures(log: (line: string) => void) {
 export function createIdle(opts: IdleOptions) {
   /** Last time anything held the machine up, on the monotonic clock. The idle time counts from here. */
   let lastActivityAt = opts.monotonic();
+  /** Incremented on every touch or hold, so the sleep state machine detects use even on a frozen clock. */
+  let useSeq = 0;
   let working = { threads: 0, subagents: 0, waiting: 0 };
   const agentsWorking = () => working.threads + working.subagents > 0;
   /** When the agent check started failing, on the monotonic clock, or null while it works. */
@@ -275,6 +277,7 @@ export function createIdle(opts: IdleOptions) {
 
   /** Keeps the machine up and restarts the idle time. */
   function hold(): void {
+    useSeq++;
     lastActivityAt = opts.monotonic();
   }
 
@@ -586,5 +589,15 @@ export function createIdle(opts: IdleOptions) {
     };
   }
 
-  return { tick, status, activity, keepAwake, schedule, restored };
+  function idleMs(): number {
+    wallClock();
+    return opts.monotonic() - lastActivityAt;
+  }
+
+  function activitySeq(): number {
+    wallClock();
+    return useSeq;
+  }
+
+  return { tick, status, activity, keepAwake, schedule, restored, idleMs, activitySeq, resetIdle: hold };
 }

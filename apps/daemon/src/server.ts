@@ -6,6 +6,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { ProvisionRequest, ProvisionResult, Provisioned } from "./provision.ts";
 import { SANDBOX_ID, saveRestored } from "./restored.ts";
+import type { DrainManifest, SleepPhase } from "./sleep.ts";
 
 /** The part of the idle tracker the routes use. */
 export type IdleRoutes = {
@@ -13,6 +14,16 @@ export type IdleRoutes = {
   activity: () => void;
   keepAwake: (minutes: number | null) => void;
   restored?: (startedAt: number) => void;
+};
+
+/** The part of the sleep state machine the routes use. */
+export type SleepRoutes = {
+  status: () => { phase: SleepPhase; drain: DrainManifest | null };
+  drain: (req: { wakeAfter?: boolean }) => { ok: true } | { ok: false; error: "busy" };
+  sleepAck: (sequence: number) => { ok: true } | { ok: false; error: "stale_sequence" };
+  notifyUse: () => void;
+  beginMaintenance: () => (() => void) | null;
+  restored: (sandboxId: string) => void;
 };
 
 /** The part of the provisioner the routes use. */
@@ -29,6 +40,7 @@ export type DaemonOptions = {
   clock: () => number;
   log: (line: string) => void;
   idle: IdleRoutes;
+  sleeper?: SleepRoutes;
   provisioner: ProvisionRoutes;
   /** Restarts T3 through init.sh's hold file and returns its new PID. */
   restartT3: () => Promise<number>;
@@ -55,12 +67,22 @@ const T3_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$/;
 /** The longest keep-awake, in minutes. */
 export const MAX_KEEP_AWAKE_MINUTES = 24 * 60;
 
+const PASSIVE_SLEEPER: SleepRoutes = {
+  status: () => ({ phase: "active", drain: null }),
+  drain: () => ({ ok: false, error: "busy" }),
+  sleepAck: () => ({ ok: false, error: "stale_sequence" }),
+  notifyUse: () => {},
+  beginMaintenance: () => () => {},
+  restored: () => {},
+};
+
 export function createDaemon(opts: DaemonOptions): Server {
   if (!opts.secret) throw new Error("createDaemon needs a machine secret");
+  const sleeper = opts.sleeper ?? PASSIVE_SLEEPER;
   const expected = digest(`Bearer ${opts.secret}`);
   let failures: number[] = [];
   let lockedUntil = 0;
-  const provisionRoute = provisionHandler(opts);
+  const provisionRoute = provisionHandler(opts, sleeper);
   return createServer((req, res) => {
     const now = opts.clock();
     if (now < lockedUntil) {
@@ -80,7 +102,7 @@ export function createDaemon(opts: DaemonOptions): Server {
     const status = () => ({
       machineId: opts.machineId,
       sandboxId: opts.sandboxId,
-      phase: "active",
+      ...sleeper.status(),
       startedAt: opts.startedAt,
       ...opts.idle.status(),
       provisioned: opts.provisioner.provisioned(),
@@ -88,6 +110,7 @@ export function createDaemon(opts: DaemonOptions): Server {
     if (req.method === "GET" && path === "/status") return send(res, 200, status());
     if (req.method === "POST" && path === "/activity") {
       opts.idle.activity();
+      sleeper.notifyUse();
       return send(res, 200, status());
     }
     if (req.method === "POST" && path === "/keep-awake") {
@@ -99,11 +122,32 @@ export function createDaemon(opts: DaemonOptions): Server {
         const valid = minutes === null || (Number.isInteger(minutes) && (minutes as number) >= 0 && (minutes as number) <= MAX_KEEP_AWAKE_MINUTES);
         if (!valid) return send(res, 400, { error: "invalid_minutes" });
         opts.idle.keepAwake(minutes as number | null);
+        if (minutes !== 0) sleeper.notifyUse();
+        send(res, 200, status());
+      });
+    }
+    if (req.method === "POST" && path === "/drain") {
+      return void readJson(req).then((body) => {
+        if (body === undefined) return send(res, 400, { error: "bad_request" }, { connection: "close" });
+        const request = drainRequest(body);
+        if (request === null) return send(res, 400, { error: "invalid_drain" });
+        const result = sleeper.drain(request);
+        if (!result.ok) return send(res, 409, { error: result.error });
+        send(res, 200, status());
+      });
+    }
+    if (req.method === "POST" && path === "/sleep-ack") {
+      return void readJson(req).then((body) => {
+        if (body === undefined) return send(res, 400, { error: "bad_request" }, { connection: "close" });
+        const sequence = sleepAckSequence(body);
+        if (sequence === null) return send(res, 400, { error: "invalid_sequence" });
+        const result = sleeper.sleepAck(sequence);
+        if (!result.ok) return send(res, 409, { error: result.error });
         send(res, 200, status());
       });
     }
     if (req.method === "POST" && path === "/provision") return provisionRoute.provision(req, res);
-    if (req.method === "POST" && path === "/restored") return void restored(req, res, opts, status);
+    if (req.method === "POST" && path === "/restored") return void restored(req, res, opts, sleeper, status);
     if (req.method === "POST" && path === "/restart-t3") return provisionRoute.restartT3(res);
     return send(res, 404, { error: "not_found" });
   });
@@ -114,7 +158,13 @@ export function createDaemon(opts: DaemonOptions): Server {
  * snapshot into a new sandbox (§4.4). The process kept the old sandbox's id and start time, so the
  * controller would refuse every heartbeat and sleep without the new id.
  */
-async function restored(req: IncomingMessage, res: ServerResponse, opts: DaemonOptions, status: () => object): Promise<void> {
+async function restored(
+  req: IncomingMessage,
+  res: ServerResponse,
+  opts: DaemonOptions,
+  sleeper: SleepRoutes,
+  status: () => object,
+): Promise<void> {
   const body = await readJson(req);
   if (body === undefined) return send(res, 400, { error: "bad_request" }, { connection: "close" });
   const { sandboxId, startedAt } = (typeof body === "object" && body !== null ? body : {}) as { sandboxId?: unknown; startedAt?: unknown };
@@ -133,6 +183,7 @@ async function restored(req: IncomingMessage, res: ServerResponse, opts: DaemonO
   opts.sandboxId = sandboxId;
   opts.startedAt = startedAt as number;
   opts.idle.restored?.(startedAt as number);
+  sleeper.restored(sandboxId);
   // Send the 200 before firing the post-restore heartbeat, so the controller can commit started() first.
   let notified = false;
   const notify = () => {
@@ -151,7 +202,10 @@ async function restored(req: IncomingMessage, res: ServerResponse, opts: DaemonO
  * first one's work done. The daemon restarts only once the answer, which may hold the upstream
  * token, has gone out.
  */
-function provisionHandler(opts: DaemonOptions): {
+function provisionHandler(
+  opts: DaemonOptions,
+  sleeper: SleepRoutes,
+): {
   provision: (req: IncomingMessage, res: ServerResponse) => void;
   restartT3: (res: ServerResponse) => void;
 } {
@@ -168,13 +222,18 @@ function provisionHandler(opts: DaemonOptions): {
       if (body === undefined) return send(res, 400, { error: "bad_request" }, { connection: "close" });
       const request = provisionRequest(body);
       if (request === null) return send(res, 400, { error: "invalid_provision" });
-      const run = provisioning.then(() => {
-        if (restarting) return null;
-        return opts.provisioner.provision(request).then((result) => {
-          if (result.restartDaemon) restarting = true;
-          return result;
-        });
-      });
+      const release = sleeper.beginMaintenance();
+      if (release === null) return send(res, 409, { error: "busy" });
+      opts.idle.activity();
+      const run = provisioning
+        .then(() => {
+          if (restarting) return null;
+          return opts.provisioner.provision(request).then((result) => {
+            if (result.restartDaemon) restarting = true;
+            return result;
+          });
+        })
+        .finally(release);
       provisioning = run.catch(() => {});
       run.then(
         (result) => {
@@ -201,7 +260,10 @@ function provisionHandler(opts: DaemonOptions): {
       );
     });
   const restartT3 = (res: ServerResponse) => {
-    const run = provisioning.then(() => (restarting ? null : opts.restartT3()));
+    const release = sleeper.beginMaintenance();
+    if (release === null) return send(res, 409, { error: "busy" });
+    opts.idle.activity();
+    const run = provisioning.then(() => (restarting ? null : opts.restartT3())).finally(release);
     provisioning = run.catch(() => {});
     run.then(
       (pid) => {
@@ -216,6 +278,22 @@ function provisionHandler(opts: DaemonOptions): {
     );
   };
   return { provision, restartT3 };
+}
+
+/** A /drain body as { wakeAfter }, or null if invalid. Empty body defaults to wakeAfter: false. */
+function drainRequest(body: unknown): { wakeAfter: boolean } | null {
+  if (body === null) return { wakeAfter: false };
+  if (typeof body !== "object" || Array.isArray(body)) return null;
+  const { wakeAfter = false, mode = "disk" } = body as { wakeAfter?: unknown; mode?: unknown };
+  if (typeof wakeAfter !== "boolean" || mode !== "disk") return null;
+  return { wakeAfter };
+}
+
+/** A /sleep-ack body's positive safe integer sequence, or null if invalid. */
+function sleepAckSequence(body: unknown): number | null {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return null;
+  const { sequence } = body as { sequence?: unknown };
+  return typeof sequence === "number" && Number.isSafeInteger(sequence) && sequence > 0 ? sequence : null;
 }
 
 /** A /provision body as a request, or null if it isn't one. Other keys, such as the machine's name, are ignored. */
