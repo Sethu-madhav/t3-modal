@@ -6,11 +6,11 @@
 # - T3 as the user t3 on port 3773. T3 needs both --host and --port: without --port it picks the
 #   first free port from 3773, and without --host it doesn't listen on the sandbox's interface.
 # - The daemon as t3 on port 3774, from ~/.t3modal/daemon.mjs once provisioning installs one, or
-#   /opt/t3modal/daemon.mjs before. It inherits this script's environment, which holds the
-#   machine's T3MODAL_ variables and MODAL_SANDBOX_ID. T3 gets none of this script's environment
-#   but CLAUDE_CODE_OAUTH_TOKEN and GH_TOKEN (§11.3, §12.2), so its agents don't get the machine
-#   secret or an ANTHROPIC_API_KEY by accident. They run as t3 with sudo, so this is no wall.
-# - dockerd as root. T3 doesn't wait for it.
+#   /opt/t3modal/daemon.mjs before. It gets only the variables it reads from this script's
+#   environment: the machine's T3MODAL_ variables and MODAL_SANDBOX_ID. T3 gets only
+#   CLAUDE_CODE_OAUTH_TOKEN and GH_TOKEN (§11.3, §12.2), so its agents don't get the machine secret
+#   or an ANTHROPIC_API_KEY by accident. They run as t3 with sudo, so this is no wall.
+# - dockerd as root, with only PATH. T3 doesn't wait for it.
 # Each loop records its process's PID in ~/.t3modal/<name>.pid, so the daemon can stop T3 by PID
 # (§7.2), and leaves the process stopped while ~/.t3modal/<name>.hold exists. A process that keeps
 # crashing restarts with backoff up to 60 s. A stop under a hold is deliberate, so it resets the
@@ -29,6 +29,9 @@ chown "$T3_USER:$T3_USER" "$STATE"
 
 # T3_KEEPS: the variables T3 gets from this script's environment.
 T3_KEEPS="CLAUDE_CODE_OAUTH_TOKEN GH_TOKEN"
+# DAEMON_KEEPS: the variables the daemon reads, the names in apps/daemon/src/main.ts. Neither token
+# is among them, so a sign-in the daemon runs, such as gh auth login, never meets GH_TOKEN.
+DAEMON_KEEPS="T3MODAL_MACHINE_ID T3MODAL_MACHINE_SECRET T3MODAL_CONTROLLER_URL MODAL_SANDBOX_ID"
 
 # keep_only <name...>: unsets every exported variable but these. It handles names only, so no value
 # reaches a command line. env -0 ends each variable with a NUL, and tr turns the newlines inside
@@ -42,16 +45,18 @@ keep_only() {
   done
 }
 
-# run_as <how> <command...>: replaces this shell with the command. how is root, t3 for t3 with only
-# the T3_KEEPS variables, or t3+env for t3 with this script's environment. Secrets never go in argv.
-# LANG is C.UTF-8, which Debian ships, so shells in T3's terminal and agents' tools handle UTF-8.
+# run_as <how> <command...>: replaces this shell with the command. how is root for root with only
+# PATH, or t3, daemon or gh for t3 with only PATH and the T3_KEEPS, the DAEMON_KEEPS or GH_TOKEN.
+# Secrets never go in argv. LANG is C.UTF-8, which Debian ships, so shells in T3's terminal and
+# agents' tools handle UTF-8.
 run_as() {
   how=$1
   shift
   case $how in
-    root) exec "$@" ;;
+    root) keep_only PATH; exec "$@" ;;
     t3) keep_only PATH $T3_KEEPS ;;  # PATH finds setpriv, and env below replaces it
-    t3+env) ;;
+    daemon) keep_only PATH $DAEMON_KEEPS ;;
+    gh) keep_only PATH GH_TOKEN ;;
     *) echo "run_as: unknown $how" >&2; exit 1 ;;
   esac
   exec setpriv --reuid="$T3_USER" --regid="$T3_USER" --init-groups \
@@ -62,18 +67,24 @@ run_as() {
 # The identity the image sets in the system git config (§7.1).
 GIT_PLACEHOLDER_NAME=t3modal
 GIT_PLACEHOLDER_EMAIL=t3modal@localhost
+# GH_TIMEOUT_S: how long gh auth setup-git may take. A wake fails if the daemon doesn't answer within
+# 60 s, and the daemon starts after it.
+GH_TIMEOUT_S=10
 
 # set_up_github: writes the commit name and email from the GitHub Secret to the system git config,
 # or the placeholder without the Secret. A sleep saves /etc/gitconfig with the rest of the disk, so a
-# boot after the Secret is deleted must write the placeholder back. A git config --global that the
-# user sets as t3 still wins. Then it runs gh auth setup-git as t3, so git asks gh for GitHub
-# credentials. gh reads GH_TOKEN from its environment. gh 2.23 refuses when no GitHub host is
-# logged in, so a machine with no token logs one line and boots on. The name and email are not
-# secrets, so they may go in git's arguments, after -- so a leading dash can't pass for an option.
+# boot after the Secret is deleted must write the placeholder back. --replace-all also fixes a key set
+# twice. A git config --global that the user sets as t3 still wins. Then it runs gh auth setup-git as
+# t3, so git asks gh for GitHub credentials. gh gets GH_TOKEN and no other secret, no stdin, and
+# GH_TIMEOUT_S seconds. gh 2.23 refuses when no GitHub host is logged in. Each step that fails logs
+# one line, and the boot goes on. The name and email are not secrets, so they may go in git's
+# arguments, after -- so a leading dash can't pass for an option.
 set_up_github() {
-  git config --system -- user.name "${GIT_USER_NAME:-$GIT_PLACEHOLDER_NAME}"
-  git config --system -- user.email "${GIT_USER_EMAIL:-$GIT_PLACEHOLDER_EMAIL}"
-  (run_as t3 gh auth setup-git) >/dev/null 2>&1 ||
+  git config --system --replace-all -- user.name "${GIT_USER_NAME:-$GIT_PLACEHOLDER_NAME}" >/dev/null 2>&1 ||
+    echo "$(date -u +%FT%TZ) git config --system user.name exited with $?" >>"$LOGS/supervisor.log"
+  git config --system --replace-all -- user.email "${GIT_USER_EMAIL:-$GIT_PLACEHOLDER_EMAIL}" >/dev/null 2>&1 ||
+    echo "$(date -u +%FT%TZ) git config --system user.email exited with $?" >>"$LOGS/supervisor.log"
+  (cd "$T3_HOME" && run_as gh timeout "$GH_TIMEOUT_S" gh auth setup-git) </dev/null >/dev/null 2>&1 ||
     echo "$(date -u +%FT%TZ) gh auth setup-git exited with $?" >>"$LOGS/supervisor.log"
 }
 
@@ -114,7 +125,7 @@ set_up_github
 supervise t3 t3 t3 serve --host 0.0.0.0 --port 3773 &
 # The sh picks the daemon file at each start, so a provisioned daemon replaces the image's one at
 # its next restart. It execs node, so the recorded PID is node's.
-supervise daemon t3+env sh -c 'f="$HOME/.t3modal/daemon.mjs"; [ -e "$f" ] || f=/opt/t3modal/daemon.mjs; exec node "$f"' &
+supervise daemon daemon sh -c 'f="$HOME/.t3modal/daemon.mjs"; [ -e "$f" ] || f=/opt/t3modal/daemon.mjs; exec node "$f"' &
 supervise dockerd root dockerd &
 
 while true; do
