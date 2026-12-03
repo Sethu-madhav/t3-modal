@@ -1,0 +1,992 @@
+/**
+ * Machine runtime: lifecycle orchestration (create, wake, delete), power state tracking,
+ * in-memory-only connect endpoints, and adaptive 60 s / 5 s polling (implementation.md §9).
+ */
+import type {
+  ControllerMachine,
+  DaemonPhase,
+  DaemonProvisioned,
+  DaemonStatus,
+  Endpoint,
+  MachineEndpoints,
+  MachinePower,
+  Size,
+} from "@t3modal/shared";
+import { ConflictError, NotFoundError, redactSecrets, type Cloud } from "../cloud/index.ts";
+import {
+  DaemonError,
+  DaemonRestartingError,
+  DaemonUnauthorizedError,
+  SandboxEndedError,
+  type DaemonClient,
+} from "../daemon/index.ts";
+import { secretKeys, type SecretStore } from "../keychain/index.ts";
+import { DEFAULT_T3_VERSION, type LocalMachineRecord, type StateStore } from "../state/index.ts";
+
+export const SETTLED_POLL_MS = 60_000;
+export const TRANSITION_POLL_MS = 5_000;
+export const DAEMON_POLL_MS = 5_000;
+
+const VALID_SIZES = new Set<Size>(["small", "default", "large"]);
+const MACHINE_NAME_RE = /^[0-9a-z][0-9a-z-]{0,39}$/;
+const T3_VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$/;
+
+const DEFAULT_BOOT_POLL_MS = 2_000;
+const DEFAULT_BOOT_TIMEOUT_MS = 180_000;
+const DEFAULT_STOP_WAIT_POLL_MS = 2_000;
+const DEFAULT_STOP_WAIT_TIMEOUT_MS = 120_000;
+
+export class MachineValidationError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "MachineValidationError";
+    this.code = code;
+  }
+}
+
+export class MachineNotFoundError extends Error {
+  constructor(nameOrId: string) {
+    super(`machine ${nameOrId} not found`);
+    this.name = "MachineNotFoundError";
+  }
+}
+
+export class AgentWorkingError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AgentWorkingError";
+  }
+}
+
+export type MachineDaemonSummary = {
+  phase: DaemonPhase;
+  busy: boolean;
+  workingThreads: number;
+  workingSubagents: number;
+  waitingThreads: number;
+  agentsUnknown: boolean;
+  idleSecs: number;
+  keepAwakeForever: boolean;
+  keepAwakeSecs: number;
+  provisioned: DaemonProvisioned | null;
+};
+
+/** Safe external view of a machine for the local API and CLI. Never contains connect tokens or secrets. */
+export type MachineView = {
+  id: string;
+  name: string;
+  size: Size;
+  t3Version: string;
+  power: MachinePower;
+  port: number;
+  localUrl: string;
+  t3Url: string | null;
+  environmentId: string | null;
+  sandboxId: string | null;
+  startedAt: number | null;
+  stoppedAt: number;
+  imageCount: number;
+  error: string | null;
+  memoryFallbacks: number;
+  daemon: MachineDaemonSummary | null;
+};
+
+export type CreateOptions = {
+  name: string;
+  size?: Size;
+  t3Version?: string;
+  force?: boolean;
+};
+
+export type WakeOptions = {
+  force?: boolean;
+};
+
+export type DeleteOptions = {
+  anyway?: boolean;
+};
+
+export type MachineRuntimeOptions = {
+  cloud: Cloud;
+  daemon: DaemonClient;
+  secrets: SecretStore;
+  stateStore: StateStore;
+  defaultT3Version?: string;
+  clock?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  setTimer?: (fn: () => void, delayMs: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
+  bootPollMs?: number;
+  bootTimeoutMs?: number;
+  stopWaitPollMs?: number;
+  stopWaitTimeoutMs?: number;
+  log?: (line: string) => void;
+};
+
+export function validateMachineName(name: string): void {
+  if (!MACHINE_NAME_RE.test(name)) {
+    throw new MachineValidationError(
+      "invalid_name",
+      `machine name "${name}" must be 1 to 40 lowercase letters, digits and hyphens, not starting with a hyphen`,
+    );
+  }
+}
+
+export function validateMachineSize(size: string): Size {
+  if (!VALID_SIZES.has(size as Size)) {
+    throw new MachineValidationError("unknown_size", `unknown size "${size}", expected small, default or large`);
+  }
+  return size as Size;
+}
+
+export function validateT3Version(version: string): void {
+  if (!T3_VERSION_RE.test(version)) {
+    throw new MachineValidationError("invalid_t3_version", `t3Version "${version}" is not a valid version such as 0.1.10`);
+  }
+}
+
+export class MachineRuntime {
+  private readonly cloud: Cloud;
+  private readonly daemon: DaemonClient;
+  private readonly secrets: SecretStore;
+  private readonly stateStore: StateStore;
+  private readonly defaultT3Version: string;
+  private readonly clock: () => number;
+  private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly setTimer: (fn: () => void, delayMs: number) => unknown;
+  private readonly clearTimer: (handle: unknown) => void;
+  private readonly bootPollMs: number;
+  private readonly bootTimeoutMs: number;
+  private readonly stopWaitPollMs: number;
+  private readonly stopWaitTimeoutMs: number;
+  private readonly log: (line: string) => void;
+
+  /** Connect endpoints stay strictly in memory only (§8.5, ADR 0003). */
+  private readonly endpoints = new Map<string, MachineEndpoints>();
+  private readonly controllerStates = new Map<string, ControllerMachine>();
+  private readonly daemonStatuses = new Map<string, DaemonStatus>();
+  private readonly missingIds = new Set<string>();
+  private readonly activeOps = new Set<string>();
+  private readonly creatingNames = new Set<string>();
+  private readonly deletedIds = new Set<string>();
+  private readonly inflightWakes = new Map<string, { force: boolean; promise: Promise<MachineView> }>();
+
+  private controllerRevision: string | null = null;
+  private polling = false;
+  private controllerTimer: unknown = null;
+  private controllerTimerDelayMs: number | null = null;
+  private daemonTimer: unknown = null;
+  private controllerPollInFlight: Promise<MachineView[]> | null = null;
+  private daemonPollInFlight: Promise<void> | null = null;
+
+  constructor(opts: MachineRuntimeOptions) {
+    this.cloud = opts.cloud;
+    this.daemon = opts.daemon;
+    this.secrets = opts.secrets;
+    this.stateStore = opts.stateStore;
+    this.defaultT3Version = opts.defaultT3Version ?? DEFAULT_T3_VERSION;
+    this.clock = opts.clock ?? (() => Date.now());
+    this.sleepFn = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.setTimer = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+    this.clearTimer = opts.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+    this.bootPollMs = opts.bootPollMs ?? DEFAULT_BOOT_POLL_MS;
+    this.bootTimeoutMs = opts.bootTimeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS;
+    this.stopWaitPollMs = opts.stopWaitPollMs ?? DEFAULT_STOP_WAIT_POLL_MS;
+    this.stopWaitTimeoutMs = opts.stopWaitTimeoutMs ?? DEFAULT_STOP_WAIT_TIMEOUT_MS;
+    this.log = opts.log ?? (() => {});
+  }
+
+  /** Lists all known machines with their derived power states and safe URLs. */
+  list(): MachineView[] {
+    const state = this.stateStore.load();
+    return state.machines.map((record) => this.buildView(record));
+  }
+
+  /** Returns the view for one machine resolved by name or id. */
+  get(nameOrId: string): MachineView {
+    const record = this.resolveRecord(nameOrId);
+    return this.buildView(record);
+  }
+
+  /** Creates a machine, provisions it and takes its first checkpoint (§9.1 minus pairing). */
+  async create(opts: CreateOptions): Promise<MachineView> {
+    validateMachineName(opts.name);
+    const size = validateMachineSize(opts.size ?? "default");
+    const t3Version = opts.t3Version ?? this.defaultT3Version;
+    validateT3Version(t3Version);
+
+    const existing = this.stateStore.load().machines;
+    if (existing.some((m) => m.name === opts.name) || this.creatingNames.has(opts.name)) {
+      throw new MachineValidationError("duplicate_name", `machine "${opts.name}" already exists`);
+    }
+
+    this.creatingNames.add(opts.name);
+    let createdId: string | null = null;
+
+    try {
+      const created = await this.cloud.create({
+        name: opts.name,
+        size,
+        t3Version,
+        force: opts.force,
+      });
+      createdId = created.id;
+      this.deletedIds.delete(created.id);
+
+      // Persist secret and local record immediately so a later failure never orphans a live sandbox.
+      await this.secrets.set(secretKeys.machineSecret(created.id), created.machineSecret);
+      const port = this.stateStore.allocatePort();
+      const record: LocalMachineRecord = {
+        id: created.id,
+        name: opts.name,
+        size,
+        t3Version,
+        port,
+        images: [],
+        createdAt: this.clock(),
+      };
+      this.stateStore.upsertMachine(record);
+      this.missingIds.delete(created.id);
+      this.activeOps.add(created.id);
+      this.rescheduleControllerPoll();
+
+      await this.cloud.waitOp(created.opId);
+      if (this.isDeleted(created.id)) {
+        throw new MachineNotFoundError(created.id);
+      }
+      const machine = await this.cloud.status(created.id);
+      if (this.isDeleted(created.id)) {
+        throw new MachineNotFoundError(created.id);
+      }
+      this.applyControllerMachine(machine);
+      if (machine.power !== "running" || machine.endpoints === null) {
+        throw new Error(`machine ${created.id} is ${machine.power} after create operation finished`);
+      }
+
+      await this.waitForDaemonStatus(created.id, created.machineSecret);
+      await this.waitForT3Environment(created.id, null);
+      if (this.isDeleted(created.id)) {
+        throw new MachineNotFoundError(created.id);
+      }
+
+      const answer = await this.daemon.provision(this.makeDaemonTarget(created.id, created.machineSecret), {
+        t3Version,
+        mintUpstream: true,
+      });
+      if (this.isDeleted(created.id)) {
+        throw new MachineNotFoundError(created.id);
+      }
+      if (answer.upstreamToken !== undefined) {
+        await this.secrets.set(secretKeys.upstreamToken(created.id), answer.upstreamToken);
+      }
+      this.updateLocalEnvironmentId(created.id, answer.environmentId);
+
+      // If /provision upgraded the daemon bundle, retry follow-up /provision across 503 restarting.
+      const revision = await this.getControllerRevision();
+      const initialPostStatus = await this.waitForDaemonStatus(created.id, created.machineSecret);
+      const postStatus = await this.ensureProvisioned(
+        created.id,
+        created.machineSecret,
+        t3Version,
+        revision,
+        initialPostStatus,
+      );
+      if (this.isDeleted(created.id)) {
+        throw new MachineNotFoundError(created.id);
+      }
+      this.daemonStatuses.set(created.id, postStatus);
+
+      // First checkpoint saves the T3 environment id and tokens before any sleep (§9.1 step 5).
+      const cp = await this.cloud.checkpoint(created.id);
+      await this.cloud.waitOp(cp.opId);
+      if (this.isDeleted(created.id)) {
+        throw new MachineNotFoundError(created.id);
+      }
+
+      const finalMachine = await this.cloud.status(created.id);
+      this.applyControllerMachine(finalMachine);
+      return this.get(created.id);
+    } finally {
+      this.creatingNames.delete(opts.name);
+      if (createdId !== null) {
+        this.activeOps.delete(createdId);
+        this.rescheduleControllerPoll();
+      }
+    }
+  }
+
+  /** Wakes a machine, coalescing racing wakes and recovering from a sleep during wake (§9.2). */
+  async wake(nameOrId: string, opts: WakeOptions = {}): Promise<MachineView> {
+    const record = this.resolveRecord(nameOrId);
+    if (this.activeOps.has(record.id)) {
+      throw new ConflictError("busy", `machine ${record.id} is currently starting`);
+    }
+    const force = Boolean(opts.force);
+
+    const inflight = this.inflightWakes.get(record.id);
+    if (inflight !== undefined) {
+      if (!force || inflight.force) {
+        return inflight.promise;
+      }
+      // Caller passed force: true while a non-forced wake is running; retry forced only on budget block.
+      try {
+        return await inflight.promise;
+      } catch (err) {
+        if (err instanceof Error && err.name === "BudgetExceededError") {
+          return this.wake(record.id, { force: true });
+        }
+        throw err;
+      }
+    }
+
+    const promise = this.runWake(record, force).finally(() => {
+      if (this.inflightWakes.get(record.id)?.promise === promise) {
+        this.inflightWakes.delete(record.id);
+      }
+      this.rescheduleControllerPoll();
+    });
+    this.inflightWakes.set(record.id, { force, promise });
+    this.rescheduleControllerPoll();
+    return promise;
+  }
+
+  /** Deletes a machine, refusing while an agent works unless anyway is true (§9.8). */
+  async delete(nameOrId: string, opts: DeleteOptions = {}): Promise<void> {
+    const record = this.resolveRecord(nameOrId);
+    const anyway = Boolean(opts.anyway);
+
+    let remote: ControllerMachine | null = null;
+    try {
+      remote = await this.cloud.status(record.id);
+      this.applyControllerMachine(remote);
+    } catch (err) {
+      if (!(err instanceof NotFoundError)) {
+        throw err;
+      }
+    }
+
+    if (!anyway && remote !== null && (remote.power === "running" || (remote.power === "starting" && remote.endpoints !== null))) {
+      await this.assertSafeToDelete(record.id);
+    }
+
+    try {
+      await this.cloud.delete(record.id);
+    } catch (err) {
+      if (!(err instanceof NotFoundError)) {
+        throw err;
+      }
+    }
+
+    this.deletedIds.add(record.id);
+    await this.secrets.delete(secretKeys.machineSecret(record.id));
+    await this.secrets.delete(secretKeys.upstreamToken(record.id));
+    this.endpoints.delete(record.id);
+    this.controllerStates.delete(record.id);
+    this.daemonStatuses.delete(record.id);
+    this.missingIds.delete(record.id);
+    this.stateStore.deleteMachine(record.id);
+    this.rescheduleControllerPoll();
+  }
+
+  /** Starts the adaptive controller polling loop (60 s / 5 s) and 5 s daemon polling loop (§9.9). */
+  startPolling(): void {
+    if (this.polling) {
+      return;
+    }
+    this.polling = true;
+    this.scheduleControllerPoll();
+    this.scheduleDaemonPoll();
+  }
+
+  /** Stops all polling timers cleanly. */
+  stopPolling(): void {
+    this.polling = false;
+    if (this.controllerTimer !== null) {
+      this.clearTimer(this.controllerTimer);
+      this.controllerTimer = null;
+      this.controllerTimerDelayMs = null;
+    }
+    if (this.daemonTimer !== null) {
+      this.clearTimer(this.daemonTimer);
+      this.daemonTimer = null;
+    }
+  }
+
+  /** Runs one controller poll across all locally known machines and updates adaptive timer cadence. */
+  async pollControllerOnce(): Promise<MachineView[]> {
+    if (this.controllerPollInFlight !== null) {
+      return this.controllerPollInFlight;
+    }
+    const run = (async (): Promise<MachineView[]> => {
+      const localIds = this.stateStore.load().machines.map((m) => m.id);
+      const result = await this.cloud.list(localIds);
+      for (const machine of result.machines) {
+        this.applyControllerMachine(machine);
+      }
+      for (const missingId of result.missingIds) {
+        if (this.isDeleted(missingId)) {
+          continue;
+        }
+        this.missingIds.add(missingId);
+        this.controllerStates.delete(missingId);
+        this.endpoints.delete(missingId);
+        this.daemonStatuses.delete(missingId);
+      }
+      return this.list();
+    })();
+
+    this.controllerPollInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.controllerPollInFlight === run) {
+        this.controllerPollInFlight = null;
+      }
+      this.rescheduleControllerPoll();
+    }
+  }
+
+  /** Polls daemon GET /status for every currently running machine. */
+  async pollDaemonsOnce(): Promise<void> {
+    if (this.daemonPollInFlight !== null) {
+      return this.daemonPollInFlight;
+    }
+    const run = (async (): Promise<void> => {
+      const state = this.stateStore.load();
+      let needsControllerRefresh = false;
+
+      for (const record of state.machines) {
+        if (this.isDeleted(record.id)) {
+          continue;
+        }
+        const remote = this.controllerStates.get(record.id);
+        const ep = this.endpoints.get(record.id);
+        if (remote === undefined || remote.power !== "running" || ep === undefined) {
+          continue;
+        }
+        const machineSecret = await this.secrets.get(secretKeys.machineSecret(record.id));
+        if (machineSecret === null || this.isDeleted(record.id)) {
+          continue;
+        }
+        try {
+          const st = await this.daemon.status(this.makeDaemonTarget(record.id, machineSecret));
+          if (!this.isDeleted(record.id)) {
+            this.daemonStatuses.set(record.id, st);
+          }
+        } catch (err) {
+          if (err instanceof SandboxEndedError) {
+            this.endpoints.delete(record.id);
+            this.daemonStatuses.delete(record.id);
+            needsControllerRefresh = true;
+          } else {
+            const msg = redactSecrets(err instanceof Error ? err.message : String(err), [machineSecret, ep.daemon.token]);
+            this.log(`daemon poll failed for ${record.id}: ${msg}`);
+          }
+        }
+      }
+
+      if (needsControllerRefresh) {
+        await this.pollControllerOnce();
+      } else {
+        this.rescheduleControllerPoll();
+      }
+    })();
+
+    this.daemonPollInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.daemonPollInFlight === run) {
+        this.daemonPollInFlight = null;
+      }
+    }
+  }
+
+  /** Computes the controller poll interval: 5 s while any machine changes state, else 60 s (§9.9). */
+  controllerPollIntervalMs(): number {
+    if (this.activeOps.size > 0 || this.inflightWakes.size > 0) {
+      return TRANSITION_POLL_MS;
+    }
+    for (const remote of this.controllerStates.values()) {
+      if (remote.power === "starting" || remote.power === "stopping") {
+        return TRANSITION_POLL_MS;
+      }
+    }
+    for (const d of this.daemonStatuses.values()) {
+      if (d.phase === "draining" || d.phase === "quiescing" || d.phase === "stopping") {
+        return TRANSITION_POLL_MS;
+      }
+    }
+    return SETTLED_POLL_MS;
+  }
+
+  private async runWake(record: LocalMachineRecord, force: boolean): Promise<MachineView> {
+    const machineSecret = await this.secrets.get(secretKeys.machineSecret(record.id));
+    if (machineSecret === null) {
+      throw new Error(`machine secret for ${record.id} is missing from Keychain`);
+    }
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (this.isDeleted(record.id)) {
+        throw new MachineNotFoundError(record.id);
+      }
+      const machine = await this.startOrAdoptMachine(record.id, force);
+      if (this.isDeleted(record.id)) {
+        throw new MachineNotFoundError(record.id);
+      }
+      this.applyControllerMachine(machine);
+
+      if (machine.power !== "running" || machine.endpoints === null) {
+        if (attempt === 0 && (machine.power === "stopping" || machine.power === "stopped")) {
+          if (machine.power === "stopping") {
+            await this.waitUntilNotStopping(record.id);
+          }
+          continue;
+        }
+        throw new Error(`machine ${record.id} is ${machine.power} after wake`);
+      }
+
+      try {
+        const env = await this.waitForT3Environment(record.id, record.environmentId ?? null);
+        if (this.isDeleted(record.id)) {
+          throw new MachineNotFoundError(record.id);
+        }
+        if (record.environmentId === undefined) {
+          record = this.updateLocalEnvironmentId(record.id, env.environmentId);
+        }
+
+        const revision = await this.getControllerRevision();
+        const initialStatus = await this.waitForDaemonStatus(record.id, machineSecret);
+        await this.ensureProvisioned(record.id, machineSecret, record.t3Version, revision, initialStatus);
+        if (this.isDeleted(record.id)) {
+          throw new MachineNotFoundError(record.id);
+        }
+
+        const activeStatus = await this.daemon.activity(this.makeDaemonTarget(record.id, machineSecret));
+        if (this.isDeleted(record.id)) {
+          throw new MachineNotFoundError(record.id);
+        }
+        this.daemonStatuses.set(record.id, activeStatus);
+        return this.get(record.id);
+      } catch (err) {
+        if (err instanceof SandboxEndedError && attempt === 0) {
+          this.endpoints.delete(record.id);
+          this.daemonStatuses.delete(record.id);
+          await this.waitUntilNotStopping(record.id);
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw new Error(`machine ${record.id} could not stay running after wake`);
+  }
+
+  private async ensureProvisioned(
+    machineId: string,
+    machineSecret: string,
+    t3Version: string,
+    revision: string | null,
+    initialStatus: DaemonStatus,
+  ): Promise<DaemonStatus> {
+    let status = initialStatus;
+    const startedAt = this.clock();
+
+    while (needsProvision(status.provisioned, t3Version, revision)) {
+      if (this.isDeleted(machineId)) {
+        throw new MachineNotFoundError(machineId);
+      }
+      try {
+        await this.daemon.provision(this.makeDaemonTarget(machineId, machineSecret), {
+          t3Version,
+          mintUpstream: false,
+        });
+      } catch (err) {
+        const isPermanentDaemon4xx =
+          err instanceof DaemonError && !(err instanceof DaemonRestartingError) && err.status >= 400 && err.status < 500;
+        if (err instanceof SandboxEndedError || err instanceof DaemonUnauthorizedError || isPermanentDaemon4xx) {
+          throw err;
+        }
+        const elapsed = this.clock() - startedAt;
+        if (elapsed >= this.bootTimeoutMs) {
+          throw err;
+        }
+        await this.sleepFn(Math.min(this.bootPollMs, this.bootTimeoutMs - elapsed));
+        status = await this.waitForDaemonStatus(machineId, machineSecret);
+        continue;
+      }
+
+      status = await this.waitForDaemonStatus(machineId, machineSecret);
+      if (!needsProvision(status.provisioned, t3Version, revision)) {
+        return status;
+      }
+      const elapsed = this.clock() - startedAt;
+      if (elapsed >= this.bootTimeoutMs) {
+        return status;
+      }
+      await this.sleepFn(Math.min(this.bootPollMs, this.bootTimeoutMs - elapsed));
+    }
+
+    return status;
+  }
+
+  private async startOrAdoptMachine(machineId: string, force: boolean): Promise<ControllerMachine> {
+    for (let tries = 0; tries < 2; tries += 1) {
+      let wakeRes;
+      try {
+        wakeRes = await this.cloud.wake(machineId, { force });
+      } catch (err) {
+        if (err instanceof ConflictError && err.code === "busy" && tries === 0) {
+          const settled = await this.waitUntilNotStopping(machineId);
+          if (settled.power === "running") {
+            return settled;
+          }
+          continue;
+        }
+        throw err;
+      }
+
+      if (wakeRes.status === "running") {
+        return wakeRes.machine;
+      }
+      await this.cloud.waitOp(wakeRes.opId);
+      return this.cloud.status(machineId);
+    }
+    throw new Error(`machine ${machineId} remained busy while waking`);
+  }
+
+  private async waitUntilNotStopping(machineId: string): Promise<ControllerMachine> {
+    const startedAt = this.clock();
+    for (;;) {
+      const m = await this.cloud.status(machineId);
+      this.applyControllerMachine(m);
+      if (m.power !== "stopping") {
+        return m;
+      }
+      const elapsed = this.clock() - startedAt;
+      if (elapsed >= this.stopWaitTimeoutMs) {
+        throw new Error(`machine ${machineId} stayed stopping for more than ${this.stopWaitTimeoutMs} ms`);
+      }
+      await this.sleepFn(Math.min(this.stopWaitPollMs, this.stopWaitTimeoutMs - elapsed));
+    }
+  }
+
+  private async waitForDaemonStatus(machineId: string, machineSecret: string): Promise<DaemonStatus> {
+    const startedAt = this.clock();
+    for (;;) {
+      try {
+        return await this.daemon.status(this.makeDaemonTarget(machineId, machineSecret));
+      } catch (err) {
+        if (err instanceof SandboxEndedError || err instanceof DaemonUnauthorizedError) {
+          throw err;
+        }
+        const elapsed = this.clock() - startedAt;
+        if (elapsed >= this.bootTimeoutMs) {
+          throw err;
+        }
+        await this.sleepFn(Math.min(this.bootPollMs, this.bootTimeoutMs - elapsed));
+      }
+    }
+  }
+
+  private async waitForT3Environment(machineId: string, expectedEnvId: string | null): Promise<{ environmentId: string }> {
+    const startedAt = this.clock();
+    for (;;) {
+      try {
+        const env = await this.daemon.t3Environment(this.makeT3Target(machineId));
+        if (expectedEnvId === null || env.environmentId === expectedEnvId) {
+          return env;
+        }
+      } catch (err) {
+        if (err instanceof SandboxEndedError) {
+          throw err;
+        }
+        if (err instanceof DaemonRestartingError) {
+          // Transient while T3/daemon restarts; keep waiting until bootTimeoutMs.
+        }
+      }
+      const elapsed = this.clock() - startedAt;
+      if (elapsed >= this.bootTimeoutMs) {
+        throw new Error(`T3 environment for machine ${machineId} did not become ready within ${this.bootTimeoutMs} ms`);
+      }
+      await this.sleepFn(Math.min(this.bootPollMs, this.bootTimeoutMs - elapsed));
+    }
+  }
+
+  private async assertSafeToDelete(machineId: string): Promise<void> {
+    const machineSecret = await this.secrets.get(secretKeys.machineSecret(machineId));
+    const ep = this.endpoints.get(machineId);
+    if (machineSecret === null || ep === undefined) {
+      throw new AgentWorkingError(
+        `cannot verify whether an agent is working on machine ${machineId}; pass --anyway to delete it`,
+      );
+    }
+    let st: DaemonStatus;
+    try {
+      st = await this.daemon.status(this.makeDaemonTarget(machineId, machineSecret));
+    } catch (err) {
+      if (err instanceof SandboxEndedError) {
+        return;
+      }
+      throw new AgentWorkingError(
+        `cannot reach daemon on machine ${machineId} to confirm no agent is working; pass --anyway to delete it`,
+      );
+    }
+    if (st.workingThreads > 0 || st.workingSubagents > 0 || st.agentsUnknown) {
+      throw new AgentWorkingError(
+        `an agent is still working on machine ${machineId}; wait for it to finish or pass --anyway`,
+      );
+    }
+  }
+
+  private makeDaemonTarget(machineId: string, machineSecret: string) {
+    const ep = this.endpoints.get(machineId);
+    if (ep === undefined) {
+      throw new Error(`no in-memory daemon endpoint for machine ${machineId}`);
+    }
+    return {
+      endpoint: ep.daemon,
+      machineSecret,
+      onTokenExpired: async (): Promise<Endpoint> => {
+        const refreshed = await this.cloud.endpoints(machineId);
+        this.applyControllerMachine(refreshed);
+        if (refreshed.endpoints === null) {
+          throw new SandboxEndedError("machine has no connect endpoints after refresh");
+        }
+        return refreshed.endpoints.daemon;
+      },
+    };
+  }
+
+  private makeT3Target(machineId: string) {
+    const ep = this.endpoints.get(machineId);
+    if (ep === undefined) {
+      throw new Error(`no in-memory T3 endpoint for machine ${machineId}`);
+    }
+    return {
+      endpoint: ep.t3,
+      onTokenExpired: async (): Promise<Endpoint> => {
+        const refreshed = await this.cloud.endpoints(machineId);
+        this.applyControllerMachine(refreshed);
+        if (refreshed.endpoints === null) {
+          throw new SandboxEndedError("machine has no connect endpoints after refresh");
+        }
+        return refreshed.endpoints.t3;
+      },
+    };
+  }
+
+  private async getControllerRevision(): Promise<string | null> {
+    if (this.controllerRevision !== null) {
+      return this.controllerRevision;
+    }
+    try {
+      const info = await this.cloud.version();
+      this.controllerRevision = info.revision;
+      return this.controllerRevision;
+    } catch {
+      return null;
+    }
+  }
+
+  private isDeleted(machineId: string): boolean {
+    if (this.deletedIds.has(machineId)) {
+      return true;
+    }
+    return !this.stateStore.load().machines.some((m) => m.id === machineId);
+  }
+
+  private updateLocalEnvironmentId(machineId: string, environmentId: string): LocalMachineRecord {
+    if (this.deletedIds.has(machineId)) {
+      throw new MachineNotFoundError(machineId);
+    }
+    const fresh = this.stateStore.load().machines.find((m) => m.id === machineId);
+    if (fresh === undefined) {
+      throw new MachineNotFoundError(machineId);
+    }
+    const updated: LocalMachineRecord = { ...fresh, environmentId };
+    this.stateStore.upsertMachine(updated);
+    return updated;
+  }
+
+  private applyControllerMachine(machine: ControllerMachine): void {
+    if (this.isDeleted(machine.id)) {
+      return;
+    }
+    this.missingIds.delete(machine.id);
+    this.controllerStates.set(machine.id, machine);
+    if (machine.power === "running" && machine.endpoints !== null) {
+      this.endpoints.set(machine.id, machine.endpoints);
+    } else if (machine.power !== "running") {
+      this.endpoints.delete(machine.id);
+      this.daemonStatuses.delete(machine.id);
+    }
+
+    const state = this.stateStore.load();
+    const local = state.machines.find((m) => m.id === machine.id);
+    if (local !== undefined) {
+      const imagesChanged = JSON.stringify(local.images) !== JSON.stringify(machine.images);
+      const sizeChanged = local.size !== machine.size;
+      const nameChanged = local.name !== machine.name;
+      if (imagesChanged || sizeChanged || nameChanged) {
+        this.stateStore.upsertMachine({
+          ...local,
+          name: machine.name,
+          size: machine.size,
+          images: machine.images,
+        });
+      }
+    }
+  }
+
+  private resolveRecord(nameOrId: string): LocalMachineRecord {
+    const state = this.stateStore.load();
+    const found = state.machines.find((m) => m.id === nameOrId || m.name === nameOrId);
+    if (found === undefined) {
+      throw new MachineNotFoundError(nameOrId);
+    }
+    return found;
+  }
+
+  private buildView(record: LocalMachineRecord): MachineView {
+    const remote = this.controllerStates.get(record.id);
+    const daemonStatus = this.daemonStatuses.get(record.id);
+    const ep = this.endpoints.get(record.id);
+    const power = this.derivePower(record.id, remote, daemonStatus);
+    const isAwake = power === "running" || power === "standby";
+
+    return {
+      id: record.id,
+      name: record.name,
+      size: remote?.size ?? record.size,
+      t3Version: record.t3Version,
+      power,
+      port: record.port,
+      localUrl: `http://127.0.0.1:${record.port}`,
+      t3Url: isAwake && ep !== undefined ? stripConnectUrl(ep.t3.url) : null,
+      environmentId: record.environmentId ?? null,
+      sandboxId: remote?.sandboxId ?? null,
+      startedAt: daemonStatus?.startedAt ?? remote?.startedAt ?? null,
+      stoppedAt: remote?.stoppedAt ?? 0,
+      imageCount: remote?.images.length ?? record.images.length,
+      error: remote?.error ?? null,
+      memoryFallbacks: remote?.memoryFallbacks ?? 0,
+      daemon:
+        daemonStatus === undefined
+          ? null
+          : {
+              phase: daemonStatus.phase,
+              busy: daemonStatus.busy,
+              workingThreads: daemonStatus.workingThreads,
+              workingSubagents: daemonStatus.workingSubagents,
+              waitingThreads: daemonStatus.waitingThreads,
+              agentsUnknown: daemonStatus.agentsUnknown,
+              idleSecs: daemonStatus.idleSecs,
+              keepAwakeForever: daemonStatus.keepAwakeForever,
+              keepAwakeSecs: daemonStatus.keepAwakeSecs,
+              provisioned: daemonStatus.provisioned,
+            },
+    };
+  }
+
+  private derivePower(
+    machineId: string,
+    remote: ControllerMachine | undefined,
+    daemonStatus: DaemonStatus | undefined,
+  ): MachinePower {
+    if (this.missingIds.has(machineId)) {
+      return "missing";
+    }
+    if (remote === undefined) {
+      return this.activeOps.has(machineId) || this.inflightWakes.has(machineId) ? "starting" : "unknown";
+    }
+    if (remote.power !== "running") {
+      return remote.power;
+    }
+    if (daemonStatus?.phase === "standby") {
+      return "standby";
+    }
+    if (daemonStatus?.phase === "stopping") {
+      return "stopping";
+    }
+    return "running";
+  }
+
+  private rescheduleControllerPoll(): void {
+    if (!this.polling || this.controllerPollInFlight !== null) {
+      return;
+    }
+    const desired = this.controllerPollIntervalMs();
+    if (this.controllerTimer !== null && this.controllerTimerDelayMs === desired) {
+      return;
+    }
+    this.scheduleControllerPoll(desired);
+  }
+
+  private scheduleControllerPoll(delayMs = this.controllerPollIntervalMs()): void {
+    if (this.controllerTimer !== null) {
+      this.clearTimer(this.controllerTimer);
+      this.controllerTimer = null;
+      this.controllerTimerDelayMs = null;
+    }
+    if (!this.polling) {
+      return;
+    }
+    this.controllerTimerDelayMs = delayMs;
+    this.controllerTimer = this.setTimer(() => {
+      this.controllerTimer = null;
+      this.controllerTimerDelayMs = null;
+      void this.pollControllerOnce().catch((err) => {
+        this.log(`controller poll failed: ${err instanceof Error ? err.message : String(err)}`);
+        this.rescheduleControllerPoll();
+      });
+    }, delayMs);
+  }
+
+  private scheduleDaemonPoll(): void {
+    if (this.daemonTimer !== null) {
+      this.clearTimer(this.daemonTimer);
+      this.daemonTimer = null;
+    }
+    if (!this.polling) {
+      return;
+    }
+    this.daemonTimer = this.setTimer(() => {
+      this.daemonTimer = null;
+      void this.pollDaemonsOnce()
+        .catch((err) => {
+          this.log(`daemon poll loop error: ${err instanceof Error ? err.message : String(err)}`);
+        })
+        .finally(() => {
+          this.scheduleDaemonPoll();
+        });
+    }, DAEMON_POLL_MS);
+  }
+}
+
+function needsProvision(
+  provisioned: DaemonProvisioned | null,
+  desiredT3Version: string,
+  controllerRevision: string | null,
+): boolean {
+  if (provisioned === null) {
+    return true;
+  }
+  if (provisioned.t3Version !== desiredT3Version) {
+    return true;
+  }
+  if (controllerRevision !== null && provisioned.revision !== controllerRevision) {
+    return true;
+  }
+  return false;
+}
+
+/** Strips any query parameters and hash from a Modal connect URL so no token is ever exposed. */
+export function stripConnectUrl(rawUrl: string): string {
+  const url = new URL(rawUrl.trim());
+  url.search = "";
+  url.hash = "";
+  return url.toString().replace(/\/+$/, "");
+}

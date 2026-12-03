@@ -1,0 +1,283 @@
+/**
+ * Local HTTP API bound strictly to 127.0.0.1, authenticated by ~/.t3modal/api-token
+ * and rejecting any request with a browser Origin header (implementation.md §8.2, §15.1).
+ */
+import { createHash, timingSafeEqual } from "node:crypto";
+import type { Size } from "@t3modal/shared";
+import {
+  BadGatewayError,
+  BudgetExceededError,
+  ConflictError,
+  NotFoundError,
+  StateLockedError,
+  UnauthorizedError,
+  ValidationError,
+  redactSecrets,
+} from "../cloud/index.ts";
+import {
+  AgentWorkingError,
+  MachineNotFoundError,
+  MachineValidationError,
+  type MachineRuntime,
+} from "../machines/index.ts";
+
+export const MAX_LOCAL_API_BODY_BYTES = 64 * 1024;
+
+export type LocalApiOptions = {
+  runtime: MachineRuntime;
+  apiToken: string;
+  port: number;
+};
+
+export type LocalApiServer = {
+  readonly hostname: string;
+  readonly port: number;
+  stop(): void;
+};
+
+class BodyTooLargeError extends Error {
+  constructor() {
+    super(`request body exceeds ${MAX_LOCAL_API_BODY_BYTES} bytes`);
+    this.name = "BodyTooLargeError";
+  }
+}
+
+class BadRequestError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BadRequestError";
+  }
+}
+
+export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
+  if (opts.apiToken.trim() === "") {
+    throw new Error("local API token must not be empty");
+  }
+  const expectedDigest = sha256(`Bearer ${opts.apiToken}`);
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: opts.port,
+    // Create and wake can take several minutes on a cold image build, so disable Bun's idle timeout.
+    idleTimeout: 0,
+    async fetch(req): Promise<Response> {
+      if (req.headers.has("origin")) {
+        return jsonResponse(403, { error: "forbidden_origin" });
+      }
+      const actualDigest = sha256(req.headers.get("authorization") ?? "");
+      if (!timingSafeEqual(actualDigest, expectedDigest)) {
+        return jsonResponse(401, { error: "unauthorized" });
+      }
+
+      const url = new URL(req.url);
+      const pathname = url.pathname;
+      const method = req.method;
+
+      try {
+        if (method === "GET" && pathname === "/health") {
+          return jsonResponse(200, { ok: true });
+        }
+
+        if (method === "GET" && pathname === "/machines") {
+          if (url.searchParams.get("refresh") === "1") {
+            await opts.runtime.pollControllerOnce();
+            await opts.runtime.pollDaemonsOnce();
+          }
+          return jsonResponse(200, { machines: opts.runtime.list() });
+        }
+
+        if (method === "POST" && pathname === "/machines") {
+          const body = await readJsonObject(req, true);
+          if (typeof body.name !== "string") {
+            throw new BadRequestError("name must be a string");
+          }
+          if (body.size !== undefined && typeof body.size !== "string") {
+            throw new BadRequestError("size must be a string");
+          }
+          if (body.t3Version !== undefined && typeof body.t3Version !== "string") {
+            throw new BadRequestError("t3Version must be a string");
+          }
+          if (body.force !== undefined && typeof body.force !== "boolean") {
+            throw new BadRequestError("force must be a boolean");
+          }
+          const created = await opts.runtime.create({
+            name: body.name,
+            size: body.size as Size | undefined,
+            t3Version: body.t3Version,
+            force: body.force,
+          });
+          return jsonResponse(201, created);
+        }
+
+        const wakeMatch = /^\/machines\/([^/]+)\/wake$/.exec(pathname);
+        if (method === "POST" && wakeMatch !== null) {
+          const nameOrId = decodeSegment(wakeMatch[1]!);
+          const body = await readJsonObject(req, false);
+          if (body.force !== undefined && typeof body.force !== "boolean") {
+            throw new BadRequestError("force must be a boolean");
+          }
+          const woken = await opts.runtime.wake(nameOrId, { force: body.force });
+          return jsonResponse(200, woken);
+        }
+
+        const machineMatch = /^\/machines\/([^/]+)$/.exec(pathname);
+        if (machineMatch !== null) {
+          const nameOrId = decodeSegment(machineMatch[1]!);
+          if (method === "GET") {
+            if (url.searchParams.get("refresh") === "1") {
+              await opts.runtime.pollControllerOnce();
+              await opts.runtime.pollDaemonsOnce();
+            }
+            return jsonResponse(200, opts.runtime.get(nameOrId));
+          }
+          if (method === "DELETE") {
+            const body = await readJsonObject(req, false);
+            if (body.anyway !== undefined && typeof body.anyway !== "boolean") {
+              throw new BadRequestError("anyway must be a boolean");
+            }
+            const queryAnyway = url.searchParams.get("anyway");
+            const anyway =
+              body.anyway === true || queryAnyway === "true" || queryAnyway === "1";
+            await opts.runtime.delete(nameOrId, { anyway });
+            return jsonResponse(200, { deleted: true });
+          }
+        }
+
+        return jsonResponse(404, { error: "not_found" });
+      } catch (err) {
+        return errorResponse(err, opts.apiToken);
+      }
+    },
+  });
+
+  return {
+    hostname: "127.0.0.1",
+    port: server.port ?? opts.port,
+    stop(): void {
+      server.stop(true);
+    },
+  };
+}
+
+function sha256(text: string): Buffer {
+  return createHash("sha256").update(text).digest();
+}
+
+function decodeSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new BadRequestError("invalid URL encoding");
+  }
+}
+
+async function readJsonObject(req: Request, required: boolean): Promise<Record<string, unknown>> {
+  const lengthHeader = req.headers.get("content-length");
+  if (lengthHeader !== null) {
+    const declared = Number(lengthHeader);
+    if (Number.isFinite(declared) && declared > MAX_LOCAL_API_BODY_BYTES) {
+      await req.body?.cancel().catch(() => {});
+      throw new BodyTooLargeError();
+    }
+  }
+
+  if (req.body === null) {
+    if (required) {
+      throw new BadRequestError("request body is required");
+    }
+    return {};
+  }
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      total += value.byteLength;
+      if (total > MAX_LOCAL_API_BODY_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new BodyTooLargeError();
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  if (text === "") {
+    if (required) {
+      throw new BadRequestError("request body is required");
+    }
+    return {};
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new BadRequestError("request body is not valid JSON");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new BadRequestError("request body must be a JSON object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function errorResponse(err: unknown, apiToken: string): Response {
+  if (err instanceof BodyTooLargeError) {
+    return jsonResponse(400, { error: "body_too_large", message: err.message }, { Connection: "close" });
+  }
+  if (err instanceof BadRequestError) {
+    return jsonResponse(400, { error: "bad_request", message: err.message });
+  }
+  if (err instanceof MachineValidationError || err instanceof ValidationError) {
+    return jsonResponse(400, { error: err.code, message: redactSecrets(err.message, [apiToken]) });
+  }
+  if (err instanceof BudgetExceededError) {
+    return jsonResponse(402, {
+      error: "budget_exceeded",
+      message: redactSecrets(err.message, [apiToken]),
+      spentUsd: err.spentUsd,
+      monthlyUsd: err.monthlyUsd,
+    });
+  }
+  if (err instanceof MachineNotFoundError || err instanceof NotFoundError) {
+    return jsonResponse(404, { error: "not_found", message: redactSecrets(err.message, [apiToken]) });
+  }
+  if (err instanceof AgentWorkingError) {
+    return jsonResponse(409, { error: "agent_working", message: redactSecrets(err.message, [apiToken]) });
+  }
+  if (err instanceof ConflictError) {
+    return jsonResponse(409, { error: err.code, message: redactSecrets(err.message, [apiToken]) });
+  }
+  if (err instanceof UnauthorizedError) {
+    return jsonResponse(502, {
+      error: "controller_unauthorized",
+      message: redactSecrets(err.message, [apiToken]),
+    });
+  }
+  if (err instanceof BadGatewayError) {
+    return jsonResponse(502, { error: err.code, message: redactSecrets(err.message, [apiToken]) });
+  }
+  if (err instanceof StateLockedError) {
+    return jsonResponse(
+      503,
+      { error: "state_locked", message: redactSecrets(err.message, [apiToken]) },
+      { "Retry-After": String(err.retryAfterSecs) },
+    );
+  }
+  const message = redactSecrets(err instanceof Error ? err.message : String(err), [apiToken]);
+  return jsonResponse(500, { error: "internal_error", message });
+}
+
+function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", ...headers },
+  });
+}

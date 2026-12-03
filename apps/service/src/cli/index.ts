@@ -1,0 +1,417 @@
+/**
+ * CLI frontend for the unified `t3modal` binary (implementation.md §8.2).
+ * Talks to the local service on 127.0.0.1 with the bearer token from ~/.t3modal/api-token.
+ */
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { redactSecrets } from "../cloud/index.ts";
+import {
+  LaunchdManager,
+  defaultPlistPath,
+  type LaunchctlRunner,
+} from "../launchd/index.ts";
+import type { MachineView } from "../machines/index.ts";
+import { resolveCliApiPort, resolveStateDir, runServiceUntilSignal } from "../service.ts";
+import { readApiToken } from "../state/index.ts";
+
+const SANDBOX_LIMIT_MS = 24 * 3600_000;
+
+export type CliIo = {
+  stdout: (text: string) => void;
+  stderr: (text: string) => void;
+};
+
+export type CliOptions = {
+  env?: Record<string, string | undefined>;
+  io?: CliIo;
+  clock?: () => number;
+  launchctlRunner?: LaunchctlRunner;
+  runService?: () => Promise<void>;
+};
+
+const USAGE = `Usage: t3modal <command> [options]
+
+Commands:
+  t3modal create <name> [--size small|default|large] [--t3-version <ver>] [--force]
+  t3modal list
+  t3modal status [name]
+  t3modal wake <name> [--force]
+  t3modal delete <name> [--anyway]
+  t3modal service [install|uninstall]
+`;
+
+class CliUsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CliUsageError";
+  }
+}
+
+class LocalApiClientError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details: Record<string, unknown>;
+
+  constructor(status: number, code: string, message: string, details: Record<string, unknown> = {}) {
+    super(message);
+    this.name = "LocalApiClientError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export async function runCli(argv: readonly string[], opts: CliOptions = {}): Promise<number> {
+  const env = opts.env ?? process.env;
+  const io: CliIo = opts.io ?? {
+    stdout: (text) => process.stdout.write(text),
+    stderr: (text) => process.stderr.write(text),
+  };
+  const clock = opts.clock ?? (() => Date.now());
+  const command = argv[0];
+
+  if (command === undefined || command === "--help" || command === "-h" || command === "help") {
+    io.stdout(USAGE);
+    return 0;
+  }
+
+  try {
+    if (command === "service") {
+      return await handleServiceCommand(argv.slice(1), env, io, opts);
+    }
+
+    const parsedCommand = parseApiCommand(command, argv.slice(1));
+    const stateDir = resolveStateDir(env);
+    const apiPort = resolveCliApiPort(stateDir, env);
+    const apiToken = readApiToken(stateDir);
+    const client = createLocalApiClient(`http://127.0.0.1:${apiPort}`, apiToken);
+
+    if (parsedCommand.kind === "create") {
+      io.stdout("Preparing image\n");
+      const created = await client.request<MachineView>("POST", "/machines", parsedCommand.body);
+      io.stdout(formatMachineDetail(created, clock()));
+      return 0;
+    }
+
+    if (parsedCommand.kind === "list") {
+      const res = await client.request<{ machines: MachineView[] }>("GET", "/machines?refresh=1");
+      io.stdout(formatMachineList(res.machines, clock()));
+      return 0;
+    }
+
+    if (parsedCommand.kind === "status") {
+      if (parsedCommand.target === undefined) {
+        const res = await client.request<{ machines: MachineView[] }>("GET", "/machines?refresh=1");
+        io.stdout(formatMachineList(res.machines, clock()));
+        return 0;
+      }
+      const machine = await client.request<MachineView>(
+        "GET",
+        `/machines/${encodeURIComponent(parsedCommand.target)}?refresh=1`,
+      );
+      io.stdout(formatMachineDetail(machine, clock()));
+      return 0;
+    }
+
+    if (parsedCommand.kind === "wake") {
+      const woken = await client.request<MachineView>(
+        "POST",
+        `/machines/${encodeURIComponent(parsedCommand.name)}/wake`,
+        { force: parsedCommand.force },
+      );
+      io.stdout(formatMachineDetail(woken, clock()));
+      return 0;
+    }
+
+    const query = parsedCommand.anyway ? "?anyway=true" : "";
+    await client.request<{ deleted: boolean }>(
+      "DELETE",
+      `/machines/${encodeURIComponent(parsedCommand.name)}${query}`,
+    );
+    io.stdout(`Deleted ${parsedCommand.name}.\n`);
+    return 0;
+  } catch (err) {
+    io.stderr(`${formatCliError(err)}\n`);
+    return 1;
+  }
+}
+
+type ParsedApiCommand =
+  | { kind: "create"; body: { name: string; size?: string; t3Version?: string; force?: boolean } }
+  | { kind: "list" }
+  | { kind: "status"; target?: string }
+  | { kind: "wake"; name: string; force: boolean }
+  | { kind: "delete"; name: string; anyway: boolean };
+
+function parseApiCommand(command: string, args: readonly string[]): ParsedApiCommand {
+  if (command === "create") {
+    return { kind: "create", body: parseCreateArgs(args) };
+  }
+  if (command === "list") {
+    if (args.length > 0) {
+      throw new CliUsageError(`Unexpected argument "${args[0]}" for list`);
+    }
+    return { kind: "list" };
+  }
+  if (command === "status") {
+    if (args.length > 1) {
+      throw new CliUsageError(`Unexpected argument "${args[1]}" for status`);
+    }
+    const target = args[0];
+    if (target !== undefined && target.startsWith("-")) {
+      throw new CliUsageError(`Unknown option "${target}" for status`);
+    }
+    return { kind: "status", target };
+  }
+  if (command === "wake") {
+    return { kind: "wake", ...parseWakeArgs(args) };
+  }
+  if (command === "delete") {
+    return { kind: "delete", ...parseDeleteArgs(args) };
+  }
+  throw new CliUsageError(`Unknown command "${command}". Run "t3modal --help" for usage.`);
+}
+
+async function handleServiceCommand(
+  args: readonly string[],
+  env: Record<string, string | undefined>,
+  io: CliIo,
+  opts: CliOptions,
+): Promise<number> {
+  const sub = args[0];
+  if (sub === undefined) {
+    if (opts.runService) {
+      await opts.runService();
+    } else {
+      await runServiceUntilSignal({ env });
+    }
+    return 0;
+  }
+  if (args.length > 1) {
+    throw new CliUsageError(`Unexpected argument "${args[1]}" for service ${sub}`);
+  }
+  if (sub !== "install" && sub !== "uninstall") {
+    throw new CliUsageError(`Unknown service subcommand "${sub}". Expected install or uninstall.`);
+  }
+
+  const stateDir = resolveStateDir(env);
+  const plistPath = env.T3MODAL_PLIST_PATH?.trim() || defaultPlistPath(homedir());
+  const binaryPath = env.T3MODAL_BINARY_PATH?.trim() || process.execPath;
+  const manager = new LaunchdManager({
+    plistPath,
+    binaryPath,
+    logDir: join(stateDir, "logs"),
+    run: opts.launchctlRunner,
+  });
+
+  if (sub === "install") {
+    await manager.install();
+    io.stdout(`Installed launchd service at ${plistPath}\n`);
+    return 0;
+  }
+
+  await manager.uninstall();
+  io.stdout(`Uninstalled launchd service at ${plistPath}\n`);
+  return 0;
+}
+
+function parseCreateArgs(args: readonly string[]): {
+  name: string;
+  size?: string;
+  t3Version?: string;
+  force?: boolean;
+} {
+  let name: string | null = null;
+  let size: string | undefined;
+  let t3Version: string | undefined;
+  let force: boolean | undefined;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "--size") {
+      const value = args[i + 1];
+      if (value === undefined || value.startsWith("-")) {
+        throw new CliUsageError("--size requires a value (small, default, or large)");
+      }
+      size = value;
+      i += 1;
+    } else if (arg === "--t3-version") {
+      const value = args[i + 1];
+      if (value === undefined || value.startsWith("-")) {
+        throw new CliUsageError("--t3-version requires a version string");
+      }
+      t3Version = value;
+      i += 1;
+    } else if (arg === "--force") {
+      force = true;
+    } else if (arg.startsWith("-")) {
+      throw new CliUsageError(`Unknown option "${arg}" for create`);
+    } else if (name === null) {
+      name = arg;
+    } else {
+      throw new CliUsageError(`Unexpected argument "${arg}" for create`);
+    }
+  }
+
+  if (name === null) {
+    throw new CliUsageError("create requires a machine name: t3modal create <name>");
+  }
+  return {
+    name,
+    ...(size !== undefined ? { size } : {}),
+    ...(t3Version !== undefined ? { t3Version } : {}),
+    ...(force !== undefined ? { force } : {}),
+  };
+}
+
+function parseWakeArgs(args: readonly string[]): { name: string; force: boolean } {
+  let name: string | null = null;
+  let force = false;
+
+  for (const arg of args) {
+    if (arg === "--force") {
+      force = true;
+    } else if (arg.startsWith("-")) {
+      throw new CliUsageError(`Unknown option "${arg}" for wake`);
+    } else if (name === null) {
+      name = arg;
+    } else {
+      throw new CliUsageError(`Unexpected argument "${arg}" for wake`);
+    }
+  }
+  if (name === null) {
+    throw new CliUsageError("wake requires a machine name: t3modal wake <name> [--force]");
+  }
+  return { name, force };
+}
+
+function parseDeleteArgs(args: readonly string[]): { name: string; anyway: boolean } {
+  let name: string | null = null;
+  let anyway = false;
+
+  for (const arg of args) {
+    if (arg === "--anyway") {
+      anyway = true;
+    } else if (arg.startsWith("-")) {
+      throw new CliUsageError(`Unknown option "${arg}" for delete`);
+    } else if (name === null) {
+      name = arg;
+    } else {
+      throw new CliUsageError(`Unexpected argument "${arg}" for delete`);
+    }
+  }
+  if (name === null) {
+    throw new CliUsageError("delete requires a machine name: t3modal delete <name> [--anyway]");
+  }
+  return { name, anyway };
+}
+
+function createLocalApiClient(baseUrl: string, apiToken: string) {
+  return {
+    async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${apiToken}`,
+      };
+      const init: RequestInit = { method, headers };
+      if (body !== undefined) {
+        headers["Content-Type"] = "application/json";
+        init.body = JSON.stringify(body);
+      }
+      let res: Response;
+      let text: string;
+      try {
+        res = await fetch(`${baseUrl}${path}`, init);
+        text = await res.text();
+      } catch (err) {
+        const msg = redactSecrets(err instanceof Error ? err.message : String(err), [apiToken]);
+        throw new Error(`cannot reach local t3modal service at ${baseUrl}: ${msg}`);
+      }
+      let parsed: Record<string, unknown> = {};
+      if (text !== "") {
+        try {
+          const obj = JSON.parse(text);
+          if (typeof obj === "object" && obj !== null && !Array.isArray(obj)) {
+            parsed = obj as Record<string, unknown>;
+          }
+        } catch {
+          // Leave parsed empty.
+        }
+      }
+      if (!res.ok) {
+        const code = typeof parsed.error === "string" ? parsed.error : `http_${res.status}`;
+        const rawMsg = typeof parsed.message === "string" ? parsed.message : text || `HTTP ${res.status}`;
+        throw new LocalApiClientError(res.status, code, redactSecrets(rawMsg, [apiToken]), parsed);
+      }
+      return parsed as T;
+    },
+  };
+}
+
+function displayPower(power: MachineView["power"]): string {
+  return power === "stopping" ? "saving" : power;
+}
+
+function formatRestartsIn(machine: MachineView, nowMs: number): string | null {
+  if ((machine.power !== "running" && machine.power !== "standby") || machine.startedAt === null || machine.startedAt <= 0) {
+    return null;
+  }
+  const remainingMs = Math.max(0, SANDBOX_LIMIT_MS - (nowMs - machine.startedAt));
+  const hours = Math.round(remainingMs / 3600_000);
+  return `restarts in ${hours} h`;
+}
+
+function formatMachineList(machines: readonly MachineView[], nowMs: number): string {
+  if (machines.length === 0) {
+    return "No machines.\n";
+  }
+  const lines = machines.map((m) => {
+    const parts = [m.name, displayPower(m.power), m.size, m.localUrl];
+    if (m.t3Url !== null) {
+      parts.push(m.t3Url);
+    }
+    const restarts = formatRestartsIn(m, nowMs);
+    if (restarts !== null) {
+      parts.push(restarts);
+    }
+    return parts.join("  ");
+  });
+  return `${lines.join("\n")}\n`;
+}
+
+function formatMachineDetail(machine: MachineView, nowMs: number): string {
+  const lines = [
+    `Name: ${machine.name}`,
+    `ID: ${machine.id}`,
+    `Power: ${displayPower(machine.power)}`,
+    `Size: ${machine.size}`,
+    `Local URL: ${machine.localUrl}`,
+  ];
+  if (machine.t3Url !== null) {
+    lines.push(`T3 URL: ${machine.t3Url}`);
+  }
+  if (machine.environmentId !== null) {
+    lines.push(`Environment: ${machine.environmentId}`);
+  }
+  const restarts = formatRestartsIn(machine, nowMs);
+  if (restarts !== null) {
+    lines.push(`Rollover: ${restarts}`);
+  }
+  lines.push(`Images: ${machine.imageCount}`);
+  if (machine.error !== null) {
+    lines.push(`Error: ${machine.error}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function formatCliError(err: unknown): string {
+  if (err instanceof LocalApiClientError) {
+    if (err.code === "budget_exceeded" && !err.message.includes("--force")) {
+      return `${err.message}. Pass --force to override the monthly budget for one wake.`;
+    }
+    if (err.code === "agent_working" && !err.message.includes("--anyway")) {
+      return `${err.message}. Pass --anyway to delete anyway.`;
+    }
+    return err.message;
+  }
+  return err instanceof Error ? err.message : String(err);
+}

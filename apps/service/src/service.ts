@@ -1,0 +1,164 @@
+/**
+ * Foreground laptop service runner invoked by launchd or `t3modal service`
+ * (implementation.md §8.1, §8.2, §8.5).
+ */
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { startLocalApi, type LocalApiServer } from "./api/index.ts";
+import { ControllerCloud, type Cloud } from "./cloud/index.ts";
+import { HttpDaemonClient, type DaemonClient } from "./daemon/index.ts";
+import { BunKeychain, DEFAULT_KEYCHAIN_SERVICE, secretKeys, type SecretStore } from "./keychain/index.ts";
+import { MachineRuntime } from "./machines/index.ts";
+import {
+  DEFAULT_API_PORT,
+  ensureApiToken,
+  resolveServiceConfig,
+  StateStore,
+  writeAtomic,
+} from "./state/index.ts";
+
+export type RunningService = {
+  readonly port: number;
+  readonly stateDir: string;
+  readonly runtime: MachineRuntime;
+  stop(): void;
+};
+
+export type StartServiceOptions = {
+  env?: Record<string, string | undefined>;
+  secrets?: SecretStore;
+  cloud?: Cloud;
+  daemon?: DaemonClient;
+  log?: (line: string) => void;
+};
+
+export function resolveStateDir(env: Record<string, string | undefined> = process.env): string {
+  const custom = env.T3MODAL_STATE_DIR?.trim();
+  if (custom) {
+    return custom;
+  }
+  return join(homedir(), ".t3modal");
+}
+
+export function resolveCliApiPort(stateDir: string, env: Record<string, string | undefined> = process.env): number {
+  if (env.T3MODAL_API_PORT !== undefined && env.T3MODAL_API_PORT.trim() !== "") {
+    return resolveServiceConfig({ machines: [], retiredPorts: [] }, env).apiPort;
+  }
+  const portFile = join(stateDir, "api-port");
+  if (existsSync(portFile)) {
+    const raw = readFileSync(portFile, "utf8").trim();
+    if (/^[0-9]+$/.test(raw)) {
+      const parsed = Number(raw);
+      if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+        return parsed;
+      }
+    }
+  }
+  const state = new StateStore(stateDir).load();
+  return state.apiPort ?? DEFAULT_API_PORT;
+}
+
+export async function startService(opts: StartServiceOptions = {}): Promise<RunningService> {
+  const env = opts.env ?? process.env;
+  const log = opts.log ?? ((line: string) => process.stderr.write(`[t3modal] ${line}\n`));
+  const stateDir = resolveStateDir(env);
+  const stateStore = new StateStore(stateDir);
+  const state = stateStore.load();
+  const config = resolveServiceConfig(state, env);
+  const apiToken = ensureApiToken(stateDir);
+
+  const keychainService = env.T3MODAL_KEYCHAIN_SERVICE?.trim() || DEFAULT_KEYCHAIN_SERVICE;
+  const secrets = opts.secrets ?? new BunKeychain(keychainService);
+
+  let cloud = opts.cloud;
+  if (cloud === undefined) {
+    if (config.controllerUrl === null) {
+      throw new Error("controllerUrl is not configured in state.json or T3MODAL_CONTROLLER_URL");
+    }
+    const adminToken = await secrets.get(secretKeys.adminToken());
+    if (adminToken === null || adminToken.trim() === "") {
+      throw new Error(`admin token not found in Keychain service ${keychainService}`);
+    }
+    cloud = new ControllerCloud({ baseUrl: config.controllerUrl, adminToken });
+  }
+
+  const daemon = opts.daemon ?? new HttpDaemonClient();
+  const runtime = new MachineRuntime({
+    cloud,
+    daemon,
+    secrets,
+    stateStore,
+    defaultT3Version: config.t3Version,
+    log,
+  });
+
+  const server: LocalApiServer = startLocalApi({ runtime, apiToken, port: config.apiPort });
+  const portFile = join(stateDir, "api-port");
+  writeAtomic(portFile, `${server.port}\n`, 0o600);
+
+  // Best-effort initial sync before starting periodic polling.
+  try {
+    await runtime.pollControllerOnce();
+  } catch (err) {
+    log(`initial controller sync failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  runtime.startPolling();
+
+  let stopped = false;
+  return {
+    port: server.port,
+    stateDir,
+    runtime,
+    stop(): void {
+      if (stopped) {
+        return;
+      }
+      stopped = true;
+      runtime.stopPolling();
+      server.stop();
+      try {
+        rmSync(portFile, { force: true });
+      } catch {
+        // Ignore cleanup failure on shutdown.
+      }
+    },
+  };
+}
+
+/** Runs the service in the foreground until SIGINT or SIGTERM. */
+export async function runServiceUntilSignal(opts: StartServiceOptions = {}): Promise<void> {
+  let running: RunningService | null = null;
+  let signalReceived = false;
+  let resolveDone: (() => void) | null = null;
+
+  const shutdown = () => {
+    signalReceived = true;
+    process.off("SIGINT", shutdown);
+    process.off("SIGTERM", shutdown);
+    running?.stop();
+    resolveDone?.();
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+
+  try {
+    running = await startService(opts);
+  } catch (err) {
+    process.off("SIGINT", shutdown);
+    process.off("SIGTERM", shutdown);
+    throw err;
+  }
+
+  if (signalReceived) {
+    running.stop();
+    return;
+  }
+
+  const log = opts.log ?? ((line: string) => process.stderr.write(`[t3modal] ${line}\n`));
+  log(`service listening on 127.0.0.1:${running.port}`);
+
+  await new Promise<void>((resolve) => {
+    resolveDone = resolve;
+  });
+}
