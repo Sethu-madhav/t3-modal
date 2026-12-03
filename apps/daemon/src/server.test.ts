@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect, type AddressInfo } from "node:net";
 import { after, test } from "node:test";
+import type { Server } from "node:http";
+import { join } from "node:path";
+import { createProvisioner } from "./provision.ts";
 import { createDaemon } from "./server.ts";
-import { cleanUp, runningThread, tracker } from "./testkit.ts";
+import { cleanUp, machineFiles, runningThread, tracker } from "./testkit.ts";
 
 const SECRET = "b3fb340d8e907cf8e3f170ae47ddae81133e3fe4de72f292a82333dfb7f25289";
 const T0 = 1_763_600_000_000;
@@ -14,12 +18,25 @@ after(cleanUp);
 /** A response whose JSON body is an object. */
 type Answer = Omit<Response, "json"> & { json(): Promise<Record<string, unknown>> };
 
-/** A daemon on a free port, with a clock the test moves and an idle tracker on fakes. */
-async function daemon() {
+/**
+ * A daemon on a free port, with a clock the test moves, an idle tracker on fakes and a provisioner
+ * on a machine's files. `runsInstalled` makes it run from ~/.t3modal/daemon.mjs, as after an install.
+ * Its restart ends every connection at once, as the process exiting would.
+ */
+async function daemon(opts: { runsInstalled?: boolean } = {}) {
   const clock = { now: T0 };
   const logs: string[] = [];
   const idle = await tracker();
-  const server = createDaemon({
+  const files = machineFiles();
+  const provisioner = createProvisioner({
+    home: files.home,
+    sourceDir: files.source,
+    t3Bin: files.t3Bin,
+    runningBundle: opts.runsInstalled ? Buffer.from("// daemon v0\n") : readFileSync(join(files.source, "daemon.mjs")),
+    log: (line) => logs.push(line),
+  });
+  const restarts = { count: 0 };
+  const server: Server = createDaemon({
     secret: SECRET,
     machineId: "m_1",
     sandboxId: "sb-1",
@@ -27,6 +44,11 @@ async function daemon() {
     clock: () => clock.now,
     log: (line) => logs.push(line),
     idle: idle.idle,
+    provisioner,
+    restartSelf: () => {
+      restarts.count++;
+      server.closeAllConnections();
+    },
   });
   servers.push(server);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -35,7 +57,7 @@ async function daemon() {
     fetch(base + path, { ...init, headers: secret === undefined ? {} : { authorization: `Bearer ${secret}` } });
   const post = (path: string, body?: string, secret = SECRET) =>
     fetch(base + path, { method: "POST", body, headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" } }) as Promise<Answer>;
-  return { clock, logs, call, post, idle, port: (server.address() as AddressInfo).port };
+  return { clock, logs, call, post, idle, files, restarts, port: (server.address() as AddressInfo).port };
 }
 
 /** Sends request bytes as written, for a request target that fetch refuses to build. */
@@ -73,6 +95,7 @@ test("GET /status with the machine secret describes the machine and whether it i
     idleSecs: 0,
     nextDueAt: null,
     workDue: false,
+    provisioned: null,
   });
 });
 
@@ -296,5 +319,134 @@ test("a request target that isn't a URL gets 400, and the daemon keeps answering
 
 test("an empty secret is refused at startup", () => {
   const idle = { status: () => ({}), activity: () => {}, keepAwake: () => {} };
-  assert.throws(() => createDaemon({ secret: "", machineId: "m_1", sandboxId: "sb-1", startedAt: T0, clock: () => T0, log: () => {}, idle }), /secret/);
+  const provisioner = { provision: () => Promise.reject(new Error("unused")), provisioned: () => null };
+  assert.throws(
+    () => createDaemon({ secret: "", machineId: "m_1", sandboxId: "sb-1", startedAt: T0, clock: () => T0, log: () => {}, idle, provisioner, restartSelf: () => {} }),
+    /secret/,
+  );
+});
+
+const PROVISION = JSON.stringify({ t3Version: "0.1.10", name: "dev", mintUpstream: true });
+
+test("POST /provision answers with the environment id and the upstream token, and /status then reports what it set up", async () => {
+  const { post, call } = await daemon();
+
+  const r = await post("/provision", PROVISION);
+
+  assert.equal(r.status, 200);
+  const body = (await r.json()) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(body).sort(), ["environmentId", "upstreamToken"]);
+  assert.equal(body.environmentId, "env-1");
+  const status = (await (await call("/status", SECRET)).json()) as { provisioned: unknown };
+  assert.deepEqual(status.provisioned, { t3Version: "0.1.10", revision: "18" });
+});
+
+for (const [label, body] of [
+  ["no t3Version", JSON.stringify({ mintUpstream: true })],
+  ["a t3Version that isn't a version", JSON.stringify({ t3Version: "0.1.10; reboot" })],
+  ["a t3Version with a prefix", JSON.stringify({ t3Version: "v0.1.10" })],
+  ["a t3Version that isn't a string", JSON.stringify({ t3Version: 10 })],
+  ["a t3Version in a list, which reads as a version once made a string", JSON.stringify({ t3Version: ["0.1.10"] })],
+  ["a mintUpstream that isn't a boolean", JSON.stringify({ t3Version: "0.1.10", mintUpstream: "yes" })],
+  ["a list", JSON.stringify(["0.1.10"])],
+  ["no body", undefined],
+] as const) {
+  test(`POST /provision with ${label} gets 400 and runs nothing`, async () => {
+    const { post, files } = await daemon();
+
+    const r = await post("/provision", body);
+
+    assert.equal(r.status, 400);
+    assert.deepEqual(await r.json(), { error: "invalid_provision" });
+    assert.deepEqual(files.calls(), []);
+  });
+}
+
+test("POST /provision takes a pre-release version and leaves out mintUpstream as false", async () => {
+  const { post } = await daemon();
+
+  const r = await post("/provision", JSON.stringify({ t3Version: "0.1.11-nightly.20261120" }));
+
+  assert.equal(r.status, 200);
+  assert.deepEqual(Object.keys(await r.json()), ["environmentId"]);
+});
+
+test("POST /provision with a body that isn't JSON gets 400", async () => {
+  const { post, files } = await daemon();
+
+  const r = await post("/provision", "{ nope");
+
+  assert.equal(r.status, 400);
+  assert.deepEqual(files.calls(), []);
+});
+
+test("POST /provision needs the secret", async () => {
+  const { post, files } = await daemon();
+
+  const r = await post("/provision", PROVISION, "wrong");
+
+  assert.equal(r.status, 401);
+  assert.deepEqual(files.calls(), []);
+});
+
+test("POST /provision answers in full before the daemon exits to run a new bundle", async () => {
+  const { post, files, restarts } = await daemon({ runsInstalled: true });
+  writeFileSync(files.daemonPath, "// daemon v0\n");
+
+  const r = await post("/provision", PROVISION);
+
+  assert.equal(r.status, 200);
+  assert.match(String((await r.json()).upstreamToken), /^t3tok-/);
+  assert.equal(restarts.count, 1);
+});
+
+test("POST /provision doesn't restart a daemon that already runs the image's bundle", async () => {
+  const { post, restarts } = await daemon();
+
+  assert.equal((await post("/provision", PROVISION)).status, 200);
+
+  assert.equal(restarts.count, 0);
+});
+
+test("the upstream token never reaches the daemon's log", async () => {
+  const { post, logs } = await daemon();
+
+  const token = String((await (await post("/provision", PROVISION)).json()).upstreamToken);
+
+  assert.ok(logs.length > 0);
+  assert.ok(!logs.some((line) => line.includes(token)));
+});
+
+test("a run that fails answers 500 with the reason, logs it, and doesn't restart the daemon", async () => {
+  const { post, files, logs, restarts } = await daemon({ runsInstalled: true });
+  writeFileSync(files.daemonPath, "// daemon v0\n");
+  writeFileSync(join(files.cli, "fail-issue"), "");
+
+  const r = await post("/provision", PROVISION);
+
+  assert.equal(r.status, 500);
+  const body = await r.json();
+  assert.equal(body.error, "provision_failed");
+  assert.match(String(body.message), /t3 auth session issue failed/);
+  assert.ok(logs.some((line) => line.includes("t3 auth session issue failed")));
+  assert.equal(restarts.count, 0);
+});
+
+test("two POST /provision calls at once run one after the other, so only the first mints the daemon's token", async () => {
+  const { post, files } = await daemon();
+  const body = JSON.stringify({ t3Version: "0.1.10" });
+
+  const answers = await Promise.all([post("/provision", body), post("/provision", body)]);
+
+  assert.deepEqual(answers.map((a) => a.status), [200, 200]);
+  assert.equal(files.calls().filter((c) => c.includes("t3modal-daemon")).length, 1);
+});
+
+test("a POST /provision that fails doesn't hold up the next one", async () => {
+  const { post, files } = await daemon();
+  writeFileSync(join(files.cli, "fail-issue"), "");
+  assert.equal((await post("/provision", PROVISION)).status, 500);
+  rmSync(join(files.cli, "fail-issue"));
+
+  assert.equal((await post("/provision", PROVISION)).status, 200);
 });

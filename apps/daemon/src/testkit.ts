@@ -3,7 +3,7 @@
  * tracker reads, /proc/stat text and clocks. The table definitions follow T3's own migrations
  * (apps/server/src/persistence/Migrations in T3 at 315b06c5ec), trimmed to the columns used here.
  */
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -320,4 +320,61 @@ export async function tracker(overrides: Partial<IdleOptions> = {}, opts: { toke
     } while (left > 0);
   };
   return { idle, t3, db, dir, clock, cpu, logs, options, after };
+}
+
+/**
+ * A machine's files for the provisioner: the user t3's home, the image's /opt/t3modal holding the
+ * daemon bundle and the controller's revision, and a stand-in `t3` program. The stand-in records
+ * each call's arguments, prints `version` for --version, and prints a new random token for
+ * `auth session issue`, or what the file `issue-output` holds. It writes its environment's names to `env.json`. It fails that call while `fail-issue` exists.
+ */
+export function machineFiles() {
+  const dir = tempDir();
+  const home = join(dir, "home");
+  const userdata = join(home, ".t3", "userdata");
+  const source = join(dir, "opt");
+  const cli = join(dir, "cli");
+  for (const d of [userdata, join(home, ".t3modal"), source, cli]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(userdata, "environment-id"), "env-1\n");
+  writeFileSync(join(source, "daemon.mjs"), "// daemon v1\n");
+  writeFileSync(join(source, "revision"), "18\n");
+  writeFileSync(join(cli, "version"), "0.1.10\n");
+  const t3Bin = join(cli, "t3");
+  writeFileSync(
+    t3Bin,
+    `#!${process.execPath}
+const fs = require("node:fs");
+const { randomBytes } = require("node:crypto");
+const dir = ${JSON.stringify(cli)};
+const args = process.argv.slice(2);
+fs.appendFileSync(dir + "/calls.jsonl", JSON.stringify(args) + "\\n");
+fs.writeFileSync(dir + "/env.json", JSON.stringify(Object.keys(process.env).sort()));
+if (args[0] === "--version") process.stdout.write(fs.readFileSync(dir + "/version", "utf8"));
+else if (args.slice(0, 3).join(" ") === "auth session issue") {
+  if (fs.existsSync(dir + "/fail-issue")) process.exit(3);
+  if (fs.existsSync(dir + "/issue-output")) process.stdout.write(fs.readFileSync(dir + "/issue-output", "utf8"));
+  else process.stdout.write("t3tok-" + randomBytes(16).toString("hex") + "\\n");
+} else process.exit(2);
+`,
+    { mode: 0o755 },
+  );
+  /** Every call the stand-in got, as argument lists. */
+  const calls = (): string[][] => {
+    try {
+      return readFileSync(join(cli, "calls.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as string[]);
+    } catch {
+      return [];
+    }
+  };
+  return {
+    dir,
+    home,
+    source,
+    cli,
+    t3Bin,
+    calls,
+    settingsPath: join(userdata, "settings.json"),
+    configPath: join(home, ".t3modal", "config.json"),
+    daemonPath: join(home, ".t3modal", "daemon.mjs"),
+  };
 }

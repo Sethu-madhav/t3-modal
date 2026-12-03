@@ -7,6 +7,7 @@ import { availableParallelism, homedir } from "node:os";
 import { join } from "node:path";
 import { createHeartbeat } from "./heartbeat.ts";
 import { createIdle } from "./idle.ts";
+import { createProvisioner } from "./provision.ts";
 import { createDaemon } from "./server.ts";
 
 const PORT = 3774;
@@ -41,6 +42,15 @@ const idle = createIdle({
   log,
 });
 
+const provisioner = createProvisioner({
+  home,
+  sourceDir: "/opt/t3modal",
+  t3Bin: join(home, ".local", "bin", "t3"),
+  // init.sh runs node with the bundle's path. Read now, since provisioning may replace the file.
+  runningBundle: readFileSync(process.argv[1]!),
+  log,
+});
+
 const server = createDaemon({
   secret: env.T3MODAL_MACHINE_SECRET,
   machineId: env.T3MODAL_MACHINE_ID,
@@ -49,6 +59,11 @@ const server = createDaemon({
   clock: Date.now,
   log,
   idle,
+  provisioner,
+  restartSelf: () => {
+    log("exiting, so init.sh starts the daemon provisioning installed");
+    process.exit(0);
+  },
 });
 server.listen(PORT, "0.0.0.0", () => log(`listening on ${PORT}`));
 
