@@ -104,17 +104,41 @@ export function createDaemon(opts: DaemonOptions): Server {
  */
 function provisionHandler(opts: DaemonOptions): (req: IncomingMessage, res: ServerResponse) => void {
   let provisioning: Promise<unknown> = Promise.resolve();
+  let restarting = false;
+  let exited = false;
+  const restartOnce = () => {
+    if (exited) return;
+    exited = true;
+    opts.restartSelf();
+  };
   return (req, res) =>
     void readJson(req).then((body) => {
       if (body === undefined) return send(res, 400, { error: "bad_request" }, { connection: "close" });
       const request = provisionRequest(body);
       if (request === null) return send(res, 400, { error: "invalid_provision" });
-      const run = provisioning.then(() => opts.provisioner.provision(request));
+      const run = provisioning.then(() => {
+        if (restarting) return null;
+        return opts.provisioner.provision(request).then((result) => {
+          if (result.restartDaemon) restarting = true;
+          return result;
+        });
+      });
       provisioning = run.catch(() => {});
       run.then(
-        ({ answer, restartDaemon }) => {
+        (result) => {
+          if (result === null) return send(res, 503, { error: "restarting" }, { connection: "close" });
+          const { answer, restartDaemon } = result;
           opts.log(`provisioned${answer.upstreamToken === undefined ? "" : " with a new upstream token"}${restartDaemon ? ", restarting for the new daemon" : ""}`);
-          if (restartDaemon) res.on("finish", opts.restartSelf);
+          if (restartDaemon) {
+            if (res.destroyed) {
+              restartOnce();
+              return;
+            }
+            res.once("finish", restartOnce);
+            res.once("close", restartOnce);
+            send(res, 200, answer, { connection: "close" });
+            return;
+          }
           send(res, 200, answer);
         },
         (e: unknown) => {

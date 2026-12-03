@@ -429,8 +429,8 @@ function createIdle(opts) {
 
 // apps/daemon/src/provision.ts
 import { execFile } from "node:child_process";
-import { readFileSync as readFileSync2, renameSync, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, readFileSync as readFileSync2, renameSync, rmSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { dirname, join } from "node:path";
 var TOKEN_TTL = "3650d";
 function createProvisioner(opts) {
   const settingsPath = join(opts.home, ".t3", "userdata", "settings.json");
@@ -467,27 +467,35 @@ function createProvisioner(opts) {
     if (typeof config.t3Token !== "string" || config.t3Token === "") {
       config.t3Token = await mint(["orchestration:read"], "t3modal-daemon");
       writeConfig(config);
+    } else if ((statSync(configPath).mode & 511) !== 384) {
+      chmodSync(configPath, 384);
     }
     const bundle = readFileSync2(join(opts.sourceDir, "daemon.mjs"));
     const restartDaemon = !opts.runningBundle.equals(bundle);
     if (!readOrNull(daemonPath)?.equals(bundle))
       writeAtomic(daemonPath, bundle, 420);
     const environmentId = readFileSync2(join(opts.home, ".t3", "userdata", "environment-id"), "utf8").trim();
+    if (environmentId === "")
+      throw new Error("environment-id is empty");
     const answer = { environmentId };
     if (req.mintUpstream)
       answer.upstreamToken = await mint([], "t3modal-proxy");
     if (restartDaemon)
       return { answer, restartDaemon };
-    const done = { t3Version: await installedT3Version(), revision: readFileSync2(join(opts.sourceDir, "revision"), "utf8").trim() };
+    const revision = readFileSync2(join(opts.sourceDir, "revision"), "utf8").trim();
+    if (revision === "")
+      throw new Error("revision is empty");
+    const done = { t3Version: await installedT3Version(), revision };
     const latest = readJsonFile(configPath);
-    if (JSON.stringify(latest.provisioned) !== JSON.stringify(done)) {
+    const prev = latest.provisioned;
+    if (prev?.t3Version !== done.t3Version || prev?.revision !== done.revision) {
       latest.provisioned = done;
       writeConfig(latest);
     }
     return { answer, restartDaemon };
   }
   async function installedT3Version() {
-    const version = /[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?/.exec(await t3(["--version"]))?.[0];
+    const version = /[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?/.exec(await t3(["--version"]))?.[0];
     if (version === undefined)
       throw new Error("t3 --version printed no version");
     return version;
@@ -495,7 +503,7 @@ function createProvisioner(opts) {
   function provisioned() {
     try {
       const p = readJsonFile(configPath).provisioned ?? null;
-      return p !== null && typeof p.t3Version === "string" && typeof p.revision === "string" ? { t3Version: p.t3Version, revision: p.revision } : null;
+      return p !== null && typeof p.t3Version === "string" && p.t3Version !== "" && typeof p.revision === "string" && p.revision !== "" ? { t3Version: p.t3Version, revision: p.revision } : null;
     } catch {
       return null;
     }
@@ -531,10 +539,16 @@ function readOrNull(path) {
   }
 }
 function writeAtomic(path, text, mode) {
+  mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
   rmSync(tmp, { force: true });
-  writeFileSync2(tmp, text, { mode });
-  renameSync(tmp, path);
+  try {
+    writeFileSync2(tmp, text, { mode });
+    renameSync(tmp, path);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 // apps/daemon/src/server.ts
@@ -602,18 +616,45 @@ function createDaemon(opts) {
 }
 function provisionHandler(opts) {
   let provisioning = Promise.resolve();
+  let restarting = false;
+  let exited = false;
+  const restartOnce = () => {
+    if (exited)
+      return;
+    exited = true;
+    opts.restartSelf();
+  };
   return (req, res) => void readJson(req).then((body) => {
     if (body === undefined)
       return send(res, 400, { error: "bad_request" }, { connection: "close" });
     const request = provisionRequest(body);
     if (request === null)
       return send(res, 400, { error: "invalid_provision" });
-    const run = provisioning.then(() => opts.provisioner.provision(request));
+    const run = provisioning.then(() => {
+      if (restarting)
+        return null;
+      return opts.provisioner.provision(request).then((result) => {
+        if (result.restartDaemon)
+          restarting = true;
+        return result;
+      });
+    });
     provisioning = run.catch(() => {});
-    run.then(({ answer, restartDaemon }) => {
+    run.then((result) => {
+      if (result === null)
+        return send(res, 503, { error: "restarting" }, { connection: "close" });
+      const { answer, restartDaemon } = result;
       opts.log(`provisioned${answer.upstreamToken === undefined ? "" : " with a new upstream token"}${restartDaemon ? ", restarting for the new daemon" : ""}`);
-      if (restartDaemon)
-        res.on("finish", opts.restartSelf);
+      if (restartDaemon) {
+        if (res.destroyed) {
+          restartOnce();
+          return;
+        }
+        res.once("finish", restartOnce);
+        res.once("close", restartOnce);
+        send(res, 200, answer, { connection: "close" });
+        return;
+      }
       send(res, 200, answer);
     }, (e) => {
       const message = e instanceof Error ? e.message : String(e);

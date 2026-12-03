@@ -5,6 +5,7 @@ import { after, test } from "node:test";
 import type { Server } from "node:http";
 import { join } from "node:path";
 import { createProvisioner } from "./provision.ts";
+import type { ProvisionRoutes } from "./server.ts";
 import { createDaemon } from "./server.ts";
 import { cleanUp, machineFiles, runningThread, tracker } from "./testkit.ts";
 
@@ -23,18 +24,20 @@ type Answer = Omit<Response, "json"> & { json(): Promise<Record<string, unknown>
  * on a machine's files. `runsInstalled` makes it run from ~/.t3modal/daemon.mjs, as after an install.
  * Its restart ends every connection at once, as the process exiting would.
  */
-async function daemon(opts: { runsInstalled?: boolean } = {}) {
+async function daemon(opts: { runsInstalled?: boolean; provisioner?: ProvisionRoutes; closeOnRestart?: boolean } = {}) {
   const clock = { now: T0 };
   const logs: string[] = [];
   const idle = await tracker();
   const files = machineFiles();
-  const provisioner = createProvisioner({
-    home: files.home,
-    sourceDir: files.source,
-    t3Bin: files.t3Bin,
-    runningBundle: opts.runsInstalled ? Buffer.from("// daemon v0\n") : readFileSync(join(files.source, "daemon.mjs")),
-    log: (line) => logs.push(line),
-  });
+  const provisioner =
+    opts.provisioner ??
+    createProvisioner({
+      home: files.home,
+      sourceDir: files.source,
+      t3Bin: files.t3Bin,
+      runningBundle: opts.runsInstalled ? Buffer.from("// daemon v0\n") : readFileSync(join(files.source, "daemon.mjs")),
+      log: (line) => logs.push(line),
+    });
   const restarts = { count: 0 };
   const server: Server = createDaemon({
     secret: SECRET,
@@ -47,7 +50,7 @@ async function daemon(opts: { runsInstalled?: boolean } = {}) {
     provisioner,
     restartSelf: () => {
       restarts.count++;
-      server.closeAllConnections();
+      if (opts.closeOnRestart !== false) server.closeAllConnections();
     },
   });
   servers.push(server);
@@ -396,6 +399,7 @@ test("POST /provision answers in full before the daemon exits to run a new bundl
   const r = await post("/provision", PROVISION);
 
   assert.equal(r.status, 200);
+  assert.equal(r.headers.get("connection"), "close");
   assert.match(String((await r.json()).upstreamToken), /^t3tok-/);
   assert.equal(restarts.count, 1);
 });
@@ -449,4 +453,88 @@ test("a POST /provision that fails doesn't hold up the next one", async () => {
   rmSync(join(files.cli, "fail-issue"));
 
   assert.equal((await post("/provision", PROVISION)).status, 200);
+});
+
+test("queued and subsequent POST /provision calls get 503 restarting when a run triggers a daemon upgrade", async () => {
+  let calls = 0;
+  let releaseFirst!: () => void;
+  let firstStarted!: () => void;
+  const started = new Promise<void>((r) => (firstStarted = r));
+  const gate = new Promise<void>((r) => (releaseFirst = r));
+  const { post, restarts } = await daemon({
+    closeOnRestart: false,
+    provisioner: {
+      provision: async () => {
+        calls++;
+        firstStarted();
+        await gate;
+        return { answer: { environmentId: "env-1" }, restartDaemon: true };
+      },
+      provisioned: () => null,
+    },
+  });
+
+  const first = post("/provision", PROVISION);
+  await started;
+  const queued = post("/provision", PROVISION);
+  // Let the queued request reach the handler and wait behind the first run.
+  await new Promise((r) => setTimeout(r, 30));
+  releaseFirst();
+
+  const [r1, r2] = await Promise.all([first, queued]);
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("connection"), "close");
+  assert.equal(r2.status, 503);
+  assert.equal(r2.headers.get("connection"), "close");
+  assert.deepEqual(await r2.json(), { error: "restarting" });
+
+  const later = await post("/provision", PROVISION);
+  assert.equal(later.status, 503);
+  assert.equal(later.headers.get("connection"), "close");
+  assert.deepEqual(await later.json(), { error: "restarting" });
+  assert.equal(calls, 1);
+  assert.equal(restarts.count, 1);
+});
+
+test("the daemon still restarts when the client disconnects mid-POST /provision", async () => {
+  let release!: () => void;
+  let startedResolve!: () => void;
+  const started = new Promise<void>((r) => (startedResolve = r));
+  const gate = new Promise<void>((r) => (release = r));
+  const { port, restarts } = await daemon({
+    closeOnRestart: false,
+    provisioner: {
+      provision: async () => {
+        startedResolve();
+        await gate;
+        return { answer: { environmentId: "env-1" }, restartDaemon: true };
+      },
+      provisioned: () => null,
+    },
+  });
+
+  const body = JSON.stringify({ t3Version: "0.1.10" });
+  const req = `POST /provision HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${SECRET}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
+  const socket = connect(port, "127.0.0.1", () => socket.write(req));
+  await started;
+  socket.destroy();
+  await new Promise((r) => setTimeout(r, 30));
+  release();
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.equal(restarts.count, 1);
+});
+
+test("the daemon's read-only token never reaches logs or a 500 error body", async () => {
+  const { post, files, logs } = await daemon();
+  writeFileSync(join(files.source, "revision"), "\n");
+
+  const r = await post("/provision", JSON.stringify({ t3Version: "0.1.10" }));
+
+  assert.equal(r.status, 500);
+  const body = await r.text();
+  const token = String((JSON.parse(readFileSync(files.configPath, "utf8")) as Record<string, unknown>).t3Token);
+  assert.match(token, /^t3tok-/);
+  assert.ok(!body.includes(token));
+  assert.ok(!logs.some((line) => line.includes(token)));
 });

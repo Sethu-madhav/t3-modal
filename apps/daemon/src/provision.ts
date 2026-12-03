@@ -3,8 +3,8 @@
  * changes nothing the second time.
  */
 import { execFile } from "node:child_process";
-import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 export type ProvisionOptions = {
   /** The user t3's home. */
@@ -52,7 +52,7 @@ export function createProvisioner(opts: ProvisionOptions) {
     const env = { HOME: opts.home, PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" };
     return new Promise((resolve, reject) => {
       execFile(opts.t3Bin, args, { env, timeout: 60_000 }, (error, stdout) => {
-        // The error names the arguments and holds stderr, never stdout, where a token would be.
+        // The error names the arguments and holds the exit code or signal, never stdout or stderr.
         if (error) reject(new Error(`t3 ${args.slice(0, 3).join(" ")} failed: ${error.code ?? error.signal}`));
         else resolve(stdout);
       });
@@ -80,6 +80,8 @@ export function createProvisioner(opts: ProvisionOptions) {
     if (typeof config.t3Token !== "string" || config.t3Token === "") {
       config.t3Token = await mint(["orchestration:read"], "t3modal-daemon");
       writeConfig(config);
+    } else if ((statSync(configPath).mode & 0o777) !== 0o600) {
+      chmodSync(configPath, 0o600);
     }
 
     // init.sh runs ~/.t3modal/daemon.mjs once it exists.
@@ -88,6 +90,7 @@ export function createProvisioner(opts: ProvisionOptions) {
     if (!readOrNull(daemonPath)?.equals(bundle)) writeAtomic(daemonPath, bundle, 0o644);
 
     const environmentId = readFileSync(join(opts.home, ".t3", "userdata", "environment-id"), "utf8").trim();
+    if (environmentId === "") throw new Error("environment-id is empty");
     const answer: ProvisionAnswer = { environmentId };
     // The proxy acts for T3 Code, so its token has T3's standard client scopes, which T3 gives when
     // no --scope is named. It goes back once and is kept nowhere on the machine.
@@ -97,9 +100,12 @@ export function createProvisioner(opts: ProvisionOptions) {
     // installed a new daemon records nothing either: the new daemon's code hasn't run yet, so the
     // laptop calls again once it starts.
     if (restartDaemon) return { answer, restartDaemon };
-    const done: Provisioned = { t3Version: await installedT3Version(), revision: readFileSync(join(opts.sourceDir, "revision"), "utf8").trim() };
+    const revision = readFileSync(join(opts.sourceDir, "revision"), "utf8").trim();
+    if (revision === "") throw new Error("revision is empty");
+    const done: Provisioned = { t3Version: await installedT3Version(), revision };
     const latest = readJsonFile(configPath);
-    if (JSON.stringify(latest.provisioned) !== JSON.stringify(done)) {
+    const prev = latest.provisioned as { t3Version?: unknown; revision?: unknown } | null | undefined;
+    if (prev?.t3Version !== done.t3Version || prev?.revision !== done.revision) {
       latest.provisioned = done;
       writeConfig(latest);
     }
@@ -108,7 +114,7 @@ export function createProvisioner(opts: ProvisionOptions) {
 
   /** The version `t3 --version` reports, such as 0.1.10 from "t3 v0.1.10". */
   async function installedT3Version(): Promise<string> {
-    const version = /[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?/.exec(await t3(["--version"]))?.[0];
+    const version = /[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?/.exec(await t3(["--version"]))?.[0];
     if (version === undefined) throw new Error("t3 --version printed no version");
     return version;
   }
@@ -117,7 +123,9 @@ export function createProvisioner(opts: ProvisionOptions) {
   function provisioned(): Provisioned | null {
     try {
       const p = (readJsonFile(configPath).provisioned ?? null) as Provisioned | null;
-      return p !== null && typeof p.t3Version === "string" && typeof p.revision === "string" ? { t3Version: p.t3Version, revision: p.revision } : null;
+      return p !== null && typeof p.t3Version === "string" && p.t3Version !== "" && typeof p.revision === "string" && p.revision !== ""
+        ? { t3Version: p.t3Version, revision: p.revision }
+        : null;
     } catch {
       return null;
     }
@@ -157,8 +165,14 @@ function readOrNull(path: string): Buffer | null {
 
 /** Writes a file through a temporary file and a rename, so no reader sees half of it. */
 function writeAtomic(path: string, text: string | Buffer, mode: number): void {
+  mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
   rmSync(tmp, { force: true }); // the mode applies only to a new file
-  writeFileSync(tmp, text, { mode });
-  renameSync(tmp, path);
+  try {
+    writeFileSync(tmp, text, { mode });
+    renameSync(tmp, path);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
 }

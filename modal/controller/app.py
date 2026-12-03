@@ -9,6 +9,7 @@ real-Modal test suite never touches the real controller, its state or its admin 
 
 import http.client
 import os
+import re
 import time
 import traceback
 import urllib.parse
@@ -75,7 +76,7 @@ def machine_setup_commands(t3_version: str) -> list[str]:
 
 def revision_command(dest: str = "/opt/t3modal") -> str:
     """The image build step that records REVISION in dest/revision, which provisioning reports (§7.4)."""
-    if not REVISION.isdigit():
+    if not re.fullmatch(r"[0-9]+", REVISION):
         raise ValueError(f"REVISION must be a number, not {REVISION!r}")  # it goes into a shell command
     return f"printf '%s\\n' {REVISION} >{dest}/revision"
 

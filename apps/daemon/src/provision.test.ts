@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { createProvisioner, type ProvisionOptions } from "./provision.ts";
@@ -272,4 +272,168 @@ test("a bundle that changed on disk after the daemon started is new, even where 
 
   assert.equal(got.restartDaemon, true);
   assert.equal(readFileSync(m.daemonPath, "utf8"), "// daemon v2\n");
+});
+
+test("upgrading from an existing provisioned record keeps the old revision and token until the new daemon runs", async () => {
+  const files = machineFiles();
+  writeFileSync(files.daemonPath, "// daemon v0\n");
+  writeFileSync(files.configPath, JSON.stringify({ t3Token: "t3tok-keep", provisioned: { t3Version: "0.1.10", revision: "17" } }), { mode: 0o600 });
+  const oldDaemon = createProvisioner({
+    home: files.home,
+    sourceDir: files.source,
+    t3Bin: files.t3Bin,
+    runningBundle: Buffer.from("// daemon v0\n"),
+    log: () => {},
+  });
+
+  const first = await oldDaemon.provision({ t3Version: "0.1.10", mintUpstream: false });
+
+  assert.equal(first.restartDaemon, true);
+  assert.deepEqual(oldDaemon.provisioned(), { t3Version: "0.1.10", revision: "17" });
+  assert.equal(readJson(files.configPath).t3Token, "t3tok-keep");
+  assert.deepEqual(files.calls().filter((c) => c[0] === "auth"), []);
+
+  const newDaemon = createProvisioner({
+    home: files.home,
+    sourceDir: files.source,
+    t3Bin: files.t3Bin,
+    runningBundle: Buffer.from("// daemon v1\n"),
+    log: () => {},
+  });
+
+  const second = await newDaemon.provision({ t3Version: "0.1.10", mintUpstream: false });
+
+  assert.equal(second.restartDaemon, false);
+  assert.deepEqual(newDaemon.provisioned(), { t3Version: "0.1.10", revision: "18" });
+  assert.equal(readJson(files.configPath).t3Token, "t3tok-keep");
+});
+
+for (const text of ["{ not json", "[1]", "null", "7"]) {
+  test(`a config.json holding ${text} fails the run without overwriting it or minting a token`, async () => {
+    const m = provisioner();
+    writeFileSync(m.configPath, text);
+
+    await assert.rejects(m.provision({ t3Version: "0.1.10", mintUpstream: false }), /config\.json/);
+
+    assert.equal(readFileSync(m.configPath, "utf8"), text);
+    assert.deepEqual(m.calls().filter((c) => c[0] === "auth"), []);
+  });
+}
+
+test("provisioning creates missing parent directories before writing files", async () => {
+  const m = provisioner();
+  rmSync(join(m.home, ".t3modal"), { recursive: true, force: true });
+
+  await m.provision({ t3Version: "0.1.10", mintUpstream: false });
+
+  assert.equal(existsSync(m.configPath), true);
+  assert.equal(existsSync(m.daemonPath), true);
+  assert.equal(statSync(m.configPath).mode & 0o777, 0o600);
+});
+
+test("a failed atomic write removes its temporary file", async () => {
+  const m = provisioner((files) => {
+    // A stand-in t3 that puts a directory at config.json while minting, so renameSync fails after writeFileSync.
+    const sabotageBin = join(files.cli, "t3-sabotage");
+    writeFileSync(
+      sabotageBin,
+      `#!${process.execPath}
+const fs = require("node:fs");
+fs.mkdirSync(${JSON.stringify(files.configPath)});
+process.stdout.write("t3tok-0123456789abcdef0123456789abcdef\\n");
+`,
+      { mode: 0o755 },
+    );
+    return { t3Bin: sabotageBin };
+  });
+
+  await assert.rejects(m.provision({ t3Version: "0.1.10", mintUpstream: false }));
+
+  const leftover = readdirSync(join(m.home, ".t3modal")).filter((n) => n.endsWith(".tmp"));
+  assert.deepEqual(leftover, []);
+});
+
+for (const [label, content] of [["an empty", ""], ["a whitespace-only", "  \n"]] as const) {
+  test(`${label} environment-id fails the run and records nothing`, async () => {
+    const m = provisioner();
+    writeFileSync(join(m.home, ".t3", "userdata", "environment-id"), content);
+
+    await assert.rejects(m.provision({ t3Version: "0.1.10", mintUpstream: false }), /environment-id/);
+
+    assert.equal(m.provisioned(), null);
+  });
+
+  test(`${label} revision file fails the run and records nothing`, async () => {
+    const m = provisioner();
+    writeFileSync(join(m.source, "revision"), content);
+
+    await assert.rejects(m.provision({ t3Version: "0.1.10", mintUpstream: false }), /revision/);
+
+    assert.equal(m.provisioned(), null);
+  });
+}
+
+for (const [label, record] of [
+  ["an empty t3Version", { t3Version: "", revision: "18" }],
+  ["an empty revision", { t3Version: "0.1.10", revision: "" }],
+] as const) {
+  test(`provisioned() reports nothing for ${label}`, () => {
+    const m = provisioner();
+    writeFileSync(m.configPath, JSON.stringify({ provisioned: record }));
+
+    assert.equal(m.provisioned(), null);
+  });
+}
+
+test("an existing config.json with a wide mode is tightened to 0600 even when nothing else changes", async () => {
+  const m = provisioner();
+  await m.provision({ t3Version: "0.1.10", mintUpstream: false });
+  chmodSync(m.configPath, 0o644);
+  const inoBefore = statSync(m.configPath).ino;
+
+  await m.provision({ t3Version: "0.1.10", mintUpstream: false });
+
+  assert.equal(statSync(m.configPath).mode & 0o777, 0o600);
+  assert.equal(statSync(m.configPath).ino, inoBefore);
+});
+
+test("provisioned record comparison ignores JSON key order and updates when either field changes", async () => {
+  const m = provisioner();
+  writeFileSync(m.configPath, JSON.stringify({ t3Token: "t3tok-keep", provisioned: { revision: "18", t3Version: "0.1.10" } }), { mode: 0o600 });
+  const before = snapshot([m.configPath]);
+
+  await m.provision({ t3Version: "0.1.10", mintUpstream: false });
+
+  assert.deepEqual(snapshot([m.configPath]), before);
+
+  writeFileSync(join(m.cli, "version"), "0.1.11\n");
+  await m.provision({ t3Version: "0.1.11", mintUpstream: false });
+  assert.deepEqual(m.provisioned(), { t3Version: "0.1.11", revision: "18" });
+});
+
+test("a pre-release T3 version stops before a trailing dot or empty identifier", async () => {
+  const m = provisioner();
+  writeFileSync(join(m.cli, "version"), "t3 v0.1.11-rc.1.\n");
+
+  await m.provision({ t3Version: "0.1.11-rc.1", mintUpstream: false });
+
+  assert.equal(m.provisioned()?.t3Version, "0.1.11-rc.1");
+});
+
+test("the daemon's read-only token never reaches the log or a failure error", async () => {
+  const m = provisioner();
+  writeFileSync(join(m.source, "revision"), "\n");
+
+  let err: unknown;
+  try {
+    await m.provision({ t3Version: "0.1.10", mintUpstream: false });
+  } catch (e) {
+    err = e;
+  }
+
+  assert.ok(err instanceof Error);
+  const token = String(readJson(m.configPath).t3Token);
+  assert.match(token, /^t3tok-/);
+  assert.ok(!err.message.includes(token));
+  assert.ok(!m.logs.some((line) => line.includes(token)));
 });

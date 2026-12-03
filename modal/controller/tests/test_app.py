@@ -371,10 +371,11 @@ def test_the_machine_image_records_the_controller_revision_for_provisioning(tmp_
     assert (tmp_path / "revision").read_text() == f"{REVISION}\n"
 
 
-def test_a_revision_that_isnt_a_number_never_reaches_the_build_shell(monkeypatch):
+@pytest.mark.parametrize("bad", ["18; reboot", "", "18\n", "١٨", "²"])
+def test_a_revision_that_isnt_an_ascii_number_never_reaches_the_build_shell(monkeypatch, bad):
     import app
 
-    monkeypatch.setattr(app, "REVISION", "18; reboot")
+    monkeypatch.setattr(app, "REVISION", bad)
 
     with pytest.raises(ValueError):
         app.revision_command()
