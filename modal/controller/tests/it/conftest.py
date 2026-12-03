@@ -1,6 +1,7 @@
 """Shared setup for the real-Modal suite: deploy t3modal-controller-it once, and sweep it at the end.
 
-Connect tokens, the admin token, the HMAC key, the machine secret and the Claude token are never printed.
+Connect tokens, the admin token, the HMAC key, the machine secret, the Claude token and the GitHub token are
+never printed.
 """
 
 import json
@@ -76,6 +77,7 @@ def controller():
         finally:
             # After the sweep, so a Modal error here can't leave a sandbox running.
             modal.Secret.objects.delete("t3modal-claude-it", allow_missing=True)
+            modal.Secret.objects.delete("t3modal-github-it", allow_missing=True)
 
 
 def sweep(modal, app, app_id) -> None:

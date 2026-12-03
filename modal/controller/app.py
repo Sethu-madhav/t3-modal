@@ -27,7 +27,7 @@ SNAPSHOT_TIMEOUT_S = 600
 # CONTROLLER_REVISION: bump it by 1 on every change to what the controller deploys, so setup
 # redeploys (§6.1). That covers modal/controller, modal/sandbox/daemon.mjs, modal/sandbox/init.sh
 # and the machine image's build, because the image copies modal/sandbox in at deploy.
-REVISION = "16"
+REVISION = "17"
 CLAUDE_CODE_VERSION = "2.1.329"  # pinned per release (§7.1)
 NODE_VERSION = "22.23.5"  # pinned per release (§7.1), as NodeSource's nodejs package NODE_VERSION-1nodesource1
 STATE_ROOT = "/state"
@@ -108,6 +108,14 @@ class ModalCloud:
             # Only one running sandbox can hold a name, and the name is the machine's, so an earlier
             # run of this create started it. A retry after a lost worker gets here.
             sb = modal.Sandbox.from_name(APP_NAME, args["name"])
+        except Exception as e:
+            # A credential Secret deleted since the wake listed it fails the create, and so does an image
+            # that can't load. Only the first must not count against the image (§6.6, §11.3).
+            from t3modal_controller.controller import MissingCredential
+
+            if gone := sorted(set(credentials) - set(self.credentials())):
+                raise MissingCredential(f"the Secret for {', '.join(gone)} no longer exists") from e
+            raise
         return sb.object_id
 
     def wait_for_daemon(self, sandbox_id: str, daemon, machine_secret: str) -> bool:

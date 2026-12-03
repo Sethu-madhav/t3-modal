@@ -9,7 +9,7 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from t3modal_controller.api import create_api, signed_path
-from t3modal_controller.controller import Controller
+from t3modal_controller.controller import Controller, MissingCredential
 from t3modal_controller.machines import Endpoint
 from t3modal_controller.signing import machine_secret, sign
 from t3modal_controller.store import StateStore
@@ -73,6 +73,11 @@ class FakeCloud:
         self.billed: dict[tuple[str, int], float] = {}  # (machine id, hour start in ms) -> dollars
         self.cost_calls: list[tuple[int, int]] = []  # (since, until) of each stats call
         self.costs_error: Exception | None = None
+        # The kinds whose Secret each next create_sandbox finds gone, as when a PUT /credentials deletes
+        # the Secret and creates it again, and the extra kinds each next credentials() lists though
+        # their Secret is already gone.
+        self.gone_at_create: list[set[str]] = []
+        self.listed_but_gone: list[set[str]] = []
 
     def bill(self, machine_id: str, hour_ms: int, usd: float) -> None:
         """Modal's stats report usd for the machine's sandboxes in the hour that starts at hour_ms."""
@@ -94,6 +99,9 @@ class FakeCloud:
     def create_sandbox(self, *, t3_version: str, image_id: str | None, args: dict, env: dict[str, str], credentials: list[str]) -> str:
         if self.fail_with:
             raise RuntimeError(self.fail_with)
+        gone = self.gone_at_create.pop(0) if self.gone_at_create else set()
+        if missing := [k for k in credentials if k not in self.secrets or k in gone]:
+            raise MissingCredential(f"the Secret for {missing[0]} no longer exists")
         if args["name"] in self.running:
             return self.running[args["name"]]
         self.created.append({"t3_version": t3_version, "image": image_id, "env": env, "credentials": credentials, **args})
@@ -136,7 +144,8 @@ class FakeCloud:
         self.secrets[kind] = {"values": values, "setAt": NOW_MS}
 
     def credentials(self) -> dict[str, int]:
-        return {kind: s["setAt"] for kind, s in self.secrets.items()}
+        listed = {kind: s["setAt"] for kind, s in self.secrets.items()}
+        return listed | dict.fromkeys(self.listed_but_gone.pop(0) if self.listed_but_gone else (), NOW_MS)
 
     def delete_credential(self, kind: str) -> bool:
         return self.secrets.pop(kind, None) is not None
@@ -918,6 +927,81 @@ def test_putting_a_credential_again_replaces_it(client, cloud):
     put_claude(client, {"values": {"CLAUDE_CODE_OAUTH_TOKEN": TOKEN + "2"}})
 
     assert cloud.secrets["claude"]["values"] == {"CLAUDE_CODE_OAUTH_TOKEN": TOKEN + "2"}
+
+
+GH_TOKEN = "github_pat_" + "y" * 40
+GITHUB = {"GH_TOKEN": GH_TOKEN, "GIT_USER_NAME": "Ada Lovelace", "GIT_USER_EMAIL": "1+ada@users.noreply.github.com"}
+
+
+def put_github(client, values):
+    return client.put("/credentials/github", content=json.dumps({"values": values}), headers={**AUTH, "Content-Type": "application/json"})
+
+
+def test_putting_the_github_token_name_and_email_stores_them_as_the_github_secret(client, cloud):
+    r = put_github(client, GITHUB)
+
+    assert (r.status_code, r.json()) == (200, {})
+    assert cloud.secrets == {"github": {"values": GITHUB, "setAt": NOW_MS}}
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"GH_TOKEN": GH_TOKEN, "GIT_USER_NAME": "Ada Lovelace"},
+        {"GH_TOKEN": GH_TOKEN, "GIT_USER_EMAIL": GITHUB["GIT_USER_EMAIL"]},
+        {**GITHUB, "GIT_AUTHOR_NAME": "Ada"},
+        {**GITHUB, "GH_TOKEN": GH_TOKEN[:20] + " " + GH_TOKEN[20:]},
+        {**GITHUB, "GIT_USER_NAME": ""},
+        {**GITHUB, "GIT_USER_NAME": "   "},
+        {**GITHUB, "GIT_USER_NAME": "Ada\nLovelace"},
+        {**GITHUB, "GIT_USER_NAME": "Ada\tLovelace"},
+        {**GITHUB, "GIT_USER_NAME": "Ada\x7f"},
+        {**GITHUB, "GIT_USER_NAME": "Ada <Lovelace"},
+        {**GITHUB, "GIT_USER_NAME": "Ada> Lovelace"},
+        {**GITHUB, "GIT_USER_NAME": "a" * 257},
+        # C1 control characters, which git keeps and terminals garble.
+        {**GITHUB, "GIT_USER_NAME": "Ada\x80"},
+        {**GITHUB, "GIT_USER_NAME": "Ada\x85"},
+        {**GITHUB, "GIT_USER_NAME": "Ada\x9f"},
+        # Names git strips to nothing, so every commit fails. Git 2.39, the image's, strips spaces and
+        # . , : ; < > " \ ' from both ends.
+        {**GITHUB, "GIT_USER_NAME": "..."},
+        {**GITHUB, "GIT_USER_NAME": ". , : ;"},
+        {**GITHUB, "GIT_USER_NAME": "\"'\\"},
+        {**GITHUB, "GIT_USER_NAME": 7},
+        {**GITHUB, "GIT_USER_EMAIL": ""},
+        {**GITHUB, "GIT_USER_EMAIL": "ada @example.com"},
+        {**GITHUB, "GIT_USER_EMAIL": "ada@example.com>"},
+        {**GITHUB, "GIT_USER_EMAIL": "<ada@example.com"},
+        {**GITHUB, "GIT_USER_EMAIL": "adé@example.com"},
+        {**GITHUB, "GIT_USER_EMAIL": "ada@example.com\n"},
+        {**GITHUB, "GIT_USER_EMAIL": "a" * 245 + "@example.com"},
+    ],
+)
+def test_a_bad_github_credential_is_refused_without_echoing_it(client, cloud, values):
+    r = put_github(client, values)
+
+    assert (r.status_code, r.json()["error"]) == (400, "invalid_credential")
+    assert GH_TOKEN not in r.text
+    assert cloud.secrets == {}
+
+
+@pytest.mark.parametrize(
+    "name,email",
+    [
+        ("José da Silva", "1+ada@users.noreply.github.com"),
+        ("a" * 256, "a" * 244 + "@example.com"),
+        ("Ada Lovelace Jr.", "ada@example.com"),
+        ("O'Neil", "ada@example.com"),
+        ("... a", "ada@example.com"),
+        ("Ada\xa0", "ada@example.com"),
+    ],
+)
+def test_a_name_with_spaces_and_letters_beyond_ascii_and_values_of_256_characters_are_accepted(client, cloud, name, email):
+    r = put_github(client, {**GITHUB, "GIT_USER_NAME": name, "GIT_USER_EMAIL": email})
+
+    assert r.status_code == 200
+    assert cloud.secrets["github"]["values"] == {**GITHUB, "GIT_USER_NAME": name, "GIT_USER_EMAIL": email}
 
 
 def test_a_write_that_cannot_get_the_lease_answers_503_state_locked(tmp_path, cloud):

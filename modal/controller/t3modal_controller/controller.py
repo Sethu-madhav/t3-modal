@@ -92,11 +92,23 @@ class InvalidName(ValueError):
 
 # A token is printable ASCII with no spaces. A token copied from a wrapped terminal line holds
 # spaces, and Anthropic refuses it.
-_TOKEN = re.compile(r"[!-~]+")
+_TOKEN = (re.compile(r"[!-~]+"), "must be printable ASCII with no spaces or line breaks")
+# init.sh writes the commit name and email to /etc/gitconfig at every boot (§12.2). Git drops < and >
+# from an identity, and the 256-character cap keeps a pasted file out of the config. Git 2.39, the
+# image's, strips spaces and . , : ; < > " \ ' from both ends of a name, and refuses to commit with a
+# name it strips to nothing.
+_GIT_NAME = (
+    re.compile(r"(?=.*[^\s.,:;\"\\'])[^\x00-\x1f\x7f-\x9f<>]{1,256}"),
+    "must be 1 to 256 characters with no control characters, < or >, and not only spaces and . , : ; \" \\ '",
+)
+_GIT_EMAIL = (re.compile(r"[!-;=?-~]{1,256}"), "must be 1 to 256 printable ASCII characters with no spaces, < or >")
 
-# The keys each credential kind holds, and the form of each value (§11.3). A machine gets them as
-# environment variables.
-CREDENTIAL_KEYS = {"claude": {"CLAUDE_CODE_OAUTH_TOKEN": _TOKEN}}
+# The keys each credential kind holds, and the form of each value with the rule it states (§11.3,
+# §12.2). A machine gets them as environment variables.
+CREDENTIAL_KEYS = {
+    "claude": {"CLAUDE_CODE_OAUTH_TOKEN": _TOKEN},
+    "github": {"GH_TOKEN": _TOKEN, "GIT_USER_NAME": _GIT_NAME, "GIT_USER_EMAIL": _GIT_EMAIL},
+}
 
 
 class UnknownCredentialKind(KeyError):
@@ -105,6 +117,11 @@ class UnknownCredentialKind(KeyError):
 
 class InvalidCredential(ValueError):
     """The message never repeats the values, since they are secrets."""
+
+
+class MissingCredential(LookupError):
+    """A credential Secret that a sandbox was to get no longer exists. A PUT /credentials deletes the
+    Secret before it creates it again, and a DELETE removes it, so a wake can meet one gone (§11.3)."""
 
 
 def check_name(name: str) -> None:
@@ -117,7 +134,7 @@ def check_t3_version(t3_version: str) -> None:
         raise InvalidT3Version(f"t3Version {t3_version!r} is not a version number such as 0.1.10")
 
 
-def credential_keys(kind: str) -> dict[str, re.Pattern[str]]:
+def credential_keys(kind: str) -> dict[str, tuple[re.Pattern[str], str]]:
     if kind not in CREDENTIAL_KEYS:
         raise UnknownCredentialKind(kind)
     return CREDENTIAL_KEYS[kind]
@@ -131,7 +148,8 @@ class Cloud(Protocol):
     ) -> str:
         """Boots image_id, or the base image for t3_version if it is None. env reaches the sandbox in
         an ephemeral Secret, never in the image or a command line.
-        credentials names the kinds whose Secrets the sandbox also gets. If a sandbox named
+        credentials names the kinds whose Secrets the sandbox also gets. Raises MissingCredential
+        if one of those Secrets no longer exists. If a sandbox named
         args["name"] is running, returns its id and creates nothing (§6.6)."""
         ...
     def connect(self, sandbox_id: str, port: int) -> Endpoint: ...
@@ -659,19 +677,31 @@ class Controller:
             # Newest first. A wake never falls back to the base image, which would hide that the
             # machine's files are missing (§6.6).
             candidates: list[Image | None] = list(m.images) or [None]
+            def create(image: Image | None) -> str:
+                return self.cloud.create_sandbox(
+                    t3_version=m.t3_version,
+                    image_id=None if image is None else image.id,
+                    args=sandbox_args(m, res),
+                    env=self.sandbox_env(m.id),
+                    credentials=credentials,
+                )
+
             for tried, image in enumerate(candidates):
                 try:
-                    sandbox_id = self.cloud.create_sandbox(
-                        t3_version=m.t3_version,
-                        image_id=None if image is None else image.id,
-                        args=sandbox_args(m, res),
-                        env=self.sandbox_env(m.id),
-                        credentials=credentials,
-                    )
+                    try:
+                        sandbox_id = create(image)
+                    except MissingCredential:
+                        # A credential changed while this wake ran, which says nothing about the
+                        # image. Try the same image once more with the Secrets that exist now.
+                        traceback.print_exc()
+                        credentials = sorted(self.cloud.credentials())
+                        sandbox_id = create(image)
                     endpoints = {"t3": self.cloud.connect(sandbox_id, T3_PORT), "daemon": self.cloud.connect(sandbox_id, DAEMON_PORT)}
                     if op["kind"] == "wake" and not self.cloud.wait_for_daemon(sandbox_id, endpoints["daemon"], self.machine_secret(m.id)):
                         raise BootFailed(f"the daemon didn't answer within {BOOT_LIMIT_S} s")
                     break
+                except MissingCredential:
+                    raise  # fails the operation, and never moves an image to failedImages
                 except Exception:
                     if tried == len(candidates) - 1:
                         raise
@@ -931,9 +961,9 @@ class Controller:
         keys = credential_keys(kind)
         if not isinstance(values, dict) or set(values) != set(keys):
             raise InvalidCredential(f"values must hold exactly {sorted(keys)}")
-        for key, form in keys.items():
+        for key, (form, rule) in keys.items():
             if not isinstance(values[key], str) or not form.fullmatch(values[key]):
-                raise InvalidCredential(f"{key} must be printable ASCII with no spaces or line breaks")
+                raise InvalidCredential(f"{key} {rule}")
         self.cloud.put_credential(kind, values)
 
     def delete_credential(self, kind: str) -> bool:

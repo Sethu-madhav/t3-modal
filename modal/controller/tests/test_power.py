@@ -137,6 +137,65 @@ def test_a_wake_whose_images_all_fail_never_boots_the_base_image_and_keeps_them_
     assert m["failedImages"] == []
 
 
+def put_github(cloud):
+    cloud.secrets["github"] = {"values": {"GH_TOKEN": "t", "GIT_USER_NAME": "n", "GIT_USER_EMAIL": "e"}, "setAt": NOW_MS}
+
+
+def test_a_wake_that_meets_a_credential_secret_being_replaced_boots_the_newest_image_with_it(client, cloud):
+    # A PUT /credentials deletes the Secret and creates it again, so a wake between the two finds it
+    # gone. That says nothing about the image.
+    machine_id, _ = a_machine_with_two_sleep_images(client)
+    put_github(cloud)
+    cloud.gone_at_create = [{"github"}]
+
+    r = wake(client, machine_id)
+
+    assert client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()["status"] == "done"
+    m = machine(client, machine_id)
+    assert (m["power"], cloud.booted[m["sandboxId"]]) == ("running", "im-2")
+    assert cloud.created[-1]["credentials"] == ["github"]
+    assert [i["id"] for i in m["images"]] == ["im-2", "im-1"]
+    assert (m["failedImages"], m["restoredFromPrevious"]) == ([], False)
+
+
+def test_a_wake_that_meets_a_deleted_credential_secret_boots_the_newest_image_without_it(client, cloud):
+    machine_id, _ = a_machine_with_two_sleep_images(client)
+    cloud.listed_but_gone = [{"github"}]
+
+    r = wake(client, machine_id)
+
+    assert client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()["status"] == "done"
+    m = machine(client, machine_id)
+    assert cloud.booted[m["sandboxId"]] == "im-2"
+    assert cloud.created[-1]["credentials"] == []
+    assert ([i["id"] for i in m["images"]], m["failedImages"]) == (["im-2", "im-1"], [])
+
+
+def test_a_wake_that_finds_a_credential_secret_gone_twice_fails_and_keeps_every_image(client, cloud):
+    machine_id, _ = a_machine_with_two_sleep_images(client)
+    cloud.listed_but_gone = [{"github"}, {"github"}]
+    created = len(cloud.created)
+
+    r = wake(client, machine_id)
+
+    op = client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()
+    assert op["status"] == "failed"
+    assert "github" in op["error"]
+    m = machine(client, machine_id)
+    assert (m["power"], len(cloud.created)) == ("stopped", created)
+    assert ([i["id"] for i in m["images"]], m["failedImages"]) == (["im-2", "im-1"], [])
+
+
+def test_a_create_attaches_the_github_secret_and_so_does_a_wake(client, cloud):
+    put_github(cloud)
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    sleep(client, machine_id, secret, sandbox_id)
+
+    wake(client, machine_id)
+
+    assert [c["credentials"] for c in cloud.created] == [["github"], ["github"]]
+
+
 def test_a_third_sleep_keeps_the_two_newest_images_and_deletes_the_oldest(client, cloud):
     machine_id, secret = a_machine_with_two_sleep_images(client)
     wake(client, machine_id)

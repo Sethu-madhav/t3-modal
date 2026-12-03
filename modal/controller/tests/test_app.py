@@ -1,3 +1,6 @@
+import pytest
+
+
 def test_the_controller_deploys_as_t3modal_controller():
     from app import app
 
@@ -314,3 +317,43 @@ def test_a_sandbox_whose_tags_cannot_be_read_is_skipped_and_the_rest_are_listed(
 
     assert app.ModalCloud().list_sandboxes() == {"sb-2": "m_b"}
     assert "the sandbox exited" in capsys.readouterr().err
+
+
+def a_create_that_raises(monkeypatch, error, secrets_left):
+    """ModalCloud whose Sandbox.create raises error, with secrets_left the credential kinds whose
+    Secrets still exist."""
+    import modal
+
+    import app
+
+    def create(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(modal.App, "lookup", staticmethod(lambda name: object()))
+    monkeypatch.setattr(modal.Image, "from_id", staticmethod(lambda image_id: image_id))
+    monkeypatch.setattr(modal.Secret, "from_dict", staticmethod(lambda env: env))
+    monkeypatch.setattr(modal.Secret, "from_name", staticmethod(lambda name: name))
+    monkeypatch.setattr(modal.Sandbox, "create", staticmethod(create))
+    cloud = app.ModalCloud()
+    monkeypatch.setattr(cloud, "credentials", lambda: dict.fromkeys(secrets_left, 0))
+    return lambda: cloud.create_sandbox(t3_version="0.1.10", image_id="im-1", args={"name": "m-abc123"}, env={}, credentials=["claude", "github"])
+
+
+def test_a_create_that_fails_while_a_credential_secret_is_gone_raises_missing_credential(monkeypatch):
+    import modal
+
+    from t3modal_controller.controller import MissingCredential
+
+    create = a_create_that_raises(monkeypatch, modal.exception.NotFoundError("Secret not found"), ["claude"])
+
+    with pytest.raises(MissingCredential, match="github"):
+        create()
+
+
+def test_a_create_that_fails_with_every_credential_secret_there_raises_its_own_error(monkeypatch):
+    import modal
+
+    create = a_create_that_raises(monkeypatch, modal.exception.NotFoundError("Image not found"), ["claude", "github"])
+
+    with pytest.raises(modal.exception.NotFoundError, match="Image not found"):
+        create()
