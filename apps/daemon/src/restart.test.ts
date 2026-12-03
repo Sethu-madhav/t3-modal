@@ -3,7 +3,7 @@ import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { createRestarter, KILL_AFTER_MS, type RestarterOptions } from "./restart.ts";
+import { createRestarter, KILL_AFTER_MS, START_TIMEOUT_MS, type RestarterOptions } from "./restart.ts";
 import { alive, cleanUp, fakeSupervisor, tempDir } from "./testkit.ts";
 
 after(cleanUp);
@@ -69,8 +69,9 @@ test("a T3 that ignores SIGTERM gets SIGKILL once killAfterMs has passed, and no
   assert.ok(r.logs.some((l) => l.includes("SIGKILL")));
 });
 
-test("T3 gets 10 s to stop before SIGKILL", () => {
+test("T3 gets 10 s to stop before SIGKILL and 65 s to start again", () => {
   assert.equal(KILL_AFTER_MS, 10_000);
+  assert.equal(START_TIMEOUT_MS, 65_000);
 });
 
 test("when stopping fails, the hold is removed and the restart fails", async () => {
@@ -98,17 +99,36 @@ test("when T3 doesn't start again in time, the restart fails and the hold is gon
   assert.equal(existsSync(join(dir, "t3.hold")), false);
 });
 
-for (const text of ["", "0", "-1", "abc"]) {
+for (const text of ["", "0", "1", "-1", "abc", "2147483648", "99999999999999999999", String(process.pid)]) {
   test(`a PID file holding ${JSON.stringify(text)} signals nothing and counts as T3 still running`, async () => {
     const dir = tempDir();
     writeFileSync(join(dir, "t3.pid"), text);
-    const r = restarter(dir, { killAfterMs: 50, giveUpMs: 50 });
+    const signalled: number[] = [];
+    const r = restarter(dir, {
+      killAfterMs: 50,
+      giveUpMs: 50,
+      kill: (pid) => {
+        signalled.push(pid);
+      },
+    });
 
     await assert.rejects(r.restart(), /did not stop/);
 
+    assert.deepEqual(signalled, []);
     assert.equal(existsSync(join(dir, "t3.hold")), false);
   });
 }
+
+test("PID boundaries 2 and 2147483647 are valid PIDs", async () => {
+  for (const valid of [2, 2_147_483_647]) {
+    if (valid === process.pid) continue;
+    const dir = tempDir();
+    const r = restarter(dir, { settleMs: 20 });
+    const p = r.restart();
+    setTimeout(() => writeFileSync(join(dir, "t3.pid"), `${valid}\n`), 40);
+    assert.equal(await p, valid);
+  }
+});
 
 test("an empty PID file during stop is read again until the real PID appears and stops", async () => {
   const dir = tempDir();

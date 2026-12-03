@@ -2,8 +2,8 @@
  * Provisioning (implementation.md §7.4). The daemon's POST /provision runs it, and running it twice
  * changes nothing the second time.
  */
-import { execFile } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export type ProvisionOptions = {
@@ -22,6 +22,8 @@ export type ProvisionOptions = {
   installUrl: string;
   /** Restarts T3 through init.sh's loop, so it runs the version just installed. */
   restartT3: () => Promise<unknown>;
+  /** How long install.sh may run before it is killed. Defaults to INSTALL_TIMEOUT_MS. */
+  installTimeoutMs?: number;
   log: (line: string) => void;
 };
 
@@ -44,14 +46,17 @@ export type Provisioner = ReturnType<typeof createProvisioner>;
  */
 export const TOKEN_TTL = "3650d";
 
-/** How long downloading install.sh and running it may take. It downloads T3's release, about 100 MB. */
+/** How long running install.sh may take. It downloads T3's release, about 100 MB. */
 const INSTALL_TIMEOUT_MS = 10 * 60_000;
+/** The largest install.sh download the provisioner will buffer. */
+export const MAX_INSTALLER_BYTES = 1024 * 1024;
 
 export function createProvisioner(opts: ProvisionOptions) {
   const settingsPath = join(opts.home, ".t3", "userdata", "settings.json");
   const configPath = join(opts.home, ".t3modal", "config.json");
   const daemonPath = join(opts.home, ".t3modal", "daemon.mjs");
   const installerPath = join(opts.home, ".t3modal", "t3-install.sh");
+  const restartPendingPath = join(opts.home, ".t3modal", "t3-restart-pending");
   /** config.json holds the read-only token, so only the user t3 may read it. */
   const writeConfig = (config: Record<string, unknown>) => writeAtomic(configPath, JSON.stringify(config, null, 2) + "\n", 0o600);
 
@@ -77,20 +82,47 @@ export function createProvisioner(opts: ProvisionOptions) {
   async function installT3(version: string): Promise<void> {
     const got = await fetch(opts.installUrl, { signal: AbortSignal.timeout(60_000) });
     if (!got.ok) throw new Error(`downloading install.sh failed: HTTP ${got.status}`);
-    const script = Buffer.from(await got.arrayBuffer());
+    const script = await readBounded(got, MAX_INSTALLER_BYTES);
     if (script.length === 0) throw new Error("downloading install.sh returned an empty script");
     mkdirSync(dirname(installerPath), { recursive: true });
     rmSync(installerPath, { force: true });
     try {
       writeFileSync(installerPath, script, { mode: 0o600 });
-      await new Promise<void>((resolve, reject) => {
-        execFile("sh", [installerPath], { env: { ...baseEnv(), T3CODE_VERSION: version }, timeout: INSTALL_TIMEOUT_MS, cwd: opts.home }, (error) =>
-          error ? reject(new Error(`installing T3 ${version} failed: ${error.code ?? error.signal}`)) : resolve(),
-        );
-      });
+      await runInstaller(version);
     } finally {
       rmSync(installerPath, { force: true });
     }
+  }
+
+  /** Runs the downloaded install.sh with stdio ignored so verbose progress output never hits a buffer cap. */
+  function runInstaller(version: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const child = spawn("sh", [installerPath], {
+        env: { ...baseEnv(), T3CODE_VERSION: version },
+        cwd: opts.home,
+        stdio: "ignore",
+        detached: true,
+      });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          process.kill(-child.pid!, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      }, opts.installTimeoutMs ?? INSTALL_TIMEOUT_MS);
+      child.once("error", (error) => {
+        clearTimeout(timer);
+        reject(new Error(`installing T3 ${version} failed: ${(error as NodeJS.ErrnoException).code ?? error.message}`));
+      });
+      child.once("close", (code, signal) => {
+        clearTimeout(timer);
+        if (timedOut) reject(new Error(`installing T3 ${version} timed out`));
+        else if (code === 0) resolve();
+        else reject(new Error(`installing T3 ${version} failed: ${code ?? signal}`));
+      });
+    });
   }
 
   /** Mints a T3 session token with the given scopes. The token comes back on stdout, never in argv. */
@@ -109,7 +141,11 @@ export function createProvisioner(opts: ProvisionOptions) {
       await installT3(req.t3Version);
       const now = await installedT3Version();
       if (now !== req.t3Version) throw new Error(`t3 --version reports ${now} after installing ${req.t3Version}`);
+      writeAtomic(restartPendingPath, "", 0o600);
+    }
+    if (existsSync(restartPendingPath)) {
       await opts.restartT3();
+      rmSync(restartPendingPath, { force: true });
     }
 
     // T3 watches settings.json and takes the change without a restart.
@@ -206,6 +242,29 @@ function readOrNull(path: string): Buffer | null {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw e;
   }
+}
+
+/** Reads a fetch response up to maxBytes while streaming, cancelling the stream if it passes the limit. */
+async function readBounded(res: Response, maxBytes: number): Promise<Buffer> {
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error(`downloading install.sh failed: response over ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks);
 }
 
 /** Writes a file through a temporary file and a rename, so no reader sees half of it. */

@@ -9,7 +9,7 @@ import { createHeartbeat } from "./heartbeat.ts";
 import { createIdle } from "./idle.ts";
 import { createProvisioner } from "./provision.ts";
 import { loadRestored } from "./restored.ts";
-import { createRestarter, KILL_AFTER_MS } from "./restart.ts";
+import { createRestarter, KILL_AFTER_MS, START_TIMEOUT_MS } from "./restart.ts";
 import { createDaemon } from "./server.ts";
 
 const PORT = 3774;
@@ -55,7 +55,7 @@ const restarter = createRestarter({
   settleMs: 500,
   killAfterMs: KILL_AFTER_MS,
   giveUpMs: 5_000,
-  startTimeoutMs: 15_000,
+  startTimeoutMs: START_TIMEOUT_MS,
   log,
 });
 

@@ -451,16 +451,18 @@ function createIdle(opts) {
 }
 
 // apps/daemon/src/provision.ts
-import { execFile } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync as readFileSync2, renameSync, rmSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync as readFileSync2, renameSync, rmSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { dirname, join } from "node:path";
 var TOKEN_TTL = "3650d";
 var INSTALL_TIMEOUT_MS = 10 * 60000;
+var MAX_INSTALLER_BYTES = 1024 * 1024;
 function createProvisioner(opts) {
   const settingsPath = join(opts.home, ".t3", "userdata", "settings.json");
   const configPath = join(opts.home, ".t3modal", "config.json");
   const daemonPath = join(opts.home, ".t3modal", "daemon.mjs");
   const installerPath = join(opts.home, ".t3modal", "t3-install.sh");
+  const restartPendingPath = join(opts.home, ".t3modal", "t3-restart-pending");
   const writeConfig = (config) => writeAtomic(configPath, JSON.stringify(config, null, 2) + `
 `, 384);
   const baseEnv = () => ({ HOME: opts.home, PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" });
@@ -478,19 +480,49 @@ function createProvisioner(opts) {
     const got = await fetch(opts.installUrl, { signal: AbortSignal.timeout(60000) });
     if (!got.ok)
       throw new Error(`downloading install.sh failed: HTTP ${got.status}`);
-    const script = Buffer.from(await got.arrayBuffer());
+    const script = await readBounded(got, MAX_INSTALLER_BYTES);
     if (script.length === 0)
       throw new Error("downloading install.sh returned an empty script");
     mkdirSync(dirname(installerPath), { recursive: true });
     rmSync(installerPath, { force: true });
     try {
       writeFileSync2(installerPath, script, { mode: 384 });
-      await new Promise((resolve, reject) => {
-        execFile("sh", [installerPath], { env: { ...baseEnv(), T3CODE_VERSION: version }, timeout: INSTALL_TIMEOUT_MS, cwd: opts.home }, (error) => error ? reject(new Error(`installing T3 ${version} failed: ${error.code ?? error.signal}`)) : resolve());
-      });
+      await runInstaller(version);
     } finally {
       rmSync(installerPath, { force: true });
     }
+  }
+  function runInstaller(version) {
+    return new Promise((resolve, reject) => {
+      const child = spawn("sh", [installerPath], {
+        env: { ...baseEnv(), T3CODE_VERSION: version },
+        cwd: opts.home,
+        stdio: "ignore",
+        detached: true
+      });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      }, opts.installTimeoutMs ?? INSTALL_TIMEOUT_MS);
+      child.once("error", (error) => {
+        clearTimeout(timer);
+        reject(new Error(`installing T3 ${version} failed: ${error.code ?? error.message}`));
+      });
+      child.once("close", (code, signal) => {
+        clearTimeout(timer);
+        if (timedOut)
+          reject(new Error(`installing T3 ${version} timed out`));
+        else if (code === 0)
+          resolve();
+        else
+          reject(new Error(`installing T3 ${version} failed: ${code ?? signal}`));
+      });
+    });
   }
   async function mint(scopes, label) {
     const scopeArgs = scopes.flatMap((s) => ["--scope", s]);
@@ -507,7 +539,11 @@ function createProvisioner(opts) {
       const now = await installedT3Version();
       if (now !== req.t3Version)
         throw new Error(`t3 --version reports ${now} after installing ${req.t3Version}`);
+      writeAtomic(restartPendingPath, "", 384);
+    }
+    if (existsSync(restartPendingPath)) {
       await opts.restartT3();
+      rmSync(restartPendingPath, { force: true });
     }
     const settings = readJsonFile(settingsPath);
     if (settings.linkedEnvironmentsEnabled !== true) {
@@ -590,6 +626,29 @@ function readOrNull(path) {
     throw e;
   }
 }
+async function readBounded(res, maxBytes) {
+  if (!res.body)
+    return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;; ) {
+      const { done, value } = await reader.read();
+      if (done)
+        break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error(`downloading install.sh failed: response over ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks);
+}
 function writeAtomic(path, text, mode) {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
@@ -648,6 +707,8 @@ import { mkdirSync as mkdirSync3, readFileSync as readFileSync4, rmSync as rmSyn
 import { join as join2 } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 var KILL_AFTER_MS = 1e4;
+var START_TIMEOUT_MS = 65000;
+var MAX_PID = 2147483647;
 function createRestarter(opts) {
   const pidPath = join2(opts.stateDir, "t3.pid");
   const holdPath = join2(opts.stateDir, "t3.hold");
@@ -662,7 +723,10 @@ function createRestarter(opts) {
         return null;
       throw e;
     }
-    return /^[1-9][0-9]*\n?$/.test(text) ? Number(text.trim()) : "unknown";
+    if (!/^[1-9][0-9]*\n?$/.test(text))
+      return "unknown";
+    const n = Number(text.trim());
+    return Number.isSafeInteger(n) && n > 1 && n <= MAX_PID && n !== process.pid ? n : "unknown";
   }
   function signal(pid, sig) {
     try {
@@ -798,18 +862,11 @@ function createDaemon(opts) {
       });
     }
     if (req.method === "POST" && path === "/provision")
-      return provisionRoute.handle(req, res);
+      return provisionRoute.provision(req, res);
     if (req.method === "POST" && path === "/restored")
       return void restored(req, res, opts, status);
-    if (req.method === "POST" && path === "/restart-t3") {
-      if (provisionRoute.restarting())
-        return send(res, 503, { error: "restarting" }, { connection: "close" });
-      return void opts.restartT3().then((pid) => send(res, 200, { pid }), (e) => {
-        const message = e instanceof Error ? e.message : String(e);
-        opts.log(`restart-t3 failed: ${message}`);
-        send(res, 500, { error: "restart_failed", message });
-      });
-    }
+    if (req.method === "POST" && path === "/restart-t3")
+      return provisionRoute.restartT3(res);
     return send(res, 404, { error: "not_found" });
   });
 }
@@ -854,7 +911,7 @@ function provisionHandler(opts) {
     exited = true;
     opts.restartSelf();
   };
-  const handle = (req, res) => void readJson(req).then((body) => {
+  const provision = (req, res) => void readJson(req).then((body) => {
     if (body === undefined)
       return send(res, 400, { error: "bad_request" }, { connection: "close" });
     const request = provisionRequest(body);
@@ -892,7 +949,20 @@ function provisionHandler(opts) {
       send(res, 500, { error: "provision_failed", message });
     });
   });
-  return { handle, restarting: () => restarting };
+  const restartT3 = (res) => {
+    const run = provisioning.then(() => restarting ? null : opts.restartT3());
+    provisioning = run.catch(() => {});
+    run.then((pid) => {
+      if (pid === null)
+        return send(res, 503, { error: "restarting" }, { connection: "close" });
+      send(res, 200, { pid });
+    }, (e) => {
+      const message = e instanceof Error ? e.message : String(e);
+      opts.log(`restart-t3 failed: ${message}`);
+      send(res, 500, { error: "restart_failed", message });
+    });
+  };
+  return { provision, restartT3 };
 }
 function provisionRequest(body) {
   if (typeof body !== "object" || body === null)
@@ -976,7 +1046,7 @@ var restarter = createRestarter({
   settleMs: 500,
   killAfterMs: KILL_AFTER_MS,
   giveUpMs: 5000,
-  startTimeoutMs: 15000,
+  startTimeoutMs: START_TIMEOUT_MS,
   log
 });
 var provisioner = createProvisioner({

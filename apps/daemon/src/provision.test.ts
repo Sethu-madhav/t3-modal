@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { createProvisioner, type ProvisionOptions } from "./provision.ts";
+import { createProvisioner, MAX_INSTALLER_BYTES, type ProvisionOptions } from "./provision.ts";
 import { cleanUp, fakeInstallSite, installs, machineFiles, tracker } from "./testkit.ts";
 
 after(cleanUp);
@@ -539,11 +539,69 @@ test("an empty install.sh response fails the run without restarting T3", async (
   assert.deepEqual(m.restarts, []);
 });
 
-test("a T3 restart that fails fails the run and records nothing", async () => {
+test("a T3 restart that fails fails the run and records nothing, and retrying finishes the restart without reinstalling", async () => {
   const site = await fakeInstallSite();
-  const m = provisioner(() => ({ installUrl: site.url, restartT3: () => Promise.reject(new Error("T3 did not stop within 15 s")) }));
+  let failRestart = true;
+  let restartCalls = 0;
+  const m = provisioner(() => ({
+    installUrl: site.url,
+    restartT3: async () => {
+      restartCalls++;
+      if (failRestart) throw new Error("T3 did not stop within 15 s");
+      return 4242;
+    },
+  }));
 
   await assert.rejects(m.provision({ t3Version: "0.1.11", mintUpstream: false }), /did not stop/);
-
   assert.equal(m.provisioned(), null);
+  assert.equal(existsSync(join(m.home, ".t3modal", "t3-restart-pending")), true);
+
+  failRestart = false;
+  await m.provision({ t3Version: "0.1.11", mintUpstream: false });
+
+  assert.deepEqual(installs(m.cli), ["0.1.11"]);
+  assert.equal(restartCalls, 2);
+  assert.equal(existsSync(join(m.home, ".t3modal", "t3-restart-pending")), false);
+  assert.deepEqual(m.provisioned(), { t3Version: "0.1.11", revision: "18" });
+
+  // A subsequent run does not restart T3 again once the pending marker is gone.
+  await m.provision({ t3Version: "0.1.11", mintUpstream: false });
+  assert.equal(restartCalls, 2);
+});
+
+test("an install.sh over 1 MiB is rejected while streaming without running sh or restarting T3", async () => {
+  const site = await fakeInstallSite({ body: "#!/bin/sh\n" + "#".repeat(MAX_INSTALLER_BYTES) });
+  const m = provisioner(() => ({ installUrl: site.url }));
+
+  await assert.rejects(m.provision({ t3Version: "0.1.11", mintUpstream: false }), /over 1048576 bytes/);
+
+  assert.deepEqual(installs(m.cli), []);
+  assert.deepEqual(m.restarts, []);
+});
+
+test("an install.sh of exactly 1 MiB and one that prints over 1 MiB both succeed", async () => {
+  const base = `#!/bin/sh
+cli="$HOME/../cli"
+printf '%s\\n' "$T3CODE_VERSION" >>"$cli/installs"
+printf '%s\\n' "$T3CODE_VERSION" >"$cli/version"
+dd if=/dev/zero bs=65536 count=24 2>/dev/null | tr '\\0' 'x'
+`;
+  const pad = "#".repeat(MAX_INSTALLER_BYTES - Buffer.byteLength(base));
+  const site = await fakeInstallSite({ body: base + pad });
+  const m = provisioner(() => ({ installUrl: site.url }));
+
+  await m.provision({ t3Version: "0.1.11", mintUpstream: false });
+
+  assert.deepEqual(installs(m.cli), ["0.1.11"]);
+  assert.equal(m.restarts.length, 1);
+});
+
+test("an install.sh that hangs past installTimeoutMs is killed, cleaned up, and fails without restarting T3", async () => {
+  const site = await fakeInstallSite({ body: "#!/bin/sh\nexec sleep 30\n" });
+  const m = provisioner(() => ({ installUrl: site.url, installTimeoutMs: 150 }));
+
+  await assert.rejects(m.provision({ t3Version: "0.1.11", mintUpstream: false }), /timed out/);
+
+  assert.deepEqual(m.restarts, []);
+  assert.deepEqual(readdirSync(join(m.home, ".t3modal")).filter((n) => n.includes("install")), []);
 });

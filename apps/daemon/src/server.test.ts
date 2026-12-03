@@ -773,6 +773,86 @@ test("POST /restart-t3 answers 503 restarting once a daemon upgrade is exiting",
   assert.equal(t3Restarts.count, 0);
 });
 
+test("POST /restart-t3 queued behind a daemon-upgrading POST /provision gets 503 restarting and never runs", async () => {
+  let releaseProvision!: () => void;
+  let provisionStarted!: () => void;
+  const started = new Promise<void>((r) => (provisionStarted = r));
+  const gate = new Promise<void>((r) => (releaseProvision = r));
+  const { post, t3Restarts } = await daemon({
+    closeOnRestart: false,
+    provisioner: {
+      provision: async () => {
+        provisionStarted();
+        await gate;
+        return { answer: { environmentId: "env-1" }, restartDaemon: true };
+      },
+      provisioned: () => null,
+    },
+  });
+
+  const p = post("/provision", PROVISION);
+  await started;
+  const r = post("/restart-t3");
+  await new Promise((res) => setTimeout(res, 30));
+  releaseProvision();
+
+  const [rp, rr] = await Promise.all([p, r]);
+  assert.equal(rp.status, 200);
+  assert.equal(rr.status, 503);
+  assert.equal(rr.headers.get("connection"), "close");
+  assert.deepEqual(await rr.json(), { error: "restarting" });
+  assert.equal(t3Restarts.count, 0);
+});
+
+test("a daemon-upgrading POST /provision waits for an in-flight POST /restart-t3 to finish before starting or exiting", async () => {
+  const events: string[] = [];
+  let releaseRestart!: () => void;
+  let restartStarted!: () => void;
+  const started = new Promise<void>((r) => (restartStarted = r));
+  const gate = new Promise<void>((r) => (releaseRestart = r));
+  const { post, restarts } = await daemon({
+    closeOnRestart: false,
+    restartT3: async () => {
+      events.push("restart-start");
+      restartStarted();
+      await gate;
+      events.push("restart-end");
+      return 4321;
+    },
+    provisioner: {
+      provision: async () => {
+        events.push("provision-start");
+        return { answer: { environmentId: "env-1" }, restartDaemon: true };
+      },
+      provisioned: () => null,
+    },
+  });
+
+  const rr = post("/restart-t3");
+  await started;
+  const rp = post("/provision", PROVISION);
+  await new Promise((res) => setTimeout(res, 30));
+  assert.deepEqual(events, ["restart-start"]);
+  assert.equal(restarts.count, 0);
+  releaseRestart();
+
+  const [resRestart, resProvision] = await Promise.all([rr, rp]);
+  assert.equal(resRestart.status, 200);
+  assert.deepEqual(await resRestart.json(), { pid: 4321 });
+  assert.equal(resProvision.status, 200);
+  assert.deepEqual(events, ["restart-start", "restart-end", "provision-start"]);
+  assert.equal(restarts.count, 1);
+});
+
+test("a failed POST /restart-t3 does not block the next POST /provision", async () => {
+  const { post } = await daemon({
+    restartT3: () => Promise.reject(new Error("T3 did not stop within 15 s")),
+  });
+
+  assert.equal((await post("/restart-t3")).status, 500);
+  assert.equal((await post("/provision", PROVISION)).status, 200);
+});
+
 test("POST /provision upgrades T3 through the installer and restarts T3", async () => {
   const site = await fakeInstallSite();
   const sup = fakeSupervisor();

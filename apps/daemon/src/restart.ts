@@ -10,6 +10,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 /** How long T3 gets to stop after SIGTERM before it gets SIGKILL. */
 export const KILL_AFTER_MS = 10_000;
+/** How long init.sh may take to start T3 again, covering its crash backoff of up to 60 s. */
+export const START_TIMEOUT_MS = 65_000;
+const MAX_PID = 2_147_483_647;
 
 export type RestarterOptions = {
   /** ~/.t3modal, which holds t3.pid and t3.hold. */
@@ -41,8 +44,8 @@ export function createRestarter(opts: RestarterOptions) {
 
   /**
    * The PID in t3.pid, null when the file is missing, or "unknown" when it holds something else,
-   * such as a PID still being written. 0 and negative numbers would signal process groups, so they
-   * never count as a PID.
+   * such as a PID still being written. 0, negative numbers, PID 1, this daemon's own PID, and
+   * values over INT32_MAX never count as a PID.
    */
   function readPid(): number | null | "unknown" {
     let text: string;
@@ -52,7 +55,9 @@ export function createRestarter(opts: RestarterOptions) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw e;
     }
-    return /^[1-9][0-9]*\n?$/.test(text) ? Number(text.trim()) : "unknown";
+    if (!/^[1-9][0-9]*\n?$/.test(text)) return "unknown";
+    const n = Number(text.trim());
+    return Number.isSafeInteger(n) && n > 1 && n <= MAX_PID && n !== process.pid ? n : "unknown";
   }
 
   /**
