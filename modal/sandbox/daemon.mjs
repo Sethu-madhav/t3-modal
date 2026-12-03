@@ -1,7 +1,7 @@
 // apps/daemon/src/main.ts
-import { readFileSync as readFileSync2 } from "node:fs";
+import { readFileSync as readFileSync3 } from "node:fs";
 import { availableParallelism, homedir } from "node:os";
-import { join } from "node:path";
+import { join as join2 } from "node:path";
 
 // apps/daemon/src/heartbeat.ts
 import { randomBytes } from "node:crypto";
@@ -427,6 +427,130 @@ function createIdle(opts) {
   return { tick, status, activity, keepAwake, schedule };
 }
 
+// apps/daemon/src/provision.ts
+import { execFile } from "node:child_process";
+import { chmodSync, mkdirSync, readFileSync as readFileSync2, renameSync, rmSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { dirname, join } from "node:path";
+var TOKEN_TTL = "3650d";
+function createProvisioner(opts) {
+  const settingsPath = join(opts.home, ".t3", "userdata", "settings.json");
+  const configPath = join(opts.home, ".t3modal", "config.json");
+  const daemonPath = join(opts.home, ".t3modal", "daemon.mjs");
+  const writeConfig = (config) => writeAtomic(configPath, JSON.stringify(config, null, 2) + `
+`, 384);
+  function t3(args) {
+    const env = { HOME: opts.home, PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" };
+    return new Promise((resolve, reject) => {
+      execFile(opts.t3Bin, args, { env, timeout: 60000 }, (error, stdout) => {
+        if (error)
+          reject(new Error(`t3 ${args.slice(0, 3).join(" ")} failed: ${error.code ?? error.signal}`));
+        else
+          resolve(stdout);
+      });
+    });
+  }
+  async function mint(scopes, label) {
+    const scopeArgs = scopes.flatMap((s) => ["--scope", s]);
+    const token = (await t3(["auth", "session", "issue", ...scopeArgs, "--ttl", TOKEN_TTL, "--label", label, "--token-only"])).trim();
+    if (!/^\S+$/.test(token))
+      throw new Error(`t3 auth session issue printed no token`);
+    return token;
+  }
+  async function provision(req) {
+    const settings = readJsonFile(settingsPath);
+    if (settings.linkedEnvironmentsEnabled !== true) {
+      settings.linkedEnvironmentsEnabled = true;
+      writeAtomic(settingsPath, JSON.stringify(settings, null, 2) + `
+`, 384);
+    }
+    const config = readJsonFile(configPath);
+    if (typeof config.t3Token !== "string" || config.t3Token === "") {
+      config.t3Token = await mint(["orchestration:read"], "t3modal-daemon");
+      writeConfig(config);
+    } else if ((statSync(configPath).mode & 511) !== 384) {
+      chmodSync(configPath, 384);
+    }
+    const bundle = readFileSync2(join(opts.sourceDir, "daemon.mjs"));
+    const restartDaemon = !opts.runningBundle.equals(bundle);
+    if (!readOrNull(daemonPath)?.equals(bundle))
+      writeAtomic(daemonPath, bundle, 420);
+    const environmentId = readFileSync2(join(opts.home, ".t3", "userdata", "environment-id"), "utf8").trim();
+    if (environmentId === "")
+      throw new Error("environment-id is empty");
+    const answer = { environmentId };
+    if (req.mintUpstream)
+      answer.upstreamToken = await mint([], "t3modal-proxy");
+    if (restartDaemon)
+      return { answer, restartDaemon };
+    const revision = readFileSync2(join(opts.sourceDir, "revision"), "utf8").trim();
+    if (revision === "")
+      throw new Error("revision is empty");
+    const done = { t3Version: await installedT3Version(), revision };
+    const latest = readJsonFile(configPath);
+    const prev = latest.provisioned;
+    if (prev?.t3Version !== done.t3Version || prev?.revision !== done.revision) {
+      latest.provisioned = done;
+      writeConfig(latest);
+    }
+    return { answer, restartDaemon };
+  }
+  async function installedT3Version() {
+    const version = /[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?/.exec(await t3(["--version"]))?.[0];
+    if (version === undefined)
+      throw new Error("t3 --version printed no version");
+    return version;
+  }
+  function provisioned() {
+    try {
+      const p = readJsonFile(configPath).provisioned ?? null;
+      return p !== null && typeof p.t3Version === "string" && p.t3Version !== "" && typeof p.revision === "string" && p.revision !== "" ? { t3Version: p.t3Version, revision: p.revision } : null;
+    } catch {
+      return null;
+    }
+  }
+  return { provision, provisioned };
+}
+function readJsonFile(path) {
+  let text;
+  try {
+    text = readFileSync2(path, "utf8");
+  } catch (e) {
+    if (e.code === "ENOENT")
+      return {};
+    throw e;
+  }
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    value = undefined;
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    throw new Error(`${path} is not a JSON object`);
+  return value;
+}
+function readOrNull(path) {
+  try {
+    return readFileSync2(path);
+  } catch (e) {
+    if (e.code === "ENOENT")
+      return null;
+    throw e;
+  }
+}
+function writeAtomic(path, text, mode) {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.tmp`;
+  rmSync(tmp, { force: true });
+  try {
+    writeFileSync2(tmp, text, { mode });
+    renameSync(tmp, path);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
 // apps/daemon/src/server.ts
 import { createHash as createHash2, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
@@ -434,6 +558,7 @@ var MAX_FAILURES = 20;
 var FAILURE_WINDOW_MS = 60000;
 var LOCKOUT_MS = 5 * 60000;
 var MAX_BODY_BYTES = 64 * 1024;
+var T3_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$/;
 var MAX_KEEP_AWAKE_MINUTES = 24 * 60;
 function createDaemon(opts) {
   if (!opts.secret)
@@ -441,6 +566,7 @@ function createDaemon(opts) {
   const expected = digest(`Bearer ${opts.secret}`);
   let failures = [];
   let lockedUntil = 0;
+  const provisionRoute = provisionHandler(opts);
   return createServer((req, res) => {
     const now = opts.clock();
     if (now < lockedUntil) {
@@ -457,7 +583,14 @@ function createDaemon(opts) {
     const path = pathOf(req.url ?? "/");
     if (path === null)
       return send(res, 400, { error: "bad_request" });
-    const status = () => ({ machineId: opts.machineId, sandboxId: opts.sandboxId, phase: "active", startedAt: opts.startedAt, ...opts.idle.status() });
+    const status = () => ({
+      machineId: opts.machineId,
+      sandboxId: opts.sandboxId,
+      phase: "active",
+      startedAt: opts.startedAt,
+      ...opts.idle.status(),
+      provisioned: opts.provisioner.provisioned()
+    });
     if (req.method === "GET" && path === "/status")
       return send(res, 200, status());
     if (req.method === "POST" && path === "/activity") {
@@ -476,8 +609,67 @@ function createDaemon(opts) {
         send(res, 200, status());
       });
     }
+    if (req.method === "POST" && path === "/provision")
+      return provisionRoute(req, res);
     return send(res, 404, { error: "not_found" });
   });
+}
+function provisionHandler(opts) {
+  let provisioning = Promise.resolve();
+  let restarting = false;
+  let exited = false;
+  const restartOnce = () => {
+    if (exited)
+      return;
+    exited = true;
+    opts.restartSelf();
+  };
+  return (req, res) => void readJson(req).then((body) => {
+    if (body === undefined)
+      return send(res, 400, { error: "bad_request" }, { connection: "close" });
+    const request = provisionRequest(body);
+    if (request === null)
+      return send(res, 400, { error: "invalid_provision" });
+    const run = provisioning.then(() => {
+      if (restarting)
+        return null;
+      return opts.provisioner.provision(request).then((result) => {
+        if (result.restartDaemon)
+          restarting = true;
+        return result;
+      });
+    });
+    provisioning = run.catch(() => {});
+    run.then((result) => {
+      if (result === null)
+        return send(res, 503, { error: "restarting" }, { connection: "close" });
+      const { answer, restartDaemon } = result;
+      opts.log(`provisioned${answer.upstreamToken === undefined ? "" : " with a new upstream token"}${restartDaemon ? ", restarting for the new daemon" : ""}`);
+      if (restartDaemon) {
+        if (res.destroyed) {
+          restartOnce();
+          return;
+        }
+        res.once("finish", restartOnce);
+        res.once("close", restartOnce);
+        send(res, 200, answer, { connection: "close" });
+        return;
+      }
+      send(res, 200, answer);
+    }, (e) => {
+      const message = e instanceof Error ? e.message : String(e);
+      opts.log(`provision failed: ${message}`);
+      send(res, 500, { error: "provision_failed", message });
+    });
+  });
+}
+function provisionRequest(body) {
+  if (typeof body !== "object" || body === null)
+    return null;
+  const { t3Version, mintUpstream = false } = body;
+  if (typeof t3Version !== "string" || !T3_VERSION.test(t3Version) || typeof mintUpstream !== "boolean")
+    return null;
+  return { t3Version, mintUpstream };
 }
 function readJson(req) {
   return new Promise((resolve) => {
@@ -534,13 +726,20 @@ var idle = createIdle({
   clock: Date.now,
   monotonic: () => performance.now(),
   t3Url: "http://127.0.0.1:3773",
-  configPath: join(home, ".t3modal", "config.json"),
-  dbPath: join(home, ".t3", "userdata", "statev2.sqlite"),
-  readProcStat: () => readFileSync2("/proc/stat", "utf8"),
+  configPath: join2(home, ".t3modal", "config.json"),
+  dbPath: join2(home, ".t3", "userdata", "statev2.sqlite"),
+  readProcStat: () => readFileSync3("/proc/stat", "utf8"),
   cpuCount: availableParallelism(),
-  keepAwakePath: join(home, ".t3modal", "keep-awake-until"),
-  bootId: readFileSync2("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+  keepAwakePath: join2(home, ".t3modal", "keep-awake-until"),
+  bootId: readFileSync3("/proc/sys/kernel/random/boot_id", "utf8").trim(),
   startedAt,
+  log
+});
+var provisioner = createProvisioner({
+  home,
+  sourceDir: "/opt/t3modal",
+  t3Bin: join2(home, ".local", "bin", "t3"),
+  runningBundle: readFileSync3(process.argv[1]),
   log
 });
 var server = createDaemon({
@@ -550,7 +749,12 @@ var server = createDaemon({
   startedAt,
   clock: Date.now,
   log,
-  idle
+  idle,
+  provisioner,
+  restartSelf: () => {
+    log("exiting, so init.sh starts the daemon provisioning installed");
+    process.exit(0);
+  }
 });
 server.listen(PORT, "0.0.0.0", () => log(`listening on ${PORT}`));
 createHeartbeat({

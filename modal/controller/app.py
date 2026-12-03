@@ -9,6 +9,7 @@ real-Modal test suite never touches the real controller, its state or its admin 
 
 import http.client
 import os
+import re
 import time
 import traceback
 import urllib.parse
@@ -27,7 +28,7 @@ SNAPSHOT_TIMEOUT_S = 600
 # CONTROLLER_REVISION: bump it by 1 on every change to what the controller deploys, so setup
 # redeploys (§6.1). That covers modal/controller, modal/sandbox/daemon.mjs, modal/sandbox/init.sh
 # and the machine image's build, because the image copies modal/sandbox in at deploy.
-REVISION = "17"
+REVISION = "18"
 CLAUDE_CODE_VERSION = "2.1.329"  # pinned per release (§7.1)
 NODE_VERSION = "22.23.5"  # pinned per release (§7.1), as NodeSource's nodejs package NODE_VERSION-1nodesource1
 STATE_ROOT = "/state"
@@ -73,6 +74,13 @@ def machine_setup_commands(t3_version: str) -> list[str]:
     ]
 
 
+def revision_command(dest: str = "/opt/t3modal") -> str:
+    """The image build step that records REVISION in dest/revision, which provisioning reports (§7.4)."""
+    if not re.fullmatch(r"[0-9]+", REVISION):
+        raise ValueError(f"REVISION must be a number, not {REVISION!r}")  # it goes into a shell command
+    return f"printf '%s\\n' {REVISION} >{dest}/revision"
+
+
 def machine_image(t3_version: str) -> modal.Image:
     """The base image for machines (§7.1). Modal caches it by its definition, so one T3 version builds once."""
     return (
@@ -83,6 +91,7 @@ def machine_image(t3_version: str) -> modal.Image:
         )
         .run_commands(*machine_setup_commands(t3_version))
         .add_local_dir(SANDBOX_DIR, "/opt/t3modal", copy=True)
+        .run_commands(revision_command())
     )
 
 

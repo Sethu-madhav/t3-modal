@@ -357,3 +357,25 @@ def test_a_create_that_fails_with_every_credential_secret_there_raises_its_own_e
 
     with pytest.raises(modal.exception.NotFoundError, match="Image not found"):
         create()
+
+
+def test_the_machine_image_records_the_controller_revision_for_provisioning(tmp_path):
+    # The daemon's provisioner reads /opt/t3modal/revision and reports it, so the laptop can tell
+    # whether a machine was set up from this deploy's files (§7.4).
+    import subprocess
+
+    from app import REVISION, revision_command
+
+    subprocess.run(["sh", "-c", revision_command(str(tmp_path))], check=True)
+
+    assert (tmp_path / "revision").read_text() == f"{REVISION}\n"
+
+
+@pytest.mark.parametrize("bad", ["18; reboot", "", "18\n", "١٨", "²"])
+def test_a_revision_that_isnt_an_ascii_number_never_reaches_the_build_shell(monkeypatch, bad):
+    import app
+
+    monkeypatch.setattr(app, "REVISION", bad)
+
+    with pytest.raises(ValueError):
+        app.revision_command()

@@ -79,7 +79,7 @@ What t3boat teaches us:
 | `proxy/*`, about 3,000 lines of Rust | A localhost proxy per machine can serve T3 Code while the machine sleeps | v1 captures only the reads T3 Code makes at startup (§10) |
 | `machine/watchdog.mjs` | Idle detection: running agents, actions by a person in T3's SQLite, CPU load, keep-awake, `nextDueAt`, drain with a manifest and acknowledgement | The daemon keeps this logic but sleeps through the controller (§7.3) |
 | `machine/signin.rs` | Agent sign-in by running the login on the machine | Modal has no port forwarding. We use `claude setup-token` and code paste (§11) |
-| `machine/provision.rs`, `provision.sh` | Pinning T3's version to the laptop's T3 Code, minting T3 tokens, `linkedEnvironmentsEnabled` | No systemd on Modal (§7.2) |
+| `machine/provision.rs`, `provision.sh` | Pinning T3's version to the laptop's T3 Code, minting T3 tokens, `linkedEnvironmentsEnabled` | No systemd on Modal (§7.2). The daemon provisions in TypeScript, with no shell script (§7.4) |
 | `machine/mod.rs` | Power states, wake and sleep races, resize policy | Boat's stop and resume, disk expiry and keep-alive wakes don't apply |
 
 ---
@@ -324,7 +324,7 @@ One file per machine, `/state/machines/<machineId>.json`:
   "failedImages": [],              // images a wake couldn't boot. Kept, but never booted, counted or pruned
   "restoredFromPrevious": false,   // the last wake fell back to images[1]. The next sleep clears it
   "memorySnapshotId": null, "memoryChainStartedAt": null,
-  "baseImage": "t3-<t3Version>-<provisionRevision>",
+  "baseImage": "t3-<t3Version>-<revision>",
   "sandboxId": null, "startedAt": 0, "stoppedAt": 0,
   "endpoints": {"t3": {"url": "https://…", "token": "…"}, "daemon": {"url": "https://…", "token": "…"}}, // connect URLs and tokens, made at each wake (ADR 0003)
   "lastSleep": {"sequence": 4812, "acked": true},
@@ -474,14 +474,15 @@ base = (modal.Image.debian_slim(python_version="3.12")
      f"su - t3 -c 'T3CODE_VERSION={t3_version} sh /tmp/t3-install.sh && rm /tmp/t3-install.sh && ~/.local/bin/t3 --version'",
      f"npm i -g @anthropic-ai/claude-code@{claude_version}",
      "git config --system user.name t3modal && git config --system user.email t3modal@localhost")
-  .add_local_dir("sandbox/", "/opt/t3modal", copy=True))   # init.sh, daemon.mjs, provision.sh
+  .add_local_dir("sandbox/", "/opt/t3modal", copy=True)    # init.sh, daemon.mjs
+  .run_commands(f"printf '%s\\n' {revision} >/opt/t3modal/revision"))  # the controller's REVISION, for provisioning
 ```
 
 - Every sandbox runs with `runtime="vm"`. `sudo`, Docker and cgroup CPU stats work only on it, and Modal recommends it for memory snapshots. There is no fallback to the default runtime (ADR 0004). On the default runtime, `sudo` fails because the container sets "no new privileges", and Docker fails on iptables.
 - T3 runs as the user `t3`, not root. Claude Code refuses its skip-permissions mode as root.
 - The image sets a placeholder git identity in the system git config, because T3 can't make a project's first commit without one. `init.sh` replaces it at every boot (§12.2).
 - The image includes Docker, and `init.sh` starts `dockerd` at boot (§7.2). An idle `dockerd` uses about 40 MB and almost no CPU, which fits inside the 1 GiB request that Modal bills anyway.
-- Each t3modal release pins the versions of Node, T3 and Claude Code. The image is keyed by T3 version and provisioning revision.
+- Each t3modal release pins the versions of Node, T3 and Claude Code. The image is keyed by T3 version and the controller's `REVISION`, which the build writes to `/opt/t3modal/revision`.
 - Every download goes to a file before a shell runs it. A failed download piped into `sh` gives it an empty or partial script, which can exit 0 and leave an image with Debian's older Node or no T3. The build also checks the Node version and runs `t3 --version`, so a broken install fails the build.
 
 ### 7.2 `init.sh`, the supervisor
@@ -557,21 +558,30 @@ A person's event in T3's database, such as `thread.created` or `thread.visited`,
 
 The daemon measures idle time with the monotonic clock and reports it as `idleSecs`. A wall-clock read more than 30 s after the last one means a memory restore. It ends any keep-awake, counts as use, and starts the CPU average over. Every check, `GET /status`, `POST /activity`, `POST /keep-awake` and each heartbeat looks for it first, so none acts on state from before the freeze. A keep-awake in force when a check starts counts for that check. A check that fails is logged once until its message changes or it works again.
 
-`GET /status` returns `{machineId, sandboxId, phase, startedAt}` and the fields above. `phase` stays `active` until the sleep work adds the others. `POST /activity` and `POST /keep-awake` answer 200 with the same body.
+`GET /status` returns `{machineId, sandboxId, phase, startedAt}`, the fields above, and `provisioned`. That is `{t3Version, revision}` from the last provisioning run that succeeded, or null before one (§7.4). `phase` stays `active` until the sleep work adds the others. `POST /activity` and `POST /keep-awake` answer 200 with the same body.
 
 The daemon sends a signed heartbeat (§6.7) at start and every 60 s after. It carries `nextDueAt` and `keepAwakeUntil`, both ms since epoch. A keep-awake until the sandbox ends goes as `startedAt` plus 24 hours, because JSON has no infinity. It names its sandbox with `MODAL_SANDBOX_ID`. A heartbeat that fails or gets 409 is logged, and the next one tries again. A memory restore starts a new sandbox but keeps the daemon's old environment, so the memory sleep work must give the daemon its new sandbox id.
 
 `apps/daemon` is TypeScript. `bun run build:daemon` bundles it into `modal/sandbox/daemon.mjs`, which is committed, and `bun run test` fails if the bundle is stale. The machine image copies it to `/opt/t3modal`.
 
-### 7.4 `provision.sh`
+### 7.4 Provisioning: `apps/daemon/src/provision.ts`
 
-The daemon's `/provision` runs it, and running it twice is safe. It:
+The daemon's `POST /provision {t3Version, mintUpstream}` runs it. Running it twice changes nothing the second time. Calls run one at a time, so a second call finds the first one's work done. `t3Version` must look like `0.1.10`, with an optional pre-release part, or the call gets 400 `{"error":"invalid_provision"}`. `mintUpstream` is false when left out, and other keys, such as the machine's name, are ignored. A run:
 - Checks T3's version and reinstalls only during an upgrade.
-- Sets `linkedEnvironmentsEnabled` to true in T3's `settings.json`.
-- Installs or upgrades the daemon under `~/.t3modal/`, then restarts the daemon.
-- Mints the daemon's read-only T3 token once and keeps it in `~/.t3modal/config.json` with mode 0600.
-- When asked, mints the proxy's upstream token and returns `{environmentId, upstreamToken}`. The token goes back once over the daemon's connect URL and is never logged.
+- Sets `linkedEnvironmentsEnabled` to true in T3's `settings.json` and keeps the other settings. T3 watches the file, so this needs no restart. A `settings.json` that isn't a JSON object fails the run and stays as it was.
+- Mints the daemon's read-only T3 token once, with only the `orchestration:read` scope, and keeps it as `t3Token` in `~/.t3modal/config.json` with mode 0600. The idle tracker reads it there at every check (§7.3).
+- Copies `/opt/t3modal/daemon.mjs` to `~/.t3modal/daemon.mjs` when they differ. The daemon reads its own bundle when it starts, because the file may change while it runs. If that bundle differs from the image's, the daemon answers first with `Connection: close` and then exits, and `init.sh` starts the new one. Any queued or later `/provision` call before exit gets 503 `{"error":"restarting"}`. T3 keeps running.
+- When asked, mints the proxy's upstream token with T3's standard client scopes and returns `{environmentId, upstreamToken}`. Each call mints a new token labelled `t3modal-proxy`, and older ones stay valid. The token goes back once over the daemon's connect URL. It is never logged and never stored on the machine. Without `mintUpstream`, the answer is `{environmentId}`.
+- Records `{t3Version, revision}` in `config.json` last, so a run that fails leaves `provisioned` as it was. `t3Version` is what `t3 --version` reports, and `revision` comes from `/opt/t3modal/revision`. A run that installs a new daemon records nothing, because the new daemon's code hasn't run yet. The laptop then sees the old record and calls `/provision` again, and the new daemon records it.
 - Restarts T3 through the hold file only when something T3 depends on changed.
+
+A run that fails answers 500 `{"error":"provision_failed", message}` and logs the message. No message holds a token.
+
+Tokens come from `t3 auth session issue --ttl 3650d --label <label> --token-only`. T3's default lifetime is 30 days, and a machine lives for months. The daemon reads each token from the command's stdout, so no token is ever on a command line. `t3` gets only `HOME`, `PATH` and `LANG`, never the machine secret.
+
+In #12's real-Modal test, a first run with the upstream token took 2.5 s, and a second run 0.8 s. After a run that installed a new bundle, the new daemon answered 2.8 s after the call, and T3 kept its process.
+
+Provisioning installs only the daemon that `/opt/t3modal` holds. A machine that wakes from its own snapshot still has the `/opt/t3modal` from its first boot, so a new deploy's daemon doesn't reach it yet. Issue #59 covers getting new files to existing machines and revoking old upstream tokens.
 
 ---
 
@@ -640,7 +650,7 @@ Power states: `unknown`, `starting`, `running`, `standby`, `stopping`, `stopped`
 
 1. `POST /machines {name, size, t3Version}`. The CLI shows "Preparing image". The first machine on a new T3 version takes 1 to 3 minutes for the image build. Later ones reuse the cached image.
 2. Poll the operation until the machine runs and its URLs are known.
-3. `POST {daemonUrl}/provision {t3Version, name, mintUpstream: true}`, which returns `{environmentId, upstreamToken}`.
+3. `POST {daemonUrl}/provision {t3Version, mintUpstream: true}`, which returns `{environmentId, upstreamToken}` (§7.4).
 4. Apply per-machine sign-ins if the user chose "this machine" mode, such as a GitHub device code or a Claude Code code paste (§11.3, §12.2). Credentials for all machines and the git identity come from the attached Secrets at every boot (§7.2).
 5. `POST /machines/{id}/checkpoint`. Until the first sleep, this snapshot is the only saved copy of the machine's T3 environment id and tokens.
 6. Assign the next free localhost port and save the record. Print the proxy's pairing link and copy it to the clipboard. The link lasts 15 minutes, and `t3modal pair` makes a new one. The user pastes it into T3 Code under Settings, Environments, Add environment (§10.2). In Phase 0, the `t3code://pair?pairingUrl=` deep link did nothing in T3 Code 0.1.11, so v1 doesn't use it.
@@ -658,7 +668,7 @@ Power states: `unknown`, `starting`, `running`, `standby`, `stopping`, `stopped`
    - ends the operation when the daemon's `GET /status` answers through its connect URL, within 60 seconds.
 2. Keep the new connect URLs and tokens in memory. They never go to the state file or the Keychain (§8.5).
 3. Poll `GET {t3Url}/.well-known/t3/environment` until the environment id matches.
-4. If the T3 version or provisioning revision differs, call `/provision`.
+4. If the daemon's `provisioned` in `GET /status` names another T3 version or revision, call `/provision`. A run that upgrades the daemon records nothing, so the laptop calls `/provision` again once the new daemon answers (§7.4).
 5. Tell the daemon about the activity that caused the wake, then send any messages the proxy held (§10.4).
 
 In Phase 0, T3 answered 0.9 to 1.7 s after a memory restore. A fresh boot on the VM runtime took 4.2 to 11.0 s, 5.1 s typical. The controller's cold start, usually 3 to 7 s, and the provisioning check come on top. The proxy holds T3 Code's message meanwhile, so the user doesn't resend it.
@@ -925,7 +935,7 @@ Done on 2026-11-19. Throwaway scripts in `experiments/phase-0/` ran 8 experiment
 
 ### Phase 2: the sandbox, 5 to 6 days
 
-- The base image, `init.sh`, `provision.sh` and the daemon: idle logic, standby, quiesce, database backup, heartbeat, rollover, Claude Code code paste, GitHub device code, `.env` writes and command recording.
+- The base image, `init.sh` and the daemon, including provisioning: idle logic, standby, quiesce, database backup, heartbeat, rollover, Claude Code code paste, GitHub device code, `.env` writes and command recording.
 - Done when, in a sandbox created by the controller:
   - T3 answers through its connect URL, and Modal turns away requests without the token.
   - The daemon reports idle and busy correctly.
@@ -1094,5 +1104,5 @@ t3-modal/
    ├─ controller/app.py         # the deployed Modal app: API and timer
    ├─ controller/requirements.lock
    ├─ controller/tests/
-   └─ sandbox/                  # init.sh, provision.sh; daemon.mjs is copied in at build time
+   └─ sandbox/                  # init.sh, and daemon.mjs, the daemon's committed bundle
 ```

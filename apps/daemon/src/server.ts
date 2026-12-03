@@ -4,12 +4,19 @@
  */
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { ProvisionRequest, ProvisionResult, Provisioned } from "./provision.ts";
 
 /** The part of the idle tracker the routes use. */
 export type IdleRoutes = {
   status: () => object;
   activity: () => void;
   keepAwake: (minutes: number | null) => void;
+};
+
+/** The part of the provisioner the routes use. */
+export type ProvisionRoutes = {
+  provision: (req: ProvisionRequest) => Promise<ProvisionResult>;
+  provisioned: () => Provisioned | null;
 };
 
 export type DaemonOptions = {
@@ -20,6 +27,9 @@ export type DaemonOptions = {
   clock: () => number;
   log: (line: string) => void;
   idle: IdleRoutes;
+  provisioner: ProvisionRoutes;
+  /** Ends this process, so init.sh starts it again from the bundle provisioning installed. */
+  restartSelf: () => void;
 };
 
 /** After MAX_FAILURES failed requests within FAILURE_WINDOW_MS, every request gets 429 for LOCKOUT_MS. */
@@ -28,6 +38,11 @@ export const FAILURE_WINDOW_MS = 60_000;
 export const LOCKOUT_MS = 5 * 60_000;
 /** The largest request body the daemon reads. */
 export const MAX_BODY_BYTES = 64 * 1024;
+/**
+ * A T3 version, as the controller checks it: 0.1.10, or with a pre-release part. [0-9], because \d
+ * also matches other scripts' digits.
+ */
+const T3_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$/;
 /** The longest keep-awake, in minutes. */
 export const MAX_KEEP_AWAKE_MINUTES = 24 * 60;
 
@@ -36,6 +51,7 @@ export function createDaemon(opts: DaemonOptions): Server {
   const expected = digest(`Bearer ${opts.secret}`);
   let failures: number[] = [];
   let lockedUntil = 0;
+  const provisionRoute = provisionHandler(opts);
   return createServer((req, res) => {
     const now = opts.clock();
     if (now < lockedUntil) {
@@ -52,7 +68,14 @@ export function createDaemon(opts: DaemonOptions): Server {
     // Modal's proxy may pass query parameters through, so routes match on the path alone.
     const path = pathOf(req.url ?? "/");
     if (path === null) return send(res, 400, { error: "bad_request" });
-    const status = () => ({ machineId: opts.machineId, sandboxId: opts.sandboxId, phase: "active", startedAt: opts.startedAt, ...opts.idle.status() });
+    const status = () => ({
+      machineId: opts.machineId,
+      sandboxId: opts.sandboxId,
+      phase: "active",
+      startedAt: opts.startedAt,
+      ...opts.idle.status(),
+      provisioned: opts.provisioner.provisioned(),
+    });
     if (req.method === "GET" && path === "/status") return send(res, 200, status());
     if (req.method === "POST" && path === "/activity") {
       opts.idle.activity();
@@ -70,8 +93,69 @@ export function createDaemon(opts: DaemonOptions): Server {
         send(res, 200, status());
       });
     }
+    if (req.method === "POST" && path === "/provision") return provisionRoute(req, res);
     return send(res, 404, { error: "not_found" });
   });
+}
+
+/**
+ * POST /provision (§7.4). Calls run one at a time, so a second call finds the first one's work done.
+ * The daemon restarts only once the answer, which may hold the upstream token, has gone out.
+ */
+function provisionHandler(opts: DaemonOptions): (req: IncomingMessage, res: ServerResponse) => void {
+  let provisioning: Promise<unknown> = Promise.resolve();
+  let restarting = false;
+  let exited = false;
+  const restartOnce = () => {
+    if (exited) return;
+    exited = true;
+    opts.restartSelf();
+  };
+  return (req, res) =>
+    void readJson(req).then((body) => {
+      if (body === undefined) return send(res, 400, { error: "bad_request" }, { connection: "close" });
+      const request = provisionRequest(body);
+      if (request === null) return send(res, 400, { error: "invalid_provision" });
+      const run = provisioning.then(() => {
+        if (restarting) return null;
+        return opts.provisioner.provision(request).then((result) => {
+          if (result.restartDaemon) restarting = true;
+          return result;
+        });
+      });
+      provisioning = run.catch(() => {});
+      run.then(
+        (result) => {
+          if (result === null) return send(res, 503, { error: "restarting" }, { connection: "close" });
+          const { answer, restartDaemon } = result;
+          opts.log(`provisioned${answer.upstreamToken === undefined ? "" : " with a new upstream token"}${restartDaemon ? ", restarting for the new daemon" : ""}`);
+          if (restartDaemon) {
+            if (res.destroyed) {
+              restartOnce();
+              return;
+            }
+            res.once("finish", restartOnce);
+            res.once("close", restartOnce);
+            send(res, 200, answer, { connection: "close" });
+            return;
+          }
+          send(res, 200, answer);
+        },
+        (e: unknown) => {
+          const message = e instanceof Error ? e.message : String(e);
+          opts.log(`provision failed: ${message}`);
+          send(res, 500, { error: "provision_failed", message });
+        },
+      );
+    });
+}
+
+/** A /provision body as a request, or null if it isn't one. Other keys, such as the machine's name, are ignored. */
+function provisionRequest(body: unknown): ProvisionRequest | null {
+  if (typeof body !== "object" || body === null) return null;
+  const { t3Version, mintUpstream = false } = body as { t3Version?: unknown; mintUpstream?: unknown };
+  if (typeof t3Version !== "string" || !T3_VERSION.test(t3Version) || typeof mintUpstream !== "boolean") return null;
+  return { t3Version, mintUpstream };
 }
 
 /**
