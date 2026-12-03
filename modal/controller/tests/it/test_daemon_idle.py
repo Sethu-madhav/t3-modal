@@ -2,16 +2,21 @@
 
 It checks that the daemon reads T3's real database with the image's Node and node:sqlite, that
 /proc/stat shows CPU load on the VM runtime, that POST /keep-awake makes the machine busy, and that
-the heartbeat brings nextDueAt and keepAwakeUntil to the controller. An agent's turn isn't checked
-here, because it needs a real Claude token and the T3 token that #12 mints.
+the heartbeat brings nextDueAt and keepAwakeUntil to the controller. It also runs the daemon's query
+for work beside a prompt against T3's real tables. An agent's turn isn't checked here, because it
+needs a real Claude token and the T3 token that #12 mints.
 
 Opt-in: T3MODAL_IT=1 T3MODAL_IT_CLAUDE_TOKEN_FILE=<file> uv run pytest tests/it/test_daemon_idle.py -s
 It shares the deploy and the teardown sweep in conftest.py. The machine secret is never printed.
 """
 
+import base64
+import json
 import os
+import re
 import shlex
 import time
+from pathlib import Path
 from urllib.parse import urlencode
 
 import pytest
@@ -21,6 +26,7 @@ pytestmark = pytest.mark.skipif(os.environ.get("T3MODAL_IT") != "1", reason="rea
 from conftest import T3_VERSION, http, log  # noqa: E402
 
 DB = "/home/t3/.t3/userdata/statev2.sqlite"
+IDLE_TS = Path(__file__).resolve().parents[4] / "apps" / "daemon" / "src" / "idle.ts"
 
 
 def test_the_daemon_tells_busy_from_idle_on_a_real_machine(controller):
@@ -115,6 +121,22 @@ def test_the_daemon_tells_busy_from_idle_on_a_real_machine(controller):
     assert s["workDue"] is False
     unavailable = run("grep -c 'T3 state unavailable' /var/log/t3modal/daemon.log || true")
     log(f"'T3 state unavailable' lines in daemon.log: {unavailable}. The daemon read the task after them")
+
+    # The query for work beside a prompt runs only while the shell lists a waiting run, which needs
+    # #12's T3 token. So it runs here as the daemon writes it, with the image's node:sqlite, on T3's
+    # real tables. A thread whose prompt T3 doesn't know comes back as working through the run row.
+    beside_sql = re.search(r"const WORK_BESIDE_PROMPT = `(.*?)`;", IDLE_TS.read_text(), re.S).group(1)
+    assert "${" not in beside_sql
+    waiting = json.dumps([{"id": "it-thread", "activeProviderThreadId": None, "activeRunId": "it-run", "requestId": "it-request"}])
+    script = (
+        'const { DatabaseSync } = require("node:sqlite");'
+        f"const db = new DatabaseSync({json.dumps(DB)}, {{ readOnly: true, timeout: 1000 }});"
+        f"console.log(JSON.stringify(db.prepare({json.dumps(beside_sql)}).all({json.dumps(waiting)})));"
+    )
+    encoded = base64.b64encode(script.encode()).decode()
+    rows = run(f"echo {encoded} | base64 -d > /tmp/work-beside-prompt.js && node /tmp/work-beside-prompt.js 2>/dev/null")
+    log(f"work beside a prompt on T3's real tables: {rows}")
+    assert json.loads(rows) == [{"threadId": "it-thread", "kind": "run", "childThreadId": None}]
 
     # A keep-awake makes the machine busy, and the heartbeat brings it and nextDueAt to the controller.
     t_keep = time.time()
