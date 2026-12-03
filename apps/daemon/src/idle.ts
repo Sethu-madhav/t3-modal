@@ -116,9 +116,134 @@ type ShellThread = {
   lineage?: { relationshipToParent?: string | null } | null;
   creationSource?: string;
   pendingBackgroundTasks?: BackgroundTask[];
+  activeProviderThreadId?: string | null;
+  delegatedFrom?: unknown;
+  pendingRuntimeRequest?: { id: string; kind?: string; blocking?: boolean; userOnly?: boolean } | null;
 };
 
 type BackgroundTask = { taskId: string; kind?: string; childThreadId?: string | null; awaited?: boolean };
+
+/** Work a thread holds up: a task from a list, or a row from T3's database. */
+type Work = { kind?: string | null; childThreadId?: string | null };
+
+/** Request kinds T3 settles itself, so nobody is waited on. The SQL here gets them as a parameter. */
+const SELF_SETTLED = ["auth_refresh", "dynamic_tool_call"];
+const SELF_SETTLED_JSON = JSON.stringify(SELF_SETTLED);
+
+/** A subagent or a delegated thread, whose questions go to the agent that started it. */
+const delegated = (thread: ShellThread) => thread.lineage?.relationshipToParent === "subagent" || thread.delegatedFrom != null;
+
+/**
+ * Whether the thread's run stopped at a prompt only a person answers: an approval, or a question it
+ * can't go on past. T3 marks the other questions `blocking: false`, because the run works past
+ * them. Nobody should pay while a person is away, so such a run doesn't hold the machine.
+ */
+function waitsOnPerson(thread: ShellThread): boolean {
+  const request = thread.pendingRuntimeRequest;
+  if (request == null || request.blocking === false) return false;
+  if (SELF_SETTLED.includes(request.kind ?? "")) return false;
+  // A delegated thread's question goes to an agent, here or on another machine. T3 marks a secret
+  // or link card userOnly, because it goes to a person even there.
+  return !(delegated(thread) && request.kind === "user_input" && request.userOnly !== true);
+}
+
+/**
+ * Work beside a prompt, per waiting thread: a command, a tool or a subagent still running in any run
+ * but a rolled-back one, less the tool a prompt holds up and less a persistent tool, which never
+ * ends. A prompt holds up the tool its node hangs under, or the tool in its provider turn with the
+ * same native id. Only a pending prompt that stops its run until a person answers holds a tool up:
+ * blocking, not one T3 settles, and in a delegated thread not a question, which an agent answers.
+ * A subagent always counts, since the prompt may be its own while its parent works on. Then the
+ * tasks in the provider thread's roster, as Claude's background commands, less a pull-request watch
+ * nothing awaits. And a row unless the shell's prompt still stops the thread's active run: a
+ * pending runtime request there, or a secret card waiting there. A link card's agent asked without
+ * waiting, so it works on. With no active run, = never matches, so the run row comes back. T3's shell lists none of this while a run is active, so it comes from
+ * T3's database. ?1 is the waiting threads and ?2 SELF_SETTLED, both JSON. The text has no
+ * substitutions, so the real-Modal test runs it as written against T3's real database.
+ */
+const WORK_BESIDE_PROMPT = `WITH waiting(thread_id, provider_thread_id, run_id, request_id, delegated) AS (
+    SELECT json_extract(value, '$.id'), json_extract(value, '$.activeProviderThreadId'),
+      json_extract(value, '$.activeRunId'), json_extract(value, '$.requestId'), json_extract(value, '$.delegated')
+    FROM json_each(?1)
+  )
+  SELECT waiting.thread_id AS threadId, item.type AS kind,
+    json_extract(item.payload_json, '$.childThreadId') AS childThreadId
+  FROM waiting
+  JOIN orchestration_v2_projection_turn_items AS item ON item.thread_id = waiting.thread_id
+  LEFT JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
+  WHERE item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+    AND item.status IN ('pending', 'running', 'waiting')
+    AND run.status IS NOT 'rolled_back'
+    AND json_extract(item.payload_json, '$.input.persistent') IS NOT 1
+    AND (item.type = 'subagent' OR NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_runtime_requests AS request
+      JOIN orchestration_v2_projection_nodes AS gate ON gate.node_id = request.node_id
+      WHERE request.thread_id = waiting.thread_id AND request.status = 'pending'
+        AND request.kind NOT IN (SELECT value FROM json_each(?2))
+        AND json_extract(request.payload_json, '$.responseCapability.type') IN ('live', 'not_resumable')
+        AND (waiting.delegated IS NOT 1 OR request.kind <> 'user_input')
+        AND (gate.parent_node_id = item.node_id
+          OR request.provider_turn_id = item.provider_turn_id
+            AND json_extract(request.payload_json, '$.nativeRequestRef.nativeId')
+              = json_extract(item.payload_json, '$.nativeItemRef.nativeId'))
+    ))
+  UNION ALL
+  SELECT waiting.thread_id, json_extract(task.value, '$.kind'), json_extract(task.value, '$.childThreadId')
+  FROM waiting
+  JOIN orchestration_v2_projection_provider_threads AS roster
+    ON roster.thread_id = waiting.thread_id
+    AND roster.provider_thread_id = COALESCE(waiting.provider_thread_id, roster.provider_thread_id)
+  JOIN json_each(roster.payload_json, '$.pendingBackgroundTasks') AS task
+  WHERE json_type(roster.payload_json, '$.pendingBackgroundTasks') = 'array'
+    AND (substr(json_extract(task.value, '$.taskId'), 1, 19) IS NOT 'pull-request-watch:'
+      OR json_extract(task.value, '$.awaited') IS 1)
+  UNION ALL
+  SELECT waiting.thread_id, 'run', NULL
+  FROM waiting
+  WHERE NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_runtime_requests AS request
+      JOIN orchestration_v2_projection_nodes AS gate ON gate.node_id = request.node_id
+      WHERE request.runtime_request_id = waiting.request_id AND request.status = 'pending'
+        AND gate.run_id = waiting.run_id
+    ) AND NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_turn_items AS card
+      WHERE card.turn_item_id = waiting.request_id AND card.type = 'secret_request'
+        AND card.status = 'waiting' AND card.run_id = waiting.run_id
+    )`;
+
+/**
+ * T3's database for one tick. It opens read-only at the first use, after T3's shell answered, and
+ * closes when the tick ends, so the daemon never holds a lock T3 could meet. All reads share one
+ * transaction, which takes its snapshot at the first read. A lock T3 holds waits up to DB_BUSY_MS
+ * there and throws, and then every later use in the tick throws the same error at once. So a lock
+ * stalls a tick for 1 s at most.
+ */
+function tickDatabase(path: string) {
+  let db: DatabaseSync | null = null;
+  let error: unknown = null;
+  return {
+    get(): DatabaseSync {
+      if (error !== null) throw error;
+      if (db === null) {
+        try {
+          db = new DatabaseSync(path, { readOnly: true, timeout: DB_BUSY_MS });
+          db.exec("BEGIN");
+          db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get();
+        } catch (e) {
+          db?.close();
+          db = null;
+          error = e;
+          throw e;
+        }
+      }
+      return db;
+    },
+    close(): void {
+      db?.close();
+    },
+  };
+}
+type TickDatabase = ReturnType<typeof tickDatabase>;
 
 /** Logs each failure once, until its message changes or the thing works again. */
 function failures(log: (line: string) => void) {
@@ -196,8 +321,8 @@ export function createIdle(opts: IdleOptions) {
     }
   }
 
-  /** Agent runs in flight, from T3's shell. */
-  async function checkWorking() {
+  /** Agent runs in flight, from T3's shell, and from T3's database for runs at a prompt. */
+  async function checkWorking(t3db: TickDatabase) {
     const token = t3Token();
     if (token === null) throw new Error("agents unknown: no T3 token yet");
     const res = await fetch(new URL("/api/orchestration/shell", opts.t3Url), {
@@ -212,21 +337,50 @@ export function createIdle(opts: IdleOptions) {
     // background agent shows no runs of its own, so it holds the machine through its parent.
     const shell = threads as ShellThread[];
     const here = new Set(shell.filter((t) => t.creationSource !== "provider").map((t) => t.id));
-    const ownWork = (task: BackgroundTask) => !(task.kind === "subagent" && here.has(task.childThreadId ?? ""));
+    const ownWork = (work: Work) => !(work.kind === "subagent" && here.has(work.childThreadId ?? ""));
     // T3 lists a watched pull request as a task. It holds the machine only while T3 awaits its checks.
     const holds = (task: BackgroundTask) => ownWork(task) && !(task.taskId.startsWith("pull-request-watch:") && task.awaited !== true);
+    // A pending request alone is no run. One left after a restart has none.
     const running = (t: ShellThread) => t.activeRunId != null || t.activityRunStatus != null || LIVE_STATUSES.has(t.status ?? "");
-    const live = shell.filter((t) => (t.pendingBackgroundTasks ?? []).some(holds) || running(t));
+    const waiting = shell.filter((t) => running(t) && waitsOnPerson(t));
+    const besidePrompt = workingBesidePrompt(waiting, ownWork, t3db);
+    const live = shell.filter(
+      (t) => (t.pendingBackgroundTasks ?? []).some(holds) || (running(t) && (!waiting.includes(t) || besidePrompt.has(t.id))),
+    );
     const subagents = live.filter((t) => t.lineage?.relationshipToParent === "subagent").length;
-    return { threads: live.length - subagents, subagents, waiting: 0 };
+    return { threads: live.length - subagents, subagents, waiting: waiting.length };
+  }
+
+  const workCheck = failures(opts.log);
+  /**
+   * The ids of the waiting threads whose run works on beside the prompt. If T3's database can't
+   * say, all of them, so no run is cut off.
+   */
+  function workingBesidePrompt(waiting: ShellThread[], ownWork: (work: Work) => boolean, t3db: TickDatabase): Set<string> {
+    if (waiting.length === 0) return new Set();
+    try {
+      const threads = waiting.map((t) => ({
+        id: t.id,
+        activeProviderThreadId: t.activeProviderThreadId ?? null,
+        activeRunId: t.activeRunId ?? null,
+        requestId: t.pendingRuntimeRequest?.id ?? null,
+        delegated: delegated(t),
+      }));
+      const rows = t3db.get().prepare(WORK_BESIDE_PROMPT).all(JSON.stringify(threads), SELF_SETTLED_JSON) as (Work & { threadId: string })[];
+      workCheck.worked();
+      return new Set(rows.filter(ownWork).map((r) => r.threadId));
+    } catch (e) {
+      workCheck.failed(`background work unavailable: ${e instanceof Error ? e.message : String(e)}`);
+      return new Set(waiting.map((t) => t.id));
+    }
   }
 
   const agentCheck = failures(opts.log);
   const stateCheck = failures(opts.log);
 
-  async function refreshWorking(): Promise<void> {
+  async function refreshWorking(t3db: TickDatabase): Promise<void> {
     try {
-      working = await checkWorking();
+      working = await checkWorking(t3db);
       agentCheck.worked();
       unknownSince = null;
       t3Answered = true;
@@ -249,58 +403,54 @@ export function createIdle(opts: IdleOptions) {
   };
 
   /**
-   * Reads T3's database. It sets nextDueAt and says whether a person acted since the last look. It
-   * opens the database read-only and closes it before returning, so the daemon never holds a lock
-   * T3 could meet. Everything is read in one transaction, which takes its snapshot at the first
-   * read, the events. A lock T3 holds then waits up to DB_BUSY_MS and throws, which leaves
-   * nextDueAt and the event cursor as they were. After that no read meets a lock, so a due-time
-   * read that fails means a table this T3 version lacks or a row it can't parse, and only that
-   * source drops out.
+   * Reads T3's database. It sets nextDueAt and says whether a person acted since the last look. A
+   * lock T3 holds throws here, which leaves nextDueAt and the event cursor as they were. Past the
+   * tick's first read no read meets a lock, so a due-time read that fails means a table this T3
+   * version lacks or a row it can't parse, and only that source drops out.
    */
-  function readT3State(now: number): boolean {
-    const db = new DatabaseSync(opts.dbPath, { readOnly: true, timeout: DB_BUSY_MS });
-    try {
-      db.exec("BEGIN");
-      let personActed = false;
-      if (eventCursor === null) {
-        eventCursor = Number((db.prepare("SELECT MAX(sequence) AS s FROM orchestration_events").get()?.s as number | null) ?? 0);
-      } else {
-        const events = db
-          .prepare(
-            `SELECT MAX(sequence) AS last, SUM(event_type IN (${PERSON_EVENTS.map(() => "?").join(",")})) AS person
-             FROM orchestration_events WHERE sequence > ?`,
-          )
-          .get(...PERSON_EVENTS, eventCursor);
-        eventCursor = (events?.last as number | null) ?? eventCursor;
-        personActed = Number(events?.person ?? 0) > 0;
-      }
-
-      const times = (sql: string, ...params: number[]) => {
-        try {
-          return db
-            .prepare(sql)
-            .all(...params)
-            .map((r) => (typeof r.t === "string" ? Date.parse(r.t) : Number(r.t ?? NaN)));
-        } catch {
-          return [];
-        }
-      };
-      const recovering = `FROM orchestration_v2_projection_threads
-        WHERE deleted_at IS NULL AND json_extract(payload_json, '$.limitRecovery.autoResume') = 1`;
-      const due = [
-        // Parsed here, not compared as text, because T3's expanded years sort first as text.
-        ...times(`SELECT next_run_at AS t FROM scheduled_tasks
-          WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'`),
-        // A webhook stuck past its time must not hide a later one, so MIN skips it.
-        ...times(`SELECT MIN(due_at) AS t FROM scheduled_task_webhook_pending WHERE state = 'pending' AND due_at > ?`, now - OVERDUE_MS),
-        ...times(`SELECT json_extract(payload_json, '$.limitRecovery.resetAt') AS t ${recovering}`),
-        ...times(`SELECT json_extract(payload_json, '$.snoozedUntil') AS t ${recovering}`),
-      ].filter((t) => Number.isFinite(t) && now - t < OVERDUE_MS);
-      nextDueAt = due.length > 0 ? Math.min(...due) : null;
-      return personActed;
-    } finally {
-      db.close();
+  function readT3State(now: number, t3db: TickDatabase): boolean {
+    const db = t3db.get();
+    let personActed = false;
+    if (eventCursor === null) {
+      eventCursor = Number((db.prepare("SELECT MAX(sequence) AS s FROM orchestration_events").get()?.s as number | null) ?? 0);
+    } else {
+      // A person answering a prompt acts too. A question an agent answers counts the same.
+      const events = db
+        .prepare(
+          `SELECT MAX(sequence) AS last, SUM(event_type IN (${PERSON_EVENTS.map(() => "?").join(",")})
+             OR event_type = 'runtime-request.updated' AND CASE WHEN json_valid(payload_json) THEN
+               json_extract(payload_json, '$.status') = 'resolved'
+                 AND json_extract(payload_json, '$.kind') NOT IN (SELECT value FROM json_each(?)) END) AS person
+           FROM orchestration_events WHERE sequence > ?`,
+        )
+        .get(...PERSON_EVENTS, SELF_SETTLED_JSON, eventCursor);
+      eventCursor = (events?.last as number | null) ?? eventCursor;
+      personActed = Number(events?.person ?? 0) > 0;
     }
+
+    const times = (sql: string, ...params: number[]) => {
+      try {
+        return db
+          .prepare(sql)
+          .all(...params)
+          .map((r) => (typeof r.t === "string" ? Date.parse(r.t) : Number(r.t ?? NaN)));
+      } catch {
+        return [];
+      }
+    };
+    const recovering = `FROM orchestration_v2_projection_threads
+      WHERE deleted_at IS NULL AND json_extract(payload_json, '$.limitRecovery.autoResume') = 1`;
+    const due = [
+      // Parsed here, not compared as text, because T3's expanded years sort first as text.
+      ...times(`SELECT next_run_at AS t FROM scheduled_tasks
+        WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'`),
+      // A webhook stuck past its time must not hide a later one, so MIN skips it.
+      ...times(`SELECT MIN(due_at) AS t FROM scheduled_task_webhook_pending WHERE state = 'pending' AND due_at > ?`, now - OVERDUE_MS),
+      ...times(`SELECT json_extract(payload_json, '$.limitRecovery.resetAt') AS t ${recovering}`),
+      ...times(`SELECT json_extract(payload_json, '$.snoozedUntil') AS t ${recovering}`),
+    ].filter((t) => Number.isFinite(t) && now - t < OVERDUE_MS);
+    nextDueAt = due.length > 0 ? Math.min(...due) : null;
+    return personActed;
   }
 
   /**
@@ -376,14 +526,19 @@ export function createIdle(opts: IdleOptions) {
     // A keep-awake in force when the tick starts counts, even if it ends while T3 answers.
     const kept = keptAwake(now);
     sampleCpu();
-    // A freeze during this await is handled by the next entry point, which acts the same.
-    await refreshWorking();
+    const t3db = tickDatabase(opts.dbPath);
     let personActed = false;
     try {
-      personActed = readT3State(now);
-      stateCheck.worked();
-    } catch (e) {
-      stateCheck.failed(`T3 state unavailable: ${e instanceof Error ? e.message : String(e)}`);
+      // A freeze during this await is handled by the next entry point, which acts the same.
+      await refreshWorking(t3db);
+      try {
+        personActed = readT3State(now, t3db);
+        stateCheck.worked();
+      } catch (e) {
+        stateCheck.failed(`T3 state unavailable: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    } finally {
+      t3db.close();
     }
     if (agentsWorking()) return touch();
     if (personActed) return touch();
