@@ -392,4 +392,30 @@ describe("Local API", () => {
     // Unknown route -> 404.
     expect((await fetch(`${base}/unknown-route`, { headers })).status).toBe(404);
   });
+
+  test("rejects malformed JSON, non-object bodies, invalid field types and malformed URI encoding with 400", async () => {
+    const deps = makeFakeDeps(dir);
+    const token = "tok-3";
+    server = startLocalApi({ runtime: deps.runtime, apiToken: token, port: 0 });
+    const base = `http://127.0.0.1:${server.port}`;
+    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+    // Malformed JSON.
+    expect((await fetch(`${base}/machines`, { method: "POST", headers, body: "{bad" })).status).toBe(400);
+    // JSON array instead of object (both required POST /machines and optional-body POST /wake).
+    expect((await fetch(`${base}/machines`, { method: "POST", headers, body: "[]" })).status).toBe(400);
+    expect((await fetch(`${base}/machines/dev/wake`, { method: "POST", headers, body: "[]" })).status).toBe(400);
+    // Empty body on required POST /machines.
+    expect((await fetch(`${base}/machines`, { method: "POST", headers })).status).toBe(400);
+    // Invalid field types on POST /machines.
+    expect((await fetch(`${base}/machines`, { method: "POST", headers, body: JSON.stringify({ name: 123 }) })).status).toBe(400);
+    expect((await fetch(`${base}/machines`, { method: "POST", headers, body: JSON.stringify({ name: "dev", size: 99 }) })).status).toBe(400);
+    expect((await fetch(`${base}/machines`, { method: "POST", headers, body: JSON.stringify({ name: "dev", t3Version: 1 }) })).status).toBe(400);
+    expect((await fetch(`${base}/machines`, { method: "POST", headers, body: JSON.stringify({ name: "dev", force: "yes" }) })).status).toBe(400);
+    // Invalid field types on wake and delete.
+    expect((await fetch(`${base}/machines/dev/wake`, { method: "POST", headers, body: JSON.stringify({ force: "yes" }) })).status).toBe(400);
+    expect((await fetch(`${base}/machines/dev`, { method: "DELETE", headers, body: JSON.stringify({ anyway: "yes" }) })).status).toBe(400);
+    // Malformed URI encoding.
+    expect((await fetch(`${base}/machines/%E0%A4%A`, { headers })).status).toBe(400);
+  });
 });

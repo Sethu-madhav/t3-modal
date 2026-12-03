@@ -371,4 +371,43 @@ describe("CLI commands against a live loopback local API", () => {
     expect(await runCli(["wake", "dev", "--nope"], { env: cliEnv(), io: unknownFlag.io })).toBe(1);
     expect(unknownFlag.stderr()).toContain("--nope");
   });
+
+  test("reports CLI usage errors before reading api-token and rejects flags passed as machine names to status", async () => {
+    const emptyStateDir = mkdtempSync(join(tmpdir(), "t3modal-cli-notoken-"));
+    try {
+      const noTokenEnv = { T3MODAL_STATE_DIR: emptyStateDir };
+
+      const badCmd = captureIo();
+      expect(await runCli(["bogus"], { env: noTokenEnv, io: badCmd.io })).toBe(1);
+      expect(badCmd.stderr()).toContain("Unknown command");
+      expect(badCmd.stderr()).not.toContain("API token");
+
+      const badCreate = captureIo();
+      expect(await runCli(["create"], { env: noTokenEnv, io: badCreate.io })).toBe(1);
+      expect(badCreate.stderr()).toContain("create requires a machine name");
+      expect(badCreate.stderr()).not.toContain("API token");
+
+      const badList = captureIo();
+      expect(await runCli(["list", "--extra"], { env: noTokenEnv, io: badList.io })).toBe(1);
+      expect(badList.stderr()).toContain("Unexpected argument");
+      expect(badList.stderr()).not.toContain("API token");
+
+      const badStatusFlag = captureIo();
+      expect(await runCli(["status", "--unknown"], { env: noTokenEnv, io: badStatusFlag.io })).toBe(1);
+      expect(badStatusFlag.stderr()).toContain("--unknown");
+      expect(badStatusFlag.stderr()).not.toContain("API token");
+
+      const badWake = captureIo();
+      expect(await runCli(["wake"], { env: noTokenEnv, io: badWake.io })).toBe(1);
+      expect(badWake.stderr()).toContain("wake requires a machine name");
+      expect(badWake.stderr()).not.toContain("API token");
+
+      const badDelete = captureIo();
+      expect(await runCli(["delete", "dev", "--bad"], { env: noTokenEnv, io: badDelete.io })).toBe(1);
+      expect(badDelete.stderr()).toContain("--bad");
+      expect(badDelete.stderr()).not.toContain("API token");
+    } finally {
+      rmSync(emptyStateDir, { recursive: true, force: true });
+    }
+  });
 });

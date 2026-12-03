@@ -775,4 +775,320 @@ describe("MachineRuntime", () => {
     expect(runtime.get(created.id).name).toBe("dev");
     expect(() => runtime.get("nope")).toThrow(MachineNotFoundError);
   });
+
+  test("60 s controller polling is not starved by 5 s daemon polling and overlapping polls serialize", async () => {
+    type Scheduled = { fireAt: number; delayMs: number; fn: () => void; cleared: boolean };
+    const queue: Scheduled[] = [];
+    const runtime = makeRuntime({
+      setTimer: (fn, delayMs) => {
+        const entry: Scheduled = { fireAt: now + delayMs, delayMs, fn, cleared: false };
+        queue.push(entry);
+        return entry;
+      },
+      clearTimer: (handle) => {
+        (handle as Scheduled).cleared = true;
+      },
+    });
+    await runtime.create({ name: "dev" });
+    cloud.listCalls = 0;
+    daemon.statusCalls = 0;
+
+    runtime.startPolling();
+
+    // Advance virtual clock across 60 s in 5 s steps, firing due timers and flushing microtasks.
+    for (let step = 0; step < 12; step += 1) {
+      now += DAEMON_POLL_MS;
+      const due = queue.filter((t) => !t.cleared && t.fireAt <= now);
+      for (const t of due) {
+        t.cleared = true;
+        t.fn();
+      }
+      await Bun.sleep(0);
+      await Bun.sleep(0);
+    }
+
+    expect(daemon.statusCalls).toBe(12);
+    expect(cloud.listCalls).toBe(1);
+
+    // When daemon reports draining, controller timer switches to 5 s cadence.
+    daemon.statusHandler = async () => makeDaemonStatus({ phase: "draining" });
+    await runtime.pollDaemonsOnce();
+    const activeControllerDelays = queue.filter((t) => !t.cleared).map((t) => t.delayMs);
+    expect(activeControllerDelays).toEqual([TRANSITION_POLL_MS, DAEMON_POLL_MS]);
+
+    runtime.stopPolling();
+
+    // Overlapping pollControllerOnce calls serialize into 1 cloud.list call.
+    let releaseList!: () => void;
+    const listGate = new Promise<void>((resolve) => {
+      releaseList = resolve;
+    });
+    const origList = cloud.list.bind(cloud);
+    let gatedListCalls = 0;
+    cloud.list = async (knownIds) => {
+      gatedListCalls += 1;
+      await listGate;
+      return origList(knownIds);
+    };
+    const p1 = runtime.pollControllerOnce();
+    const p2 = runtime.pollControllerOnce();
+    releaseList();
+    await Promise.all([p1, p2]);
+    expect(gatedListCalls).toBe(1);
+
+    // Overlapping pollDaemonsOnce calls serialize into 1 daemon.status call.
+    let releaseDaemon!: () => void;
+    const daemonGate = new Promise<void>((resolve) => {
+      releaseDaemon = resolve;
+    });
+    let gatedDaemonCalls = 0;
+    daemon.statusHandler = async () => {
+      gatedDaemonCalls += 1;
+      await daemonGate;
+      return makeDaemonStatus();
+    };
+    const d1 = runtime.pollDaemonsOnce();
+    const d2 = runtime.pollDaemonsOnce();
+    releaseDaemon();
+    await Promise.all([d1, d2]);
+    expect(gatedDaemonCalls).toBe(1);
+  });
+
+  test("create and wake retry follow-up POST /provision on DaemonRestartingError and transient transport errors", async () => {
+    let provAttempt = 0;
+    let statusAttempt = 0;
+    daemon.provisionHandler = async (_target, req) => {
+      provAttempt += 1;
+      if (req.mintUpstream) {
+        return { environmentId: "env_1", upstreamToken: "up-1" };
+      }
+      if (provAttempt === 2) {
+        throw new DaemonRestartingError("daemon restarting for new bundle");
+      }
+      if (provAttempt === 3) {
+        throw new Error("connection reset while daemon restarted");
+      }
+      return { environmentId: "env_1" };
+    };
+    daemon.statusHandler = async () => {
+      statusAttempt += 1;
+      if (statusAttempt <= 4) {
+        return makeDaemonStatus({ provisioned: null });
+      }
+      return makeDaemonStatus({ provisioned: { t3Version: "0.1.10", revision: "20" } });
+    };
+
+    const runtime = makeRuntime({ bootTimeoutMs: 500, bootPollMs: 10 });
+    const created = await runtime.create({ name: "dev" });
+    expect(created.power).toBe("running");
+    expect(provAttempt).toBe(4);
+
+    // Same resilience on wake when daemon reports stale revision and returns 503 restarting once.
+    await cloud.terminate(created.id);
+    let wakeProv = 0;
+    let wakeStatus = 0;
+    daemon.provisionHandler = async () => {
+      wakeProv += 1;
+      if (wakeProv === 1) {
+        throw new DaemonRestartingError("restarting");
+      }
+      return { environmentId: "env_1" };
+    };
+    daemon.statusHandler = async () => {
+      wakeStatus += 1;
+      if (wakeStatus <= 2) {
+        return makeDaemonStatus({ provisioned: { t3Version: "0.1.10", revision: "19" } });
+      }
+      return makeDaemonStatus({ provisioned: { t3Version: "0.1.10", revision: "20" } });
+    };
+
+    const woken = await runtime.wake("dev");
+    expect(woken.power).toBe("running");
+    expect(wakeProv).toBe(2);
+  });
+
+  test("concurrent create calls with the same name reject the duplicate synchronously and release on failure", async () => {
+    let releaseCreate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    let failFirst = false;
+    let rawCalls = 0;
+    cloud.onCreate = async (req) => {
+      rawCalls += 1;
+      await gate;
+      if (failFirst) {
+        throw new Error("boom");
+      }
+      const id = `m_${rawCalls}`;
+      const opId = `op_${rawCalls}`;
+      cloud.machines.set(id, makeControllerMachine({ id, name: req.name, size: req.size }));
+      cloud.ops.set(opId, { id: opId, kind: "create", machineId: id, status: "done", error: null });
+      return { id, opId, machineSecret: `sec-${id}` };
+    };
+
+    const runtime = makeRuntime();
+    const first = runtime.create({ name: "dev" });
+    await expect(runtime.create({ name: "dev" })).rejects.toThrow(MachineValidationError);
+    expect(rawCalls).toBe(1);
+
+    failFirst = true;
+    releaseCreate();
+    await expect(first).rejects.toThrow(/boom/);
+
+    // Name reservation was released after failure, so a new create succeeds.
+    cloud.onCreate = undefined;
+    const created = await runtime.create({ name: "dev" });
+    expect(created.name).toBe("dev");
+  });
+
+  test("lifecycle races: delete during create/poll never orphans secrets or resurrects state, and wake rejects during active create", async () => {
+    let releaseProvision!: () => void;
+    const provGate = new Promise<void>((resolve) => {
+      releaseProvision = resolve;
+    });
+    let provisionStarted!: () => void;
+    const provEntered = new Promise<void>((resolve) => {
+      provisionStarted = resolve;
+    });
+    daemon.provisionHandler = async () => {
+      provisionStarted();
+      await provGate;
+      return { environmentId: "env_late", upstreamToken: "late-upstream-secret" };
+    };
+
+    const runtime = makeRuntime();
+    const creating = runtime.create({ name: "dev" });
+    await provEntered;
+
+    // Wake while create is still active gets ConflictError("busy").
+    await expect(runtime.wake("dev")).rejects.toThrow(ConflictError);
+
+    // Delete runs with anyway while create is mid-provision.
+    const savedId = stateStore.load().machines[0]!.id;
+    await runtime.delete("dev", { anyway: true });
+
+    // Now provision resolves; create must abort without writing upstreamToken or resurrecting state.json.
+    releaseProvision();
+    await expect(creating).rejects.toThrow(MachineNotFoundError);
+    expect(await secrets.get(secretKeys.upstreamToken(savedId))).toBeNull();
+    expect(await secrets.get(secretKeys.machineSecret(savedId))).toBeNull();
+    expect(stateStore.load().machines).toEqual([]);
+
+    // Delete racing with an in-flight pollControllerOnce must not repopulate deleted machine endpoints or state.
+    daemon.provisionHandler = undefined;
+    const m2 = await runtime.create({ name: "two" });
+    let releaseList!: () => void;
+    const listGate = new Promise<void>((resolve) => {
+      releaseList = resolve;
+    });
+    let listEntered!: () => void;
+    const listStarted = new Promise<void>((resolve) => {
+      listEntered = resolve;
+    });
+    const staleSnapshot = makeControllerMachine({ id: m2.id, name: "two", power: "stopping" });
+    cloud.list = async () => {
+      listEntered();
+      await listGate;
+      return { machines: [staleSnapshot], missingIds: [] };
+    };
+
+    const polling = runtime.pollControllerOnce();
+    await listStarted;
+    // Pause delete while deleting Keychain secrets (before stateStore.deleteMachine runs) to prove deletedIds guards the async gap.
+    let releaseSecretDel!: () => void;
+    const secretDelGate = new Promise<void>((resolve) => {
+      releaseSecretDel = resolve;
+    });
+    const origSecretDelete = secrets.delete.bind(secrets);
+    let secretDelHit = false;
+    let secretDelStarted!: () => void;
+    const secretDelEntered = new Promise<void>((resolve) => {
+      secretDelStarted = resolve;
+    });
+    secrets.delete = async (key: string) => {
+      if (!secretDelHit) {
+        secretDelHit = true;
+        secretDelStarted();
+        await secretDelGate;
+      }
+      return origSecretDelete(key);
+    };
+    const deleting = runtime.delete("two", { anyway: true });
+    await secretDelEntered;
+    releaseList();
+    await polling;
+    // Even before delete finishes secret/state cleanup, deletedIds blocks stale polling from marking it stopping.
+    expect(runtime.controllerPollIntervalMs()).toBe(SETTLED_POLL_MS);
+    releaseSecretDel();
+    await deleting;
+    secrets.delete = origSecretDelete;
+
+    // A stale poll arriving after delete completes also must not repopulate controllerStates.
+    cloud.list = async () => ({ machines: [staleSnapshot], missingIds: [] });
+    await runtime.pollControllerOnce();
+
+    expect(stateStore.load().machines).toEqual([]);
+    expect(() => runtime.get("two")).toThrow(MachineNotFoundError);
+    // Deleted stopping snapshot must not remain in controllerStates or keep polling at 5 s.
+    expect(runtime.controllerPollIntervalMs()).toBe(SETTLED_POLL_MS);
+
+    // Delete racing with an in-flight wake aborts wake cleanly without repopulating state or endpoints.
+    cloud.list = async (knownIds = []) => {
+      const list = [...cloud.machines.values()];
+      const ids = new Set(list.map((m) => m.id));
+      return { machines: list, missingIds: [...new Set(knownIds)].filter((id) => !ids.has(id)) };
+    };
+    const m3 = await runtime.create({ name: "three" });
+    await cloud.terminate(m3.id);
+    let releaseWake!: () => void;
+    const wakeGate = new Promise<void>((resolve) => {
+      releaseWake = resolve;
+    });
+    let wakeEntered!: () => void;
+    const wakeStarted = new Promise<void>((resolve) => {
+      wakeEntered = resolve;
+    });
+    cloud.onWake = async (id) => {
+      wakeEntered();
+      await wakeGate;
+      return { status: "running", machine: makeControllerMachine({ id, name: "three" }) };
+    };
+
+    const waking = runtime.wake("three");
+    await wakeStarted;
+    await runtime.delete("three", { anyway: true });
+    releaseWake();
+    await expect(waking).rejects.toThrow(MachineNotFoundError);
+    expect(stateStore.load().machines).toEqual([]);
+  });
+
+  test("updating environmentId reloads the latest LocalMachineRecord so concurrent image updates are preserved", async () => {
+    const runtime = makeRuntime();
+    daemon.provisionHandler = async () => {
+      // Simulate a concurrent controller poll saving an image to state.json while /provision ran.
+      const current = stateStore.load().machines[0]!;
+      stateStore.upsertMachine({
+        ...current,
+        images: [{ id: "im-concurrent", kind: "checkpoint", takenAt: 1_700_000_000_500 }],
+      });
+      return { environmentId: "env_fresh", upstreamToken: "up-1" };
+    };
+    // Skip adding another image in fake checkpoint so we can verify im-concurrent survived.
+    cloud.checkpoint = async (machineId: string) => {
+      const opId = "op_cp_noop";
+      cloud.ops.set(opId, { id: opId, kind: "checkpoint", machineId, status: "done", error: null });
+      return { opId };
+    };
+    cloud.onStatus = async (machineId: string) => {
+      const m = cloud.machines.get(machineId)!;
+      const localImages = stateStore.load().machines.find((x) => x.id === machineId)?.images ?? [];
+      return { ...m, images: localImages };
+    };
+
+    await runtime.create({ name: "dev" });
+    const record = stateStore.load().machines[0]!;
+    expect(record.environmentId).toBe("env_fresh");
+    expect(record.images.map((i) => i.id)).toEqual(["im-concurrent"]);
+  });
 });

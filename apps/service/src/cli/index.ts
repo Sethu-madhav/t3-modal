@@ -80,73 +80,96 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
       return await handleServiceCommand(argv.slice(1), env, io, opts);
     }
 
+    const parsedCommand = parseApiCommand(command, argv.slice(1));
     const stateDir = resolveStateDir(env);
     const apiPort = resolveCliApiPort(stateDir, env);
     const apiToken = readApiToken(stateDir);
     const client = createLocalApiClient(`http://127.0.0.1:${apiPort}`, apiToken);
 
-    if (command === "create") {
-      const parsed = parseCreateArgs(argv.slice(1));
+    if (parsedCommand.kind === "create") {
       io.stdout("Preparing image\n");
-      const created = await client.request<MachineView>("POST", "/machines", parsed);
+      const created = await client.request<MachineView>("POST", "/machines", parsedCommand.body);
       io.stdout(formatMachineDetail(created, clock()));
       return 0;
     }
 
-    if (command === "list") {
-      if (argv.length > 1) {
-        throw new CliUsageError(`Unexpected argument "${argv[1]}" for list`);
-      }
+    if (parsedCommand.kind === "list") {
       const res = await client.request<{ machines: MachineView[] }>("GET", "/machines?refresh=1");
       io.stdout(formatMachineList(res.machines, clock()));
       return 0;
     }
 
-    if (command === "status") {
-      if (argv.length > 2) {
-        throw new CliUsageError(`Unexpected argument "${argv[2]}" for status`);
-      }
-      const target = argv[1];
-      if (target === undefined) {
+    if (parsedCommand.kind === "status") {
+      if (parsedCommand.target === undefined) {
         const res = await client.request<{ machines: MachineView[] }>("GET", "/machines?refresh=1");
         io.stdout(formatMachineList(res.machines, clock()));
         return 0;
       }
       const machine = await client.request<MachineView>(
         "GET",
-        `/machines/${encodeURIComponent(target)}?refresh=1`,
+        `/machines/${encodeURIComponent(parsedCommand.target)}?refresh=1`,
       );
       io.stdout(formatMachineDetail(machine, clock()));
       return 0;
     }
 
-    if (command === "wake") {
-      const { name, force } = parseWakeArgs(argv.slice(1));
+    if (parsedCommand.kind === "wake") {
       const woken = await client.request<MachineView>(
         "POST",
-        `/machines/${encodeURIComponent(name)}/wake`,
-        { force },
+        `/machines/${encodeURIComponent(parsedCommand.name)}/wake`,
+        { force: parsedCommand.force },
       );
       io.stdout(formatMachineDetail(woken, clock()));
       return 0;
     }
 
-    if (command === "delete") {
-      const { name, anyway } = parseDeleteArgs(argv.slice(1));
-      const query = anyway ? "?anyway=true" : "";
-      await client.request<{ deleted: boolean }>(
-        "DELETE",
-        `/machines/${encodeURIComponent(name)}${query}`,
-      );
-      io.stdout(`Deleted ${name}.\n`);
-      return 0;
-    }
-
-    throw new CliUsageError(`Unknown command "${command}". Run "t3modal --help" for usage.`);
+    const query = parsedCommand.anyway ? "?anyway=true" : "";
+    await client.request<{ deleted: boolean }>(
+      "DELETE",
+      `/machines/${encodeURIComponent(parsedCommand.name)}${query}`,
+    );
+    io.stdout(`Deleted ${parsedCommand.name}.\n`);
+    return 0;
   } catch (err) {
     io.stderr(`${formatCliError(err)}\n`);
     return 1;
   }
+}
+
+type ParsedApiCommand =
+  | { kind: "create"; body: { name: string; size?: string; t3Version?: string; force?: boolean } }
+  | { kind: "list" }
+  | { kind: "status"; target?: string }
+  | { kind: "wake"; name: string; force: boolean }
+  | { kind: "delete"; name: string; anyway: boolean };
+
+function parseApiCommand(command: string, args: readonly string[]): ParsedApiCommand {
+  if (command === "create") {
+    return { kind: "create", body: parseCreateArgs(args) };
+  }
+  if (command === "list") {
+    if (args.length > 0) {
+      throw new CliUsageError(`Unexpected argument "${args[0]}" for list`);
+    }
+    return { kind: "list" };
+  }
+  if (command === "status") {
+    if (args.length > 1) {
+      throw new CliUsageError(`Unexpected argument "${args[1]}" for status`);
+    }
+    const target = args[0];
+    if (target !== undefined && target.startsWith("-")) {
+      throw new CliUsageError(`Unknown option "${target}" for status`);
+    }
+    return { kind: "status", target };
+  }
+  if (command === "wake") {
+    return { kind: "wake", ...parseWakeArgs(args) };
+  }
+  if (command === "delete") {
+    return { kind: "delete", ...parseDeleteArgs(args) };
+  }
+  throw new CliUsageError(`Unknown command "${command}". Run "t3modal --help" for usage.`);
 }
 
 async function handleServiceCommand(

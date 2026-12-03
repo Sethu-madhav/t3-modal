@@ -58,8 +58,8 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: opts.port,
-    // Create and wake can take several minutes on a cold image build, so disable Bun's 10 s default idle timeout.
-    idleTimeout: 255,
+    // Create and wake can take several minutes on a cold image build, so disable Bun's idle timeout.
+    idleTimeout: 0,
     async fetch(req): Promise<Response> {
       if (req.headers.has("origin")) {
         return jsonResponse(403, { error: "forbidden_origin" });
