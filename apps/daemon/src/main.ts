@@ -9,6 +9,7 @@ import { createHeartbeat } from "./heartbeat.ts";
 import { createIdle } from "./idle.ts";
 import { createProvisioner } from "./provision.ts";
 import { loadRestored } from "./restored.ts";
+import { createRestarter, KILL_AFTER_MS, START_TIMEOUT_MS } from "./restart.ts";
 import { createDaemon } from "./server.ts";
 
 const PORT = 3774;
@@ -48,12 +49,24 @@ const idle = createIdle({
   log,
 });
 
+const restarter = createRestarter({
+  stateDir: join(home, ".t3modal"),
+  pollMs: 100,
+  settleMs: 500,
+  killAfterMs: KILL_AFTER_MS,
+  giveUpMs: 5_000,
+  startTimeoutMs: START_TIMEOUT_MS,
+  log,
+});
+
 const provisioner = createProvisioner({
   home,
   sourceDir: "/opt/t3modal",
   t3Bin: join(home, ".local", "bin", "t3"),
   // init.sh runs node with the bundle's path. Read now, since provisioning may replace the file.
   runningBundle: readFileSync(process.argv[1]!),
+  installUrl: "https://t3.codes/install.sh",
+  restartT3: restarter.restart,
   log,
 });
 
@@ -68,6 +81,7 @@ const server = createDaemon({
   log,
   idle,
   provisioner,
+  restartT3: restarter.restart,
   restartSelf: () => {
     log("exiting, so init.sh starts the daemon provisioning installed");
     process.exit(0);

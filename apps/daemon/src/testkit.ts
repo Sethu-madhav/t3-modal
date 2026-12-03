@@ -3,12 +3,14 @@
  * tracker reads, /proc/stat text and clocks. The table definitions follow T3's own migrations
  * (apps/server/src/persistence/Migrations in T3 at 315b06c5ec), trimmed to the columns used here.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as sleep } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import { createIdle, type IdleOptions } from "./idle.ts";
 
@@ -377,4 +379,113 @@ else if (args.slice(0, 3).join(" ") === "auth session issue") {
     configPath: join(home, ".t3modal", "config.json"),
     daemonPath: join(home, ".t3modal", "daemon.mjs"),
   };
+}
+
+/**
+ * init.sh's T3 loop on a temporary state folder: it starts a stand-in T3, a real child process,
+ * records its PID in t3.pid once it runs, removes the file when it exits, and starts no process
+ * while t3.hold exists. It checks the hold every 20 ms, where init.sh checks every 2 s.
+ * - `ignoreTerm`: the processes it starts ignore SIGTERM. The option sets it for the first one.
+ * - `raceNextStart()`: its next start skips the hold check, as a loop that checked just before the
+ *   hold was made.
+ * - `keepPidFile()`: it no longer removes t3.pid when a process exits.
+ */
+export function fakeSupervisor(opts: { ignoreTerm?: boolean } = {}) {
+  const stateDir = tempDir();
+  const pidPath = join(stateDir, "t3.pid");
+  const holdPath = join(stateDir, "t3.hold");
+  const children = new Set<ChildProcess>();
+  const s = { stateDir, pidPath, holdPath, started: [] as number[], ignoreTerm: opts.ignoreTerm ?? false, race: false, keepPid: false, running: true };
+  cleanups.push(() => {
+    s.running = false;
+    for (const c of children) c.kill("SIGKILL");
+  });
+
+  /** Starts a stand-in T3 and resolves once it runs, with its SIGTERM handler in place if it ignores SIGTERM. */
+  function start(): Promise<ChildProcess> {
+    const code = `${s.ignoreTerm ? 'process.on("SIGTERM", () => {});' : ""} setInterval(() => {}, 1e6); process.send("ready");`;
+    const child = spawn(process.execPath, ["-e", code], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+    children.add(child);
+    child.on("exit", () => children.delete(child));
+    return new Promise((resolve) => child.once("message", () => resolve(child)));
+  }
+
+  void (async () => {
+    while (s.running) {
+      if (existsSync(holdPath) && !s.race) {
+        await sleep(20);
+        continue;
+      }
+      s.race = false;
+      const child = await start();
+      if (!s.running) return void child.kill("SIGKILL");
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      if (child.exitCode === null && child.signalCode === null) {
+        writeFileSync(pidPath, `${child.pid}\n`);
+        s.started.push(child.pid!);
+        await exited;
+      }
+      if (!s.keepPid) rmSync(pidPath, { force: true });
+      if (!existsSync(holdPath)) await sleep(50); // the backoff after a crash
+    }
+  })().catch(() => {}); // cleanUp may remove the folder under a running loop
+
+  /** Resolves once the loop has started n processes. */
+  async function startedCount(n: number): Promise<number[]> {
+    while (s.started.length < n) await sleep(10);
+    return s.started.slice();
+  }
+
+  return Object.assign(s, {
+    startedCount,
+    raceNextStart: () => void (s.race = true),
+    keepPidFile: () => void (s.keepPid = true),
+  });
+}
+
+/** Whether a process with this PID still runs. */
+export function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A stand-in for https://t3.codes/install.sh, served over HTTP, for machineFiles' stand-in t3. The
+ * script finds that t3's folder from $HOME. It appends $T3CODE_VERSION to `installs` there, writes
+ * its environment's names to `install-env`, and makes the stand-in t3 report that version. It exits
+ * 1 without installing while `fail-install` exists, and installs nothing, yet exits 0, while
+ * `install-nothing` exists. `status` other than 200 makes the server answer with it.
+ */
+export async function fakeInstallSite(opts: { body?: string } = {}) {
+  const script =
+    opts.body ??
+    `#!/bin/sh
+cli="$HOME/../cli"
+env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p' | sort >"$cli/install-env"
+printf '%s\\n' "$T3CODE_VERSION" >>"$cli/installs"
+[ -e "$cli/fail-install" ] && exit 1
+[ -e "$cli/install-nothing" ] && exit 0
+printf '%s\\n' "$T3CODE_VERSION" >"$cli/version"
+`;
+  const state = { status: 200 };
+  const server = createServer((req, res) => {
+    if (state.status !== 200 || req.url !== "/install.sh") return void res.writeHead(state.status === 200 ? 404 : state.status).end();
+    res.writeHead(200, { "content-type": "text/x-sh" }).end(script);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  cleanups.push(() => server.close());
+  return Object.assign(state, { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/install.sh` });
+}
+
+/** Each version the stand-in install.sh ran for, from machineFiles' stand-in t3 folder. */
+export function installs(cli: string): string[] {
+  try {
+    return readFileSync(join(cli, "installs"), "utf8").trim().split("\n").filter(Boolean);
+  } catch {
+    return [];
+  }
 }

@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect, type AddressInfo } from "node:net";
 import { after, test } from "node:test";
 import type { Server } from "node:http";
 import { join } from "node:path";
 import { createProvisioner } from "./provision.ts";
 import { loadRestored, saveRestored } from "./restored.ts";
+import { createRestarter } from "./restart.ts";
 import type { ProvisionRoutes } from "./server.ts";
 import { createDaemon } from "./server.ts";
-import { cleanUp, machineFiles, runningThread, tracker } from "./testkit.ts";
+import { alive, cleanUp, fakeInstallSite, fakeSupervisor, machineFiles, runningThread, tracker } from "./testkit.ts";
 
 const SECRET = "b3fb340d8e907cf8e3f170ae47ddae81133e3fe4de72f292a82333dfb7f25289";
 const T0 = 1_763_600_000_000;
@@ -25,19 +26,30 @@ type Answer = Omit<Response, "json"> & { json(): Promise<Record<string, unknown>
  * on a machine's files. `runsInstalled` makes it run from ~/.t3modal/daemon.mjs, as after an install.
  * Its restart ends every connection at once, as the process exiting would.
  */
-async function daemon(opts: {
-  runsInstalled?: boolean;
-  provisioner?: ProvisionRoutes;
-  closeOnRestart?: boolean;
-  restoredPath?: string;
-  bootId?: string;
-  onRestored?: (sandboxId: string, startedAt: number) => void;
-  onStatus?: () => void;
-} = {}) {
+async function daemon(
+  opts: {
+    runsInstalled?: boolean;
+    provisioner?: ProvisionRoutes;
+    closeOnRestart?: boolean;
+    installUrl?: string;
+    restartT3?: () => Promise<number>;
+    restoredPath?: string;
+    bootId?: string;
+    onRestored?: (sandboxId: string, startedAt: number) => void;
+    onStatus?: () => void;
+  } = {},
+) {
   const clock = { now: T0 };
   const logs: string[] = [];
   const idle = await tracker();
   const files = machineFiles();
+  const t3Restarts = { count: 0 };
+  const restartT3 =
+    opts.restartT3 ??
+    (async () => {
+      t3Restarts.count++;
+      return 4242 + t3Restarts.count;
+    });
   const provisioner =
     opts.provisioner ??
     createProvisioner({
@@ -45,6 +57,8 @@ async function daemon(opts: {
       sourceDir: files.source,
       t3Bin: files.t3Bin,
       runningBundle: opts.runsInstalled ? Buffer.from("// daemon v0\n") : readFileSync(join(files.source, "daemon.mjs")),
+      installUrl: opts.installUrl ?? "http://127.0.0.1:9/install.sh",
+      restartT3,
       log: (line) => logs.push(line),
     });
   const restarts = { count: 0 };
@@ -69,6 +83,7 @@ async function daemon(opts: {
     log: (line) => logs.push(line),
     idle: idleRoutes,
     provisioner,
+    restartT3,
     restartSelf: () => {
       restarts.count++;
       if (opts.closeOnRestart !== false) server.closeAllConnections();
@@ -81,7 +96,7 @@ async function daemon(opts: {
     fetch(base + path, { ...init, headers: secret === undefined ? {} : { authorization: `Bearer ${secret}` } });
   const post = (path: string, body?: string, secret = SECRET) =>
     fetch(base + path, { method: "POST", body, headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" } }) as Promise<Answer>;
-  return { clock, logs, call, post, idle, files, restarts, restores, restoredPath, port: (server.address() as AddressInfo).port };
+  return { clock, logs, call, post, idle, files, restarts, restores, restoredPath, t3Restarts, port: (server.address() as AddressInfo).port };
 }
 
 /** Sends request bytes as written, for a request target that fetch refuses to build. */
@@ -460,7 +475,19 @@ test("an empty secret is refused at startup", () => {
   const idle = { status: () => ({}), activity: () => {}, keepAwake: () => {} };
   const provisioner = { provision: () => Promise.reject(new Error("unused")), provisioned: () => null };
   assert.throws(
-    () => createDaemon({ secret: "", machineId: "m_1", sandboxId: "sb-1", startedAt: T0, clock: () => T0, log: () => {}, idle, provisioner, restartSelf: () => {} }),
+    () =>
+      createDaemon({
+        secret: "",
+        machineId: "m_1",
+        sandboxId: "sb-1",
+        startedAt: T0,
+        clock: () => T0,
+        log: () => {},
+        idle,
+        provisioner,
+        restartT3: () => Promise.reject(new Error("unused")),
+        restartSelf: () => {},
+      }),
     /secret/,
   );
 });
@@ -502,7 +529,8 @@ for (const [label, body] of [
 }
 
 test("POST /provision takes a pre-release version and leaves out mintUpstream as false", async () => {
-  const { post } = await daemon();
+  const { post, files } = await daemon();
+  writeFileSync(join(files.cli, "version"), "0.1.11-nightly.20261120\n");
 
   const r = await post("/provision", JSON.stringify({ t3Version: "0.1.11-nightly.20261120" }));
 
@@ -673,4 +701,202 @@ test("the daemon's read-only token never reaches logs or a 500 error body", asyn
   assert.match(token, /^t3tok-/);
   assert.ok(!body.includes(token));
   assert.ok(!logs.some((line) => line.includes(token)));
+});
+
+test("POST /restart-t3 needs the secret", async () => {
+  const { post, t3Restarts } = await daemon();
+
+  const r = await post("/restart-t3", undefined, "wrong");
+
+  assert.equal(r.status, 401);
+  assert.equal(t3Restarts.count, 0);
+});
+
+test("POST /restart-t3 stops T3 through the hold file, removes the hold, and answers 200 with the new PID", async () => {
+  const sup = fakeSupervisor();
+  const [first] = await sup.startedCount(1);
+  const restarter = createRestarter({
+    stateDir: sup.stateDir,
+    pollMs: 10,
+    settleMs: 120,
+    killAfterMs: 300,
+    giveUpMs: 300,
+    startTimeoutMs: 2_000,
+    log: () => {},
+  });
+  const { post } = await daemon({ restartT3: restarter.restart });
+
+  const r = await post("/restart-t3");
+
+  assert.equal(r.status, 200);
+  const body = await r.json();
+  assert.equal(alive(first!), false);
+  assert.equal(body.pid, sup.started[1]);
+  assert.equal(existsSync(sup.holdPath), false);
+});
+
+test("POST /restart-t3 removes the hold and answers 500 when stopping fails", async () => {
+  const sup = fakeSupervisor();
+  sup.keepPidFile();
+  await sup.startedCount(1);
+  const restarter = createRestarter({
+    stateDir: sup.stateDir,
+    pollMs: 10,
+    settleMs: 100,
+    killAfterMs: 60,
+    giveUpMs: 60,
+    startTimeoutMs: 500,
+    log: () => {},
+  });
+  const { post, logs } = await daemon({ restartT3: restarter.restart });
+
+  const r = await post("/restart-t3");
+
+  assert.equal(r.status, 500);
+  const body = await r.json();
+  assert.equal(body.error, "restart_failed");
+  assert.match(String(body.message), /did not stop/);
+  assert.ok(logs.some((line) => line.includes("restart-t3 failed")));
+  assert.equal(existsSync(sup.holdPath), false);
+});
+
+test("POST /restart-t3 answers 503 restarting once a daemon upgrade is exiting", async () => {
+  const { post, files, t3Restarts } = await daemon({ runsInstalled: true, closeOnRestart: false });
+  writeFileSync(files.daemonPath, "// daemon v0\n");
+  assert.equal((await post("/provision", PROVISION)).status, 200);
+
+  const r = await post("/restart-t3");
+
+  assert.equal(r.status, 503);
+  assert.equal(r.headers.get("connection"), "close");
+  assert.deepEqual(await r.json(), { error: "restarting" });
+  assert.equal(t3Restarts.count, 0);
+});
+
+test("POST /restart-t3 queued behind a daemon-upgrading POST /provision gets 503 restarting and never runs", async () => {
+  let releaseProvision!: () => void;
+  let provisionStarted!: () => void;
+  const started = new Promise<void>((r) => (provisionStarted = r));
+  const gate = new Promise<void>((r) => (releaseProvision = r));
+  const { post, t3Restarts } = await daemon({
+    closeOnRestart: false,
+    provisioner: {
+      provision: async () => {
+        provisionStarted();
+        await gate;
+        return { answer: { environmentId: "env-1" }, restartDaemon: true };
+      },
+      provisioned: () => null,
+    },
+  });
+
+  const p = post("/provision", PROVISION);
+  await started;
+  const r = post("/restart-t3");
+  await new Promise((res) => setTimeout(res, 30));
+  releaseProvision();
+
+  const [rp, rr] = await Promise.all([p, r]);
+  assert.equal(rp.status, 200);
+  assert.equal(rr.status, 503);
+  assert.equal(rr.headers.get("connection"), "close");
+  assert.deepEqual(await rr.json(), { error: "restarting" });
+  assert.equal(t3Restarts.count, 0);
+});
+
+test("a daemon-upgrading POST /provision waits for an in-flight POST /restart-t3 to finish before starting or exiting", async () => {
+  const events: string[] = [];
+  let releaseRestart!: () => void;
+  let restartStarted!: () => void;
+  const started = new Promise<void>((r) => (restartStarted = r));
+  const gate = new Promise<void>((r) => (releaseRestart = r));
+  const { post, restarts } = await daemon({
+    closeOnRestart: false,
+    restartT3: async () => {
+      events.push("restart-start");
+      restartStarted();
+      await gate;
+      events.push("restart-end");
+      return 4321;
+    },
+    provisioner: {
+      provision: async () => {
+        events.push("provision-start");
+        return { answer: { environmentId: "env-1" }, restartDaemon: true };
+      },
+      provisioned: () => null,
+    },
+  });
+
+  const rr = post("/restart-t3");
+  await started;
+  const rp = post("/provision", PROVISION);
+  await new Promise((res) => setTimeout(res, 30));
+  assert.deepEqual(events, ["restart-start"]);
+  assert.equal(restarts.count, 0);
+  releaseRestart();
+
+  const [resRestart, resProvision] = await Promise.all([rr, rp]);
+  assert.equal(resRestart.status, 200);
+  assert.deepEqual(await resRestart.json(), { pid: 4321 });
+  assert.equal(resProvision.status, 200);
+  assert.deepEqual(events, ["restart-start", "restart-end", "provision-start"]);
+  assert.equal(restarts.count, 1);
+});
+
+test("a failed POST /restart-t3 does not block the next POST /provision", async () => {
+  const { post } = await daemon({
+    restartT3: () => Promise.reject(new Error("T3 did not stop within 15 s")),
+  });
+
+  assert.equal((await post("/restart-t3")).status, 500);
+  assert.equal((await post("/provision", PROVISION)).status, 200);
+});
+
+test("POST /provision upgrades T3 through the installer and restarts T3", async () => {
+  const site = await fakeInstallSite();
+  const sup = fakeSupervisor();
+  const [first] = await sup.startedCount(1);
+  const restarter = createRestarter({
+    stateDir: sup.stateDir,
+    pollMs: 10,
+    settleMs: 100,
+    killAfterMs: 300,
+    giveUpMs: 300,
+    startTimeoutMs: 2_000,
+    log: () => {},
+  });
+  const { post, call } = await daemon({ installUrl: site.url, restartT3: restarter.restart });
+
+  const r = await post("/provision", JSON.stringify({ t3Version: "0.1.11" }));
+
+  assert.equal(r.status, 200);
+  assert.equal(alive(first!), false);
+  assert.equal(sup.started.length, 2);
+  const status = (await (await call("/status", SECRET)).json()) as { provisioned: unknown };
+  assert.deepEqual(status.provisioned, { t3Version: "0.1.11", revision: "18" });
+});
+
+test("POST /provision with a failed T3 install leaves T3 running and answers 500", async () => {
+  const site = await fakeInstallSite();
+  const sup = fakeSupervisor();
+  const [first] = await sup.startedCount(1);
+  const restarter = createRestarter({
+    stateDir: sup.stateDir,
+    pollMs: 10,
+    settleMs: 100,
+    killAfterMs: 300,
+    giveUpMs: 300,
+    startTimeoutMs: 2_000,
+    log: () => {},
+  });
+  const { post, files } = await daemon({ installUrl: site.url, restartT3: restarter.restart });
+  writeFileSync(join(files.cli, "fail-install"), "");
+
+  const r = await post("/provision", JSON.stringify({ t3Version: "0.1.11" }));
+
+  assert.equal(r.status, 500);
+  assert.equal((await r.json()).error, "provision_failed");
+  assert.equal(alive(first!), true);
+  assert.equal(sup.started.length, 1);
 });

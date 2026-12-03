@@ -30,6 +30,8 @@ export type DaemonOptions = {
   log: (line: string) => void;
   idle: IdleRoutes;
   provisioner: ProvisionRoutes;
+  /** Restarts T3 through init.sh's hold file and returns its new PID. */
+  restartT3: () => Promise<number>;
   /** Ends this process, so init.sh starts it again from the bundle provisioning installed. */
   restartSelf: () => void;
   /** A memory restore moved the machine to a new sandbox, with a new start time (§4.4). */
@@ -100,8 +102,9 @@ export function createDaemon(opts: DaemonOptions): Server {
         send(res, 200, status());
       });
     }
-    if (req.method === "POST" && path === "/provision") return provisionRoute(req, res);
+    if (req.method === "POST" && path === "/provision") return provisionRoute.provision(req, res);
     if (req.method === "POST" && path === "/restored") return void restored(req, res, opts, status);
+    if (req.method === "POST" && path === "/restart-t3") return provisionRoute.restartT3(res);
     return send(res, 404, { error: "not_found" });
   });
 }
@@ -143,10 +146,15 @@ async function restored(req: IncomingMessage, res: ServerResponse, opts: DaemonO
 }
 
 /**
- * POST /provision (§7.4). Calls run one at a time, so a second call finds the first one's work done.
- * The daemon restarts only once the answer, which may hold the upstream token, has gone out.
+ * POST /provision and POST /restart-t3 (§7.4). Both share one queue, so a daemon upgrade exit can
+ * never overlap an in-flight /restart-t3 and orphan t3.hold, and a second /provision finds the
+ * first one's work done. The daemon restarts only once the answer, which may hold the upstream
+ * token, has gone out.
  */
-function provisionHandler(opts: DaemonOptions): (req: IncomingMessage, res: ServerResponse) => void {
+function provisionHandler(opts: DaemonOptions): {
+  provision: (req: IncomingMessage, res: ServerResponse) => void;
+  restartT3: (res: ServerResponse) => void;
+} {
   let provisioning: Promise<unknown> = Promise.resolve();
   let restarting = false;
   let exited = false;
@@ -155,7 +163,7 @@ function provisionHandler(opts: DaemonOptions): (req: IncomingMessage, res: Serv
     exited = true;
     opts.restartSelf();
   };
-  return (req, res) =>
+  const provision = (req: IncomingMessage, res: ServerResponse) =>
     void readJson(req).then((body) => {
       if (body === undefined) return send(res, 400, { error: "bad_request" }, { connection: "close" });
       const request = provisionRequest(body);
@@ -192,6 +200,22 @@ function provisionHandler(opts: DaemonOptions): (req: IncomingMessage, res: Serv
         },
       );
     });
+  const restartT3 = (res: ServerResponse) => {
+    const run = provisioning.then(() => (restarting ? null : opts.restartT3()));
+    provisioning = run.catch(() => {});
+    run.then(
+      (pid) => {
+        if (pid === null) return send(res, 503, { error: "restarting" }, { connection: "close" });
+        send(res, 200, { pid });
+      },
+      (e: unknown) => {
+        const message = e instanceof Error ? e.message : String(e);
+        opts.log(`restart-t3 failed: ${message}`);
+        send(res, 500, { error: "restart_failed", message });
+      },
+    );
+  };
+  return { provision, restartT3 };
 }
 
 /** A /provision body as a request, or null if it isn't one. Other keys, such as the machine's name, are ignored. */

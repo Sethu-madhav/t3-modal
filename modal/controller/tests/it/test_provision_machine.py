@@ -1,10 +1,11 @@
-"""Real-Modal test for #12: provisioning a real machine through the daemon's POST /provision.
+"""Real-Modal test for #12: provisioning a real machine through the daemon's POST /provision and POST /restart-t3.
 
 It checks that provisioning mints the proxy's upstream token, which T3 accepts, and returns the
 environment id T3 serves. It checks that the daemon's read-only token lands in config.json with mode
 0600, owned by t3, and that the idle tracker uses it. It checks that a second run changes nothing,
-that no token reaches a log or a file under ~/.t3modal, and that a new daemon bundle replaces the
-running daemon without restarting T3.
+that no token reaches a log or a file under ~/.t3modal, that a new daemon bundle replaces the
+running daemon without restarting T3, that /restart-t3 replaces T3 without ending the sandbox, and
+that /provision upgrades T3 to a new version while keeping the environment id.
 
 Opt-in: T3MODAL_IT=1 T3MODAL_IT_CLAUDE_TOKEN_FILE=<file> uv run pytest tests/it/test_provision_machine.py -s
 It shares the deploy and the teardown sweep in conftest.py. No token or connect URL is printed.
@@ -80,7 +81,7 @@ def test_provisioning_sets_up_a_real_machine(controller):
 
     def provision(body: dict) -> tuple[int, dict]:
         t = time.monotonic()
-        got = http("POST", f"{daemon['url']}/provision{query}", token=secret, body=body, timeout=120)
+        got = http("POST", f"{daemon['url']}/provision{query}", token=secret, body=body, timeout=300)
         log(f"POST /provision {sorted(body)} answered {got[0]} in {time.monotonic() - t:.1f} s")
         return got
 
@@ -151,5 +152,38 @@ def test_provisioning_sets_up_a_real_machine(controller):
     status, again = provision({"t3Version": T3_VERSION})
     assert status == 200, again
     assert status_now()["provisioned"] == {"t3Version": T3_VERSION, "revision": REVISION}
+
+    # POST /restart-t3 changes T3's PID, the sandbox keeps running, and T3 answers again.
+    t3_pid = pid("t3")
+    t = time.monotonic()
+    status, restarted = http("POST", f"{daemon['url']}/restart-t3{query}", token=secret, timeout=60)
+    log(f"POST /restart-t3 answered {status} in {time.monotonic() - t:.1f} s")
+    assert status == 200, restarted
+    assert isinstance(restarted.get("pid"), int) and str(restarted["pid"]) != t3_pid
+    assert sb.poll() is None
+    assert pid("t3") == str(restarted["pid"])
+    env_after_restart = wait_for("T3 answered after /restart-t3", lambda: (got := http("GET", env_url, timeout=15))[0] == 200 and got[1], 120)
+    assert env_after_restart["environmentId"] == environment["environmentId"]
+
+    # POST /provision with a new T3 version installs it, restarts T3, and keeps the environment id.
+    upgrade_version = "0.1.11"
+    assert upgrade_version != T3_VERSION
+    t3_pid = pid("t3")
+    status, upgraded_t3 = provision({"t3Version": upgrade_version})
+    assert status == 200, upgraded_t3
+    assert upgraded_t3 == {"environmentId": environment["environmentId"]}
+    reported_version = run("su - t3 -c '/home/t3/.local/bin/t3 --version'")[1]
+    log(f"t3 --version after upgrade: {reported_version}")
+    assert upgrade_version in reported_version
+    upgraded_pid = pid("t3")
+    log(f"T3 PID changed across upgrade: {upgraded_pid != t3_pid}")
+    assert upgraded_pid not in ("", t3_pid)
+    assert status_now()["provisioned"] == {"t3Version": upgrade_version, "revision": REVISION}
+    env_after_upgrade = wait_for("T3 answered after upgrade", lambda: (got := http("GET", env_url, timeout=15))[0] == 200 and got[1], 120)
+    assert env_after_upgrade["environmentId"] == environment["environmentId"]
+    # A second run on the upgraded version leaves T3's PID unchanged.
+    status, repeat = provision({"t3Version": upgrade_version})
+    assert status == 200, repeat
+    assert pid("t3") == upgraded_pid
 
     log(f"test took {time.monotonic() - t_start:.0f} s")

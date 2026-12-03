@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { createProvisioner, type ProvisionOptions } from "./provision.ts";
-import { cleanUp, machineFiles, tracker } from "./testkit.ts";
+import { createProvisioner, MAX_INSTALLER_BYTES, type ProvisionOptions } from "./provision.ts";
+import { cleanUp, fakeInstallSite, installs, machineFiles, tracker } from "./testkit.ts";
 
 after(cleanUp);
 
@@ -11,15 +11,23 @@ after(cleanUp);
 function provisioner(overrides: (files: ReturnType<typeof machineFiles>) => Partial<ProvisionOptions> = () => ({})) {
   const files = machineFiles();
   const logs: string[] = [];
+  /** For each T3 restart, how many calls the stand-in t3 had had by then. */
+  const restarts: number[] = [];
   const p = createProvisioner({
     home: files.home,
     sourceDir: files.source,
     t3Bin: files.t3Bin,
     runningBundle: readFileSync(join(files.source, "daemon.mjs")),
+    // Nothing listens there, so a run that downloads install.sh without a test's site fails.
+    installUrl: "http://127.0.0.1:9/install.sh",
+    restartT3: async () => {
+      restarts.push(files.calls().length);
+      return 4242;
+    },
     log: (line) => logs.push(line),
     ...overrides(files),
   });
-  return { ...files, logs, provision: p.provision, provisioned: p.provisioned };
+  return { ...files, logs, restarts, provision: p.provision, provisioned: p.provisioned };
 }
 
 const readJson = (path: string) => JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
@@ -278,13 +286,15 @@ test("upgrading from an existing provisioned record keeps the old revision and t
   const files = machineFiles();
   writeFileSync(files.daemonPath, "// daemon v0\n");
   writeFileSync(files.configPath, JSON.stringify({ t3Token: "t3tok-keep", provisioned: { t3Version: "0.1.10", revision: "17" } }), { mode: 0o600 });
-  const oldDaemon = createProvisioner({
+  const shared = {
     home: files.home,
     sourceDir: files.source,
     t3Bin: files.t3Bin,
-    runningBundle: Buffer.from("// daemon v0\n"),
+    installUrl: "http://127.0.0.1:9/install.sh",
+    restartT3: async () => 4242,
     log: () => {},
-  });
+  };
+  const oldDaemon = createProvisioner({ ...shared, runningBundle: Buffer.from("// daemon v0\n") });
 
   const first = await oldDaemon.provision({ t3Version: "0.1.10", mintUpstream: false });
 
@@ -293,13 +303,7 @@ test("upgrading from an existing provisioned record keeps the old revision and t
   assert.equal(readJson(files.configPath).t3Token, "t3tok-keep");
   assert.deepEqual(files.calls().filter((c) => c[0] === "auth"), []);
 
-  const newDaemon = createProvisioner({
-    home: files.home,
-    sourceDir: files.source,
-    t3Bin: files.t3Bin,
-    runningBundle: Buffer.from("// daemon v1\n"),
-    log: () => {},
-  });
+  const newDaemon = createProvisioner({ ...shared, runningBundle: Buffer.from("// daemon v1\n") });
 
   const second = await newDaemon.provision({ t3Version: "0.1.10", mintUpstream: false });
 
@@ -339,8 +343,12 @@ test("a failed atomic write removes its temporary file", async () => {
       sabotageBin,
       `#!${process.execPath}
 const fs = require("node:fs");
-fs.mkdirSync(${JSON.stringify(files.configPath)});
-process.stdout.write("t3tok-0123456789abcdef0123456789abcdef\\n");
+if (process.argv[2] === "--version") {
+  process.stdout.write("0.1.10\\n");
+} else {
+  fs.mkdirSync(${JSON.stringify(files.configPath)});
+  process.stdout.write("t3tok-0123456789abcdef0123456789abcdef\\n");
+}
 `,
       { mode: 0o755 },
     );
@@ -436,4 +444,164 @@ test("the daemon's read-only token never reaches the log or a failure error", as
   assert.match(token, /^t3tok-/);
   assert.ok(!err.message.includes(token));
   assert.ok(!m.logs.some((line) => line.includes(token)));
+});
+
+test("when T3's installed version is the one asked for, nothing is installed and T3 keeps running", async () => {
+  const m = provisioner();
+
+  await m.provision({ t3Version: "0.1.10", mintUpstream: false });
+
+  assert.deepEqual(m.restarts, []);
+  assert.equal(existsSync(join(m.cli, "installs")), false);
+});
+
+/** A provisioner whose install.sh comes from a stand-in site, with T3 0.1.10 installed. */
+async function upgradable() {
+  const site = await fakeInstallSite();
+  return { site, m: provisioner(() => ({ installUrl: site.url })) };
+}
+
+test("a new T3 version is installed, then T3 restarts, before any token is minted, and the run records it", async () => {
+  const { m } = await upgradable();
+
+  await m.provision({ t3Version: "0.1.11", mintUpstream: false });
+
+  assert.deepEqual(installs(m.cli), ["0.1.11"]);
+  assert.equal(m.restarts.length, 1);
+  const firstMint = m.calls().findIndex((c) => c[0] === "auth");
+  assert.ok(m.restarts[0]! <= firstMint, `restarted after call ${m.restarts[0]}, first mint is call ${firstMint}`);
+  assert.deepEqual(m.provisioned(), { t3Version: "0.1.11", revision: "18" });
+});
+
+test("a second run after an upgrade installs nothing more", async () => {
+  const { m } = await upgradable();
+  await m.provision({ t3Version: "0.1.11", mintUpstream: false });
+
+  await m.provision({ t3Version: "0.1.11", mintUpstream: false });
+
+  assert.deepEqual(installs(m.cli), ["0.1.11"]);
+  assert.equal(m.restarts.length, 1);
+});
+
+test("install.sh gets only the home, PATH, locale and the version, and is removed after", async () => {
+  const { m } = await upgradable();
+  process.env.T3MODAL_MACHINE_SECRET = "secret-for-test";
+  try {
+    await m.provision({ t3Version: "0.1.11", mintUpstream: false });
+  } finally {
+    delete process.env.T3MODAL_MACHINE_SECRET;
+  }
+
+  // The shell adds PWD, SHLVL and _ itself, and macOS adds __CF_USER_TEXT_ENCODING.
+  const shell = new Set(["PWD", "OLDPWD", "SHLVL", "_"]);
+  const names = readFileSync(join(m.cli, "install-env"), "utf8").trim().split("\n").filter((n) => !shell.has(n) && !n.startsWith("__CF_"));
+  assert.deepEqual(names, ["HOME", "LANG", "PATH", "T3CODE_VERSION"]);
+  assert.deepEqual(readdirSync(join(m.home, ".t3modal")).filter((n) => n.includes("install")), []);
+});
+
+test("a failed install leaves T3 running on its old version, records nothing, and fails the run", async () => {
+  const { m } = await upgradable();
+  await m.provision({ t3Version: "0.1.10", mintUpstream: false });
+  writeFileSync(join(m.cli, "fail-install"), "");
+
+  await assert.rejects(m.provision({ t3Version: "0.1.11", mintUpstream: false }), /installing T3 0\.1\.11 failed/);
+
+  assert.deepEqual(m.restarts, []);
+  assert.deepEqual(m.provisioned(), { t3Version: "0.1.10", revision: "18" });
+});
+
+test("an install that leaves another version fails the run and doesn't restart T3", async () => {
+  const { m } = await upgradable();
+  writeFileSync(join(m.cli, "install-nothing"), "");
+
+  await assert.rejects(m.provision({ t3Version: "0.1.11", mintUpstream: false }), /reports 0\.1\.10 after installing 0\.1\.11/);
+
+  assert.deepEqual(m.restarts, []);
+});
+
+test("install.sh that can't be downloaded fails the run, and nothing runs", async () => {
+  const { m, site } = await upgradable();
+  site.status = 503;
+
+  await assert.rejects(m.provision({ t3Version: "0.1.11", mintUpstream: false }), /downloading install\.sh failed: HTTP 503/);
+
+  assert.deepEqual(installs(m.cli), []);
+  assert.deepEqual(m.restarts, []);
+});
+
+test("an empty install.sh response fails the run without restarting T3", async () => {
+  const site = await fakeInstallSite({ body: "" });
+  const m = provisioner(() => ({ installUrl: site.url }));
+
+  await assert.rejects(m.provision({ t3Version: "0.1.11", mintUpstream: false }), /empty script/);
+
+  assert.deepEqual(installs(m.cli), []);
+  assert.deepEqual(m.restarts, []);
+});
+
+test("a T3 restart that fails fails the run and records nothing, and retrying finishes the restart without reinstalling", async () => {
+  const site = await fakeInstallSite();
+  let failRestart = true;
+  let restartCalls = 0;
+  const m = provisioner(() => ({
+    installUrl: site.url,
+    restartT3: async () => {
+      restartCalls++;
+      if (failRestart) throw new Error("T3 did not stop within 15 s");
+      return 4242;
+    },
+  }));
+
+  await assert.rejects(m.provision({ t3Version: "0.1.11", mintUpstream: false }), /did not stop/);
+  assert.equal(m.provisioned(), null);
+  assert.equal(existsSync(join(m.home, ".t3modal", "t3-restart-pending")), true);
+
+  failRestart = false;
+  await m.provision({ t3Version: "0.1.11", mintUpstream: false });
+
+  assert.deepEqual(installs(m.cli), ["0.1.11"]);
+  assert.equal(restartCalls, 2);
+  assert.equal(existsSync(join(m.home, ".t3modal", "t3-restart-pending")), false);
+  assert.deepEqual(m.provisioned(), { t3Version: "0.1.11", revision: "18" });
+
+  // A subsequent run does not restart T3 again once the pending marker is gone.
+  await m.provision({ t3Version: "0.1.11", mintUpstream: false });
+  assert.equal(restartCalls, 2);
+});
+
+test("an install.sh over 1 MiB is rejected while streaming without running sh or restarting T3", async () => {
+  const site = await fakeInstallSite({ body: "#!/bin/sh\n" + "#".repeat(MAX_INSTALLER_BYTES) });
+  const m = provisioner(() => ({ installUrl: site.url }));
+
+  await assert.rejects(m.provision({ t3Version: "0.1.11", mintUpstream: false }), /over 1048576 bytes/);
+
+  assert.deepEqual(installs(m.cli), []);
+  assert.deepEqual(m.restarts, []);
+});
+
+test("an install.sh of exactly 1 MiB and one that prints over 1 MiB both succeed", async () => {
+  const base = `#!/bin/sh
+cli="$HOME/../cli"
+printf '%s\\n' "$T3CODE_VERSION" >>"$cli/installs"
+printf '%s\\n' "$T3CODE_VERSION" >"$cli/version"
+dd if=/dev/zero bs=65536 count=24 2>/dev/null | tr '\\0' 'x'
+`;
+  const pad = "#".repeat(MAX_INSTALLER_BYTES - Buffer.byteLength(base));
+  const site = await fakeInstallSite({ body: base + pad });
+  const m = provisioner(() => ({ installUrl: site.url }));
+
+  await m.provision({ t3Version: "0.1.11", mintUpstream: false });
+
+  assert.deepEqual(installs(m.cli), ["0.1.11"]);
+  assert.equal(m.restarts.length, 1);
+});
+
+test("an install.sh that hangs past installTimeoutMs is killed, cleaned up, and fails without restarting T3", async () => {
+  const site = await fakeInstallSite({ body: "#!/bin/sh\nexec sleep 30\n" });
+  const m = provisioner(() => ({ installUrl: site.url, installTimeoutMs: 150 }));
+
+  await assert.rejects(m.provision({ t3Version: "0.1.11", mintUpstream: false }), /timed out/);
+
+  assert.deepEqual(m.restarts, []);
+  assert.deepEqual(readdirSync(join(m.home, ".t3modal")).filter((n) => n.includes("install")), []);
 });
