@@ -1,5 +1,6 @@
 """A machine's state file and the transitions the controller makes to it (implementation.md §6.2, §9)."""
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
@@ -38,6 +39,20 @@ class NotDue(Exception):
 
 class StaleSandbox(Exception):
     """A daemon spoke for a sandbox that isn't the machine's current one."""
+
+
+class BudgetExceeded(Exception):
+    """The UTC month's spending has reached the monthly budget, so nothing new may boot (§6.5)."""
+
+    def __init__(self, *, spent_usd: float, monthly_usd: float):
+        super().__init__(f"spending of ${spent_usd:.2f} this month has reached the ${monthly_usd:.2f} monthly budget")
+        self.spent_usd = spent_usd
+        self.monthly_usd = monthly_usd
+
+
+# Passed to waking as blocked, it is raised only when the wake would boot a sandbox. The caller then
+# reads spending, which it can't read under the lease, and tries again (§6.5).
+WOULD_BOOT = BudgetExceeded(spent_usd=math.nan, monthly_usd=math.nan)
 
 
 @dataclass(frozen=True)
@@ -333,25 +348,35 @@ def due_wake_undone(m: Machine, *, at: int) -> Machine:
     return replace(m, wake_log=[t for t in m.wake_log if t != at])
 
 
-def waking(m: Machine, *, op_id: str, now_ms: int, is_running: Callable[[str], bool], due: bool = False) -> Machine:
+def waking(
+    m: Machine, *, op_id: str, now_ms: int, is_running: Callable[[str], bool], due: bool = False, blocked: BudgetExceeded | None = None
+) -> Machine:
     """A machine that is already starting keeps its operation while is_running says that operation
     still runs, and this wake joins it. If the operation ended without writing the machine, this
     wake replaces it. A running machine is returned unchanged, since another wake finished first.
     A due wake, from the timer, checks again under the lease that the work is still due, and raises
-    NotDue if not. It is refused with TooSoon within DUE_WAKE_GAP_MS of the last one."""
+    NotDue if not. It is refused with TooSoon within DUE_WAKE_GAP_MS of the last one. blocked, if
+    set, is raised in place of starting a new wake, so joining a wake or finding the machine running
+    is never blocked, and a blocked due wake doesn't count toward the gap."""
     m = without_dead_marks(m, now_ms=now_ms)
     if due:
         if not work_is_due(m, now_ms=now_ms):
             raise NotDue(f"machine {m.id} has no work due")
         if m.wake_log and now_ms - m.wake_log[0] < DUE_WAKE_GAP_MS:
             raise TooSoon(f"the timer woke machine {m.id} for due work less than 15 minutes ago")
+        if blocked:
+            raise blocked
         return replace(m, power="starting", error=None, start_op_id=op_id, wake_log=[now_ms, *m.wake_log][:2])
     if m.power == "running":
         return m
     if m.power == "starting" and m.start_op_id is not None:
         if is_running(m.start_op_id):
             return m
+        if blocked:
+            raise blocked
         return replace(m, error=None, start_op_id=op_id)
     if m.power != "stopped":
         raise Busy(f"machine {m.id} is {m.power}")
+    if blocked:
+        raise blocked
     return replace(m, power="starting", error=None, start_op_id=op_id)
