@@ -553,6 +553,35 @@ test("a resume starts the CPU average over, because the counters across a sleep 
   assert.equal(idle.status().cpuBusy, false);
 });
 
+test("after a memory restore, an indefinite keep-awake counts 24 hours from the restored start time", async () => {
+  const { idle, after } = await tracker();
+  await after(60_000);
+
+  idle.restored(W + 3_600_000);
+  idle.keepAwake(null);
+
+  assert.equal(idle.schedule().keepAwakeUntil, W + 3_600_000 + 24 * 60 * 60_000);
+});
+
+test("a memory restore clears pre-sleep keep-awake, resets CPU load and restarts idle time even under 30 s", async () => {
+  const { idle, cpu, options, after } = await tracker();
+  idle.keepAwake(60);
+  cpu.cores = 2;
+  await after(20_000);
+  assert.equal(idle.status().cpuBusy, true);
+  assert.equal(idle.status().keepAwakeSecs > 0, true);
+
+  // Only 5 s elapsed on the wall clock, well under the 30 s resume threshold.
+  idle.restored(W + 25_000);
+
+  assert.equal(idle.status().keepAwakeSecs, 0);
+  assert.equal(idle.status().cpuBusy, false);
+  assert.equal(idle.status().busy, false);
+  assert.equal(idle.status().idleSecs, 0);
+  const restarted = await tracker({ keepAwakePath: options.keepAwakePath });
+  assert.equal(restarted.idle.status().keepAwakeSecs, 0);
+});
+
 test("a keep-awake set after a resume, before the next tick, holds", async () => {
   const { idle, clock, after } = await tracker();
   await after(5_000);

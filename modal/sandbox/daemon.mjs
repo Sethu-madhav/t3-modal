@@ -1,5 +1,5 @@
 // apps/daemon/src/main.ts
-import { readFileSync as readFileSync3 } from "node:fs";
+import { readFileSync as readFileSync4 } from "node:fs";
 import { availableParallelism, homedir } from "node:os";
 import { join as join2 } from "node:path";
 
@@ -39,12 +39,13 @@ function createHeartbeat(opts) {
       });
     } catch (e) {
       opts.log(`heartbeat failed: ${e instanceof Error ? e.message : String(e)}`);
-      return;
+      return null;
     }
     if (!res.ok)
       opts.log(`heartbeat answered ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
     else
       await res.body?.cancel().catch(() => {});
+    return res.status;
   }
   function start(intervalMs = 60000) {
     beat();
@@ -54,7 +55,16 @@ function createHeartbeat(opts) {
   function moveTo(newSandboxId) {
     sandboxId = newSandboxId;
   }
-  return { beat, start, moveTo };
+  async function beatRestored(retryMs = 2000) {
+    const target = sandboxId;
+    const status = await beat();
+    if (status === 409 && sandboxId === target) {
+      await new Promise((resolve) => setTimeout(resolve, retryMs));
+      if (sandboxId === target)
+        await beat();
+    }
+  }
+  return { beat, start, moveTo, beatRestored };
 }
 
 // apps/daemon/src/idle.ts
@@ -351,6 +361,7 @@ function createIdle(opts) {
     }
   }
   sampleCpu();
+  let startedAt = opts.startedAt;
   let lastSeenAt = opts.clock();
   function wallClock() {
     const now = opts.clock();
@@ -374,9 +385,17 @@ function createIdle(opts) {
     wallClock();
     touch();
   }
+  function restored(newStartedAt) {
+    startedAt = newStartedAt;
+    lastSeenAt = opts.clock();
+    saveKeepAwake(0);
+    cpuLoad = 0;
+    cpuPrev = null;
+    touch();
+  }
   function schedule() {
     const now = wallClock();
-    return { nextDueAt: dueAt(now), keepAwakeUntil: keepAwakeUntil === Infinity ? opts.startedAt + SANDBOX_LIFETIME_MS : keepAwakeUntil };
+    return { nextDueAt: dueAt(now), keepAwakeUntil: keepAwakeUntil === Infinity ? startedAt + SANDBOX_LIFETIME_MS : keepAwakeUntil };
   }
   async function tick() {
     const now = wallClock();
@@ -428,7 +447,7 @@ function createIdle(opts) {
       workDue: due
     };
   }
-  return { tick, status, activity, keepAwake, schedule };
+  return { tick, status, activity, keepAwake, schedule, restored };
 }
 
 // apps/daemon/src/provision.ts
@@ -555,6 +574,46 @@ function writeAtomic(path, text, mode) {
   }
 }
 
+// apps/daemon/src/restored.ts
+import { mkdirSync as mkdirSync2, readFileSync as readFileSync3, renameSync as renameSync2, rmSync as rmSync2, writeFileSync as writeFileSync3 } from "node:fs";
+import { dirname as dirname2 } from "node:path";
+var SANDBOX_ID = /^sb-[0-9A-Za-z]{1,61}$/;
+function saveRestored(path, state) {
+  mkdirSync2(dirname2(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.tmp`;
+  rmSync2(tmp, { force: true });
+  try {
+    writeFileSync3(tmp, JSON.stringify(state) + `
+`, { mode: 384 });
+    renameSync2(tmp, path);
+  } catch (e) {
+    rmSync2(tmp, { force: true });
+    throw e;
+  }
+}
+function loadRestored(path, bootId) {
+  let text;
+  try {
+    text = readFileSync3(path, "utf8");
+  } catch {
+    return null;
+  }
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof doc !== "object" || doc === null || Array.isArray(doc))
+    return null;
+  const { sandboxId, startedAt, bootId: savedBoot } = doc;
+  if (savedBoot !== bootId || typeof sandboxId !== "string" || !SANDBOX_ID.test(sandboxId))
+    return null;
+  if (!Number.isSafeInteger(startedAt) || startedAt <= 0)
+    return null;
+  return { sandboxId, startedAt };
+}
+
 // apps/daemon/src/server.ts
 import { createHash as createHash2, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
@@ -620,7 +679,6 @@ function createDaemon(opts) {
     return send(res, 404, { error: "not_found" });
   });
 }
-var SANDBOX_ID = /^sb-[0-9A-Za-z]{1,61}$/;
 async function restored(req, res, opts, status) {
   const body = await readJson(req);
   if (body === undefined)
@@ -629,9 +687,27 @@ async function restored(req, res, opts, status) {
   if (typeof sandboxId !== "string" || !SANDBOX_ID.test(sandboxId) || !Number.isSafeInteger(startedAt) || startedAt <= 0) {
     return send(res, 400, { error: "invalid_restore" });
   }
+  if (opts.restoredPath && opts.bootId) {
+    try {
+      saveRestored(opts.restoredPath, { sandboxId, startedAt, bootId: opts.bootId });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      opts.log(`restored state not saved: ${message}`);
+      return send(res, 500, { error: "restore_save_failed", message });
+    }
+  }
   opts.sandboxId = sandboxId;
   opts.startedAt = startedAt;
-  opts.onRestored?.(sandboxId, startedAt);
+  opts.idle.restored?.(startedAt);
+  let notified = false;
+  const notify = () => {
+    if (notified)
+      return;
+    notified = true;
+    opts.onRestored?.(sandboxId, startedAt);
+  };
+  res.once("finish", notify);
+  res.once("close", notify);
   send(res, 200, status());
 }
 function provisionHandler(opts) {
@@ -740,18 +816,22 @@ if (missing.length > 0) {
   process.exit(1);
 }
 var env = Object.fromEntries(NAMES.map((name) => [name, process.env[name]]));
-var startedAt = Date.now();
 var home = homedir();
+var bootId = readFileSync4("/proc/sys/kernel/random/boot_id", "utf8").trim();
+var restoredPath = join2(home, ".t3modal", "restored.json");
+var savedRestore = loadRestored(restoredPath, bootId);
+var sandboxId = savedRestore?.sandboxId ?? env.MODAL_SANDBOX_ID;
+var startedAt = savedRestore?.startedAt ?? Date.now();
 var idle = createIdle({
   clock: Date.now,
   monotonic: () => performance.now(),
   t3Url: "http://127.0.0.1:3773",
   configPath: join2(home, ".t3modal", "config.json"),
   dbPath: join2(home, ".t3", "userdata", "statev2.sqlite"),
-  readProcStat: () => readFileSync3("/proc/stat", "utf8"),
+  readProcStat: () => readFileSync4("/proc/stat", "utf8"),
   cpuCount: availableParallelism(),
   keepAwakePath: join2(home, ".t3modal", "keep-awake-until"),
-  bootId: readFileSync3("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+  bootId,
   startedAt,
   log
 });
@@ -759,14 +839,16 @@ var provisioner = createProvisioner({
   home,
   sourceDir: "/opt/t3modal",
   t3Bin: join2(home, ".local", "bin", "t3"),
-  runningBundle: readFileSync3(process.argv[1]),
+  runningBundle: readFileSync4(process.argv[1]),
   log
 });
 var server = createDaemon({
   secret: env.T3MODAL_MACHINE_SECRET,
   machineId: env.T3MODAL_MACHINE_ID,
-  sandboxId: env.MODAL_SANDBOX_ID,
+  sandboxId,
   startedAt,
+  restoredPath,
+  bootId,
   clock: Date.now,
   log,
   idle,
@@ -775,16 +857,16 @@ var server = createDaemon({
     log("exiting, so init.sh starts the daemon provisioning installed");
     process.exit(0);
   },
-  onRestored: (sandboxId) => {
-    heartbeat.moveTo(sandboxId);
-    heartbeat.beat();
+  onRestored: (newSandboxId) => {
+    heartbeat.moveTo(newSandboxId);
+    heartbeat.beatRestored();
   }
 });
 server.listen(PORT, "0.0.0.0", () => log(`listening on ${PORT}`));
 var heartbeat = createHeartbeat({
   controllerUrl: env.T3MODAL_CONTROLLER_URL,
   machineId: env.T3MODAL_MACHINE_ID,
-  sandboxId: env.MODAL_SANDBOX_ID,
+  sandboxId,
   secret: env.T3MODAL_MACHINE_SECRET,
   clock: Date.now,
   log,

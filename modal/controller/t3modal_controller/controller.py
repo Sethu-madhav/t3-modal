@@ -43,6 +43,18 @@ class BootFailed(Exception):
     pass
 
 
+class RestoreCleanupFailed(Exception):
+    """A failed restore left its sandbox running because ending it failed, so a fresh boot can't safely run."""
+
+
+class RestoreTagFailed(Exception):
+    """Modal adopted an existing restored sandbox under the machine's name, then tag repair failed."""
+
+    def __init__(self, message: str, *, sandbox_id: str):
+        super().__init__(message)
+        self.sandbox_id = sandbox_id
+
+
 class TakenOver(Exception):
     """A newer operation holds the machine's mark, so an older one that fails must leave the machine alone."""
 
@@ -582,6 +594,13 @@ class Controller:
             # Modal ran this call again after an earlier run finished.
             self._report_sleep_end(op_id, m)
             return
+        if not _owns(m.stopping_since, op):
+            self._end_op(op_id, "failed", error="another operation took over")
+            return
+        if m.disk_saved:
+            # An earlier run of this memory sleep already recorded the disk image.
+            self._sleep_in_memory(op_id, m)
+            return
         try:
             image = Image(self.cloud.snapshot(m.sandbox_id), "sleep", self.clock_ms())
         except Exception as e:
@@ -594,6 +613,8 @@ class Controller:
         def sleep(current: Machine) -> Machine:
             nonlocal before
             before = current
+            if current.power == "stopping" and not _owns(current.stopping_since, op):
+                raise TakenOver(op_id)
             if memory and can_sleep_in_memory(current, now_ms=image.taken_at):
                 return disk_saved(current, image=image)
             return slept(current, image=image, now_ms=image.taken_at)
@@ -602,6 +623,10 @@ class Controller:
             after = self.store.update(m.id, sleep)
             if after is None:
                 raise RuntimeError(f"machine {m.id} no longer exists")
+        except TakenOver:
+            self._delete_image(image.id)
+            self._end_op(op_id, "failed", error="another operation took over")
+            return
         except IllegalTransition:
             # Another run of this sleep finished first and recorded its own image.
             self._delete_image(image.id)
@@ -633,22 +658,35 @@ class Controller:
             snapshot_id = self.cloud.memory_snapshot(m.sandbox_id)
         except Exception:
             traceback.print_exc()
-            self._end_memory_sleep(op_id, m, lambda current: memory_sleep_failed(current, now_ms=self.clock_ms()), mode="disk")
-            # The machine is stopped and names no sandbox, so if this fails, Cleanup ends it (§6.4).
-            self._end_unless_current(m.sandbox_id, None)
+            if self._end_memory_sleep(op_id, m, lambda current: memory_sleep_failed(current, now_ms=self.clock_ms()), mode="disk"):
+                # The machine is stopped and names no sandbox, so if this fails, Cleanup ends it (§6.4).
+                self._end_unless_current(m.sandbox_id, self._read_or_none(m.id))
             return
         self._end_memory_sleep(op_id, m, lambda current: memory_slept(current, snapshot_id=snapshot_id, now_ms=self.clock_ms()), mode="memory", memorySnapshotId=snapshot_id)
 
-    def _end_memory_sleep(self, op_id: str, m: Machine, change: Callable[[Machine], Machine], *, mode: str, **result: Any) -> None:
+    def _end_memory_sleep(self, op_id: str, m: Machine, change: Callable[[Machine], Machine], *, mode: str, **result: Any) -> bool:
+        op = self.ops[op_id]
+
+        def finish(current: Machine) -> Machine:
+            if current.power == "stopping" and not _owns(current.stopping_since, op):
+                raise TakenOver(op_id)
+            return change(current)
+
         try:
-            self.store.update(m.id, change)
+            after = self.store.update(m.id, finish)
+            if after is None:
+                raise RuntimeError(f"machine {m.id} no longer exists")
+        except TakenOver:
+            self._end_op(op_id, "failed", error="another operation took over", **result)
+            return False
         except Exception as e:
             # The machine keeps its stopping mark until it expires (§6.6). The operation fails rather
             # than return the machine to running, since its sandbox may have ended.
             traceback.print_exc()
             self._end_op(op_id, "failed", error=f"{type(e).__name__}: {e}", **result)
-            return
+            return False
         self._end_op(op_id, "done", mode=mode)
+        return True
 
     def _checkpoint(self, op_id: str) -> None:
         """Saves the disk and records the image. The sandbox keeps running (§9.7)."""
@@ -771,7 +809,15 @@ class Controller:
                 nonlocal seen
                 seen = current
                 return started(
-                    current, sandbox_id=sandbox_id, endpoints=endpoints, resources=res, now_ms=now_ms, failed=failed, restored=restored is not None, credentials=listed
+                    current,
+                    sandbox_id=sandbox_id,
+                    endpoints=endpoints,
+                    resources=res,
+                    now_ms=now_ms,
+                    failed=failed,
+                    restored=restored is not None,
+                    credentials=listed,
+                    op_id=op_id,
                 )
 
             # The machine is read again here, because creating the sandbox takes many seconds and a
@@ -786,15 +832,19 @@ class Controller:
                 self._report_end(op_id, seen)
                 return
             self._end_op(op_id, "done")
+        except TakenOver:
+            self._report_end(op_id, self._read_or_none(m.id))
         except Exception as e:
             self.fail(op_id, f"{type(e).__name__}: {e}", sandbox_id=sandbox_id)
 
     def _restore(self, op_id: str, m: Machine, res: Resources) -> tuple[str, dict[str, Endpoint], int] | None:
         """Restores the machine's memory snapshot under its name, and tells the daemon its new sandbox
         id and start time (§4.4). Returns the sandbox, its endpoints and its start time, or None if
-        the restore failed, after ending any sandbox it started."""
+        the restore failed and a fresh boot may run. Raises TakenOver if another operation took the
+        machine, or RestoreCleanupFailed if the broken restored sandbox couldn't be ended."""
         assert m.memory_snapshot_id is not None
         sandbox_id = None
+        cleanup_error: Exception | None = None
         try:
             sandbox_id = self.cloud.restore(m.memory_snapshot_id, args=sandbox_args(m, res))
             endpoints = {"t3": self.cloud.connect(sandbox_id, T3_PORT), "daemon": self.cloud.connect(sandbox_id, DAEMON_PORT)}
@@ -802,24 +852,41 @@ class Controller:
             # Until the daemon knows its new sandbox id, the controller refuses its heartbeats and sleeps.
             if not self.cloud.tell_restored(sandbox_id, endpoints["daemon"], self.machine_secret(m.id), started_at=started_at):
                 raise BootFailed(f"the daemon didn't take its new sandbox id within {RESTORED_LIMIT_S} s")
-        except Exception:
+        except Exception as e:
             traceback.print_exc()
-            # Another run of this operation may have started the machine on this sandbox.
-            self._end_unless_current(sandbox_id, self.store.get(m.id))
+            if isinstance(e, RestoreTagFailed):
+                sandbox_id = e.sandbox_id
+            if isinstance(e, RestoreCleanupFailed):
+                cleanup_error = e
+            elif sandbox_id is not None:
+                # Another run of this operation may have started the machine on this sandbox.
+                current = self._read_or_none(m.id)
+                if current is None or current.sandbox_id != sandbox_id:
+                    try:
+                        self.cloud.terminate(sandbox_id)
+                    except Exception as end_err:
+                        traceback.print_exc()
+                        cleanup_error = RestoreCleanupFailed(f"failed to end restored sandbox {sandbox_id}: {end_err}")
             try:
-                self.store.update(m.id, lambda current: restore_failed(current, op_id=op_id))
+                if self.store.update(m.id, lambda current: restore_failed(current, op_id=op_id)) is None:
+                    raise TakenOver(op_id)
+            except IllegalTransition as taken:
+                raise TakenOver(op_id) from taken
+            except TakenOver:
+                raise
             except Exception:
-                # The fresh boot still goes ahead, and ends the memory snapshot if it starts.
+                # The fresh boot still goes ahead unless ending the restored sandbox failed.
                 traceback.print_exc()
+            if cleanup_error is not None:
+                raise cleanup_error
             return None
         return sandbox_id, endpoints, started_at
 
     def _report_sleep_end(self, op_id: str, m: Machine | None) -> None:
         """Ends a sleep operation whose machine has already left stopping. It is done if the machine is
         stopped, and failed otherwise."""
-        op = self.ops[op_id]
         if m is not None and m.power == "stopped":
-            self._end_op(op_id, "done")
+            self._end_op(op_id, "done", mode="memory" if m.memory_snapshot_id is not None else "disk")
         else:
             self._end_op(op_id, "failed", error=f"machine is {m.power}" if m else "machine no longer exists")
 

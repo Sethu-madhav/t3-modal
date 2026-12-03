@@ -337,26 +337,99 @@ def test_a_failed_restore_leaves_another_wakes_snapshot_and_fallback_count_alone
     c = Controllers(tmp_path)
     machine_id = a_running_machine(c)
     memory_sleep(c, machine_id)
-    seen = []
 
     def restore(snapshot_id, *, args):
         c.store.update(machine_id, lambda m: replace(m, power="starting", start_op_id="op-other"))
         raise RuntimeError("restore failed")
 
+    c.cloud.restore = restore
+
+    op = wake(c, machine_id)
+
+    assert op["status"] == "failed"
+    assert len(c.cloud.created) == 1  # did not fall through to a fresh boot
+    stored = c.store.get(machine_id)
+    assert (stored.power, stored.start_op_id, stored.memory_snapshot_id, stored.memory_fallbacks) == ("starting", "op-other", "sn-1", 0)
+
+
+def test_a_stale_wake_whose_start_op_id_was_taken_over_does_not_overwrite_the_machine_when_it_finishes_booting(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id = a_running_machine(c)
+    memory_sleep(c, machine_id, mode="disk")
     create_sandbox = c.cloud.create_sandbox
 
-    def inspect_before_boot(**kwargs):
-        stored = c.store.get(machine_id)
-        seen.append((stored.memory_snapshot_id, stored.memory_fallbacks))
-        return create_sandbox(**kwargs)
+    def create_while_taken_over(**kwargs):
+        sandbox_id = create_sandbox(**kwargs)
+        c.store.update(machine_id, lambda m: replace(m, power="starting", start_op_id="op-other"))
+        return sandbox_id
+
+    c.cloud.create_sandbox = create_while_taken_over
+
+    op = wake(c, machine_id)
+
+    assert op["status"] == "failed"
+    stored = c.store.get(machine_id)
+    assert (stored.power, stored.start_op_id, stored.sandbox_id) == ("starting", "op-other", None)
+    assert "sb-2" in c.cloud.terminated
+
+
+def test_a_failed_restore_whose_sandbox_cannot_be_ended_fails_the_wake_instead_of_adopting_it(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id = a_running_machine(c)
+    memory_sleep(c, machine_id)
+    daemon_never_answers_restored(c)
+
+    def fail_terminate(sandbox_id):
+        raise RuntimeError("terminate failed")
+
+    c.cloud.terminate = fail_terminate
+
+    op = wake(c, machine_id)
+
+    assert op["status"] == "failed"
+    assert "terminate failed" in op["error"]
+    assert len(c.cloud.created) == 2  # initial create + failed restore only; never called create_sandbox
+    stored = c.store.get(machine_id)
+    assert (stored.power, stored.memory_snapshot_id, stored.memory_fallbacks) == ("stopped", None, 1)
+
+
+def test_a_restore_whose_tag_repair_and_cleanup_failed_fails_the_wake_without_booting(tmp_path):
+    from t3modal_controller.controller import RestoreCleanupFailed
+
+    c = Controllers(tmp_path)
+    machine_id = a_running_machine(c)
+    memory_sleep(c, machine_id)
+    c.cloud.restore_error = RestoreCleanupFailed("sandbox wouldn't end")
+
+    op = wake(c, machine_id)
+
+    assert op["status"] == "failed"
+    assert "wouldn't end" in op["error"]
+    assert len(c.cloud.created) == 1
+    stored = c.store.get(machine_id)
+    assert (stored.power, stored.memory_snapshot_id, stored.memory_fallbacks) == ("stopped", None, 1)
+
+
+def test_a_restore_of_an_existing_sandbox_whose_tag_repair_failed_ends_it_and_falls_back_to_fresh_boot(tmp_path):
+    from t3modal_controller.controller import RestoreTagFailed
+
+    c = Controllers(tmp_path)
+    machine_id = a_running_machine(c)
+    memory_sleep(c, machine_id)
+    name = "m-" + machine_id.removeprefix("m_")
+
+    def restore(snapshot_id, *, args):
+        c.cloud.running[name] = "sb-orphan"
+        raise RestoreTagFailed("tag failed", sandbox_id="sb-orphan")
 
     c.cloud.restore = restore
-    c.cloud.create_sandbox = inspect_before_boot
 
-    wake(c, machine_id)
+    op = wake(c, machine_id)
 
-    assert seen == [("sn-1", 0)]
-    assert c.machine(machine_id)["memoryFallbacks"] == 0
+    assert op["status"] == "done"
+    assert "sb-orphan" in c.cloud.terminated
+    assert c.cloud.created[-1]["image"] == "im-1"
+    assert c.machine(machine_id)["memoryFallbacks"] == 1
 
 
 def test_each_memory_fallback_counts_so_the_laptop_sees_3_in_a_row(tmp_path):
@@ -563,3 +636,171 @@ def test_a_sleep_operation_recorded_before_memory_sleeps_existed_is_a_disk_sleep
 
     assert c.ops[op_id]["mode"] == "disk"
     assert c.cloud.saves == [("disk", "sb-1")]
+
+
+def test_a_stale_sleep_started_after_a_newer_sleep_took_over_takes_no_snapshot_and_fails(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id = a_running_machine(c)
+    op_id = c.controller.begin_sleep(machine_id, sandbox_id="sb-1", mode="memory")
+    c.store.update(machine_id, lambda m: replace(m, stopping_since=NOW_MS + 999_000))
+
+    c.controller.perform(op_id)
+
+    assert c.ops[op_id]["status"] == "failed"
+    assert c.cloud.saves == []
+    assert c.cloud.terminated == []
+    assert c.store.get(machine_id).stopping_since == NOW_MS + 999_000
+
+
+def test_a_stale_sleep_taken_over_by_a_newer_sleep_deletes_its_image_and_leaves_the_newer_sleep_alone(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id = a_running_machine(c)
+    snapshot = c.cloud.snapshot
+
+    def snapshot_while_taken_over(sandbox_id):
+        image_id = snapshot(sandbox_id)
+        c.store.update(machine_id, lambda m: replace(m, stopping_since=NOW_MS + 999_000))
+        return image_id
+
+    c.cloud.snapshot = snapshot_while_taken_over
+
+    op = memory_sleep(c, machine_id)
+
+    assert op["status"] == "failed"
+    assert "im-1" in c.cloud.deleted_images
+    assert c.cloud.saves == [("disk", "sb-1")]
+    assert c.cloud.terminated == []
+    stored = c.store.get(machine_id)
+    assert (stored.power, stored.stopping_since, stored.sandbox_id) == ("stopping", NOW_MS + 999_000, "sb-1")
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["snapshot taken", "snapshot failed"])
+def test_a_memory_sleep_taken_over_during_its_memory_snapshot_leaves_the_newer_sleep_and_sandbox_alone(tmp_path, fails):
+    c = Controllers(tmp_path)
+    machine_id = a_running_machine(c)
+    memory_snapshot = c.cloud.memory_snapshot
+
+    def snapshot_while_taken_over(sandbox_id):
+        c.store.update(machine_id, lambda m: replace(m, stopping_since=NOW_MS + 999_000))
+        if fails:
+            raise RuntimeError("memory snapshot failed")
+        return memory_snapshot(sandbox_id)
+
+    c.cloud.memory_snapshot = snapshot_while_taken_over
+
+    op = memory_sleep(c, machine_id)
+
+    assert op["status"] == "failed"
+    assert c.cloud.terminated == []
+    stored = c.store.get(machine_id)
+    assert (stored.power, stored.stopping_since, stored.sandbox_id, stored.memory_fallbacks) == ("stopping", NOW_MS + 999_000, "sb-1", 0)
+    assert stored.memory_snapshot_id is None
+
+
+def test_a_failed_memory_snapshot_whose_state_write_fails_does_not_terminate_the_sandbox(tmp_path):
+    from test_api import StoreThatFailsAfter
+
+    c = Controllers(tmp_path, store=StoreThatFailsAfter(tmp_path, writes_allowed=4))
+    machine_id = a_running_machine(c)  # 2 writes
+    c.cloud.memory_snapshot_error = RuntimeError("snapshot failed")
+    real_get = c.store.get
+
+    def fail_volume_during_memory_snapshot(sandbox_id):
+        # Simulate a full Volume outage: both write and read fail after disk_saved.
+        c.store.get = lambda mid: (_ for _ in ()).throw(OSError("Volume unreachable"))
+        raise RuntimeError("snapshot failed")
+
+    c.cloud.memory_snapshot = fail_volume_during_memory_snapshot
+
+    op = memory_sleep(c, machine_id)  # stopping (3), disk_saved (4), memory_sleep_failed fails (5)
+
+    c.store.get = real_get
+    assert op["status"] == "failed"
+    assert c.cloud.terminated == []
+    assert c.machine(machine_id)["power"] == "stopping"
+
+
+def test_replaying_a_memory_sleep_after_disk_saved_skips_the_disk_snapshot_and_keeps_the_prior_fallback_image(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id = a_running_machine(c)
+    memory_sleep(c, machine_id, mode="disk")  # im-1
+    wake(c, machine_id)  # sb-2
+    op_id = c.controller.begin_sleep(machine_id, sandbox_id="sb-2", mode="memory")
+    memory_snapshot = c.cloud.memory_snapshot
+
+    class WorkerLost(BaseException):
+        pass
+
+    def die_first_time(sandbox_id):
+        c.cloud.memory_snapshot = memory_snapshot
+        raise WorkerLost()
+
+    c.cloud.memory_snapshot = die_first_time
+    with pytest.raises(WorkerLost):
+        c.controller.perform(op_id)  # saves im-2, marks disk_saved=True, then worker dies
+
+    assert c.store.get(machine_id).disk_saved is True
+
+    c.controller.perform(op_id)  # replay after disk_saved
+
+    op = c.ops[op_id]
+    assert (op["status"], op["mode"]) == ("done", "memory")
+    assert c.cloud.saves == [("disk", "sb-1"), ("disk", "sb-2"), ("memory", "sb-2")]
+    assert [i["id"] for i in c.machine(machine_id)["images"]] == ["im-2", "im-1"]
+    assert c.cloud.deleted_images == []
+    assert c.store.get(machine_id).disk_saved is False
+
+
+def test_replaying_a_memory_sleep_after_disk_saved_whose_memory_snapshot_fails_ends_as_disk_sleep(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id = a_running_machine(c)
+    op_id = c.controller.begin_sleep(machine_id, sandbox_id="sb-1", mode="memory")
+
+    class WorkerLost(BaseException):
+        pass
+
+    def die_first_time(sandbox_id):
+        c.cloud.memory_snapshot = lambda sid: (_ for _ in ()).throw(RuntimeError("snapshot failed"))
+        raise WorkerLost()
+
+    c.cloud.memory_snapshot = die_first_time
+    with pytest.raises(WorkerLost):
+        c.controller.perform(op_id)
+
+    c.controller.perform(op_id)
+
+    op = c.ops[op_id]
+    assert (op["status"], op["mode"]) == ("done", "disk")
+    assert c.machine(machine_id)["power"] == "stopped"
+    assert c.cloud.terminated == ["sb-1"]
+    assert c.store.get(machine_id).disk_saved is False
+
+
+def test_a_memory_sleep_whose_machine_was_deleted_during_the_memory_snapshot_fails(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id = a_running_machine(c)
+    memory_snapshot = c.cloud.memory_snapshot
+
+    def delete_during_snapshot(sandbox_id):
+        snap_id = memory_snapshot(sandbox_id)
+        c.store.delete(machine_id)
+        return snap_id
+
+    c.cloud.memory_snapshot = delete_during_snapshot
+
+    op = memory_sleep(c, machine_id)
+
+    assert op["status"] == "failed"
+    assert "no longer exists" in op["error"]
+
+
+@pytest.mark.parametrize(("snapshot_id", "expected_mode"), [("sn-1", "memory"), (None, "disk")], ids=["memory", "disk"])
+def test_a_replayed_sleep_whose_machine_already_stopped_reports_the_mode_that_happened(tmp_path, snapshot_id, expected_mode):
+    c = Controllers(tmp_path)
+    machine_id = a_running_machine(c)
+    op_id = c.controller.begin_sleep(machine_id, sandbox_id="sb-1", mode="memory")
+    c.store.update(machine_id, lambda m: replace(m, power="stopped", sandbox_id=None, memory_snapshot_id=snapshot_id))
+
+    c.controller.perform(op_id)
+
+    assert (c.ops[op_id]["status"], c.ops[op_id]["mode"]) == ("done", expected_mode)

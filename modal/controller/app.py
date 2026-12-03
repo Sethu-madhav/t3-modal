@@ -149,17 +149,31 @@ class ModalCloud:
         return False
 
     def restore(self, snapshot_id: str, *, args: dict) -> str:
-        from t3modal_controller.controller import SANDBOX_TAG
+        from t3modal_controller.controller import SANDBOX_TAG, RestoreCleanupFailed, RestoreTagFailed
 
+        created = False
         try:
             sb = modal.Sandbox._experimental_from_snapshot(modal.SandboxSnapshot.from_id(snapshot_id), name=args["name"])
+            created = True
         except modal.exception.AlreadyExistsError:
             # An earlier run of this wake restored it, as for a create.
             sb = modal.Sandbox.from_name(APP_NAME, args["name"])
         # The restore takes a name but no tags. Cost stats and Cleanup find sandboxes by tag (§4.4, §6.4).
-        tags = sb.get_tags()
-        if tags.get(SANDBOX_TAG) != args["tags"][SANDBOX_TAG]:
-            sb.set_tags({**tags, **args["tags"]})
+        try:
+            tags = sb.get_tags()
+            if tags.get(SANDBOX_TAG) != args["tags"][SANDBOX_TAG]:
+                sb.set_tags({**tags, **args["tags"]})
+        except Exception as e:
+            if created:
+                try:
+                    sb.terminate(wait=True)
+                except Exception as end_err:
+                    raise RestoreCleanupFailed(
+                        f"tag repair failed and restored sandbox {sb.object_id} wouldn't end: {end_err}"
+                    ) from end_err
+                raise
+            # Adopted from an earlier run, so _restore checks whether the machine runs on it before ending it.
+            raise RestoreTagFailed(f"tag repair failed on restored sandbox {sb.object_id}: {e}", sandbox_id=sb.object_id) from e
         return sb.object_id
 
     def tell_restored(self, sandbox_id: str, daemon, machine_secret: str, *, started_at: int) -> bool:

@@ -83,6 +83,43 @@ test("after a memory restore, each heartbeat names the new sandbox", async () =>
   assert.equal(JSON.parse(c.seen[0].body.toString()).sandboxId, "sb-2");
 });
 
+test("after a memory restore, beatRestored retries once after a 409 so a racing state commit does not stall 60 s", async () => {
+  const c = await controller([409, 200]);
+  const hb = heartbeat(c.url);
+
+  hb.moveTo("sb-2");
+  await hb.beatRestored(10);
+
+  assert.equal(c.seen.length, 2);
+  assert.equal(JSON.parse(c.seen[0].body.toString()).sandboxId, "sb-2");
+  assert.equal(JSON.parse(c.seen[1].body.toString()).sandboxId, "sb-2");
+});
+
+test("after a memory restore, beatRestored stops without retrying on 200 or 500", async () => {
+  for (const first of [200, 500]) {
+    const c = await controller([first, 200]);
+    const hb = heartbeat(c.url);
+
+    hb.moveTo("sb-2");
+    await hb.beatRestored(10);
+
+    assert.equal(c.seen.length, 1);
+  }
+});
+
+test("after a memory restore, beatRestored does not retry for an older sandbox if moveTo runs meanwhile", async () => {
+  const c = await controller([409, 200]);
+  const hb = heartbeat(c.url);
+
+  hb.moveTo("sb-2");
+  const pending = hb.beatRestored(30);
+  await new Promise((r) => setTimeout(r, 10));
+  hb.moveTo("sb-3");
+  await pending;
+
+  assert.equal(c.seen.length, 1);
+});
+
 test("each heartbeat uses a new nonce", async () => {
   const c = await controller([200, 200]);
   const hb = heartbeat(c.url);

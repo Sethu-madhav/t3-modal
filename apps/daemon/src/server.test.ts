@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect, type AddressInfo } from "node:net";
 import { after, test } from "node:test";
 import type { Server } from "node:http";
 import { join } from "node:path";
 import { createProvisioner } from "./provision.ts";
+import { loadRestored, saveRestored } from "./restored.ts";
 import type { ProvisionRoutes } from "./server.ts";
 import { createDaemon } from "./server.ts";
 import { cleanUp, machineFiles, runningThread, tracker } from "./testkit.ts";
@@ -24,7 +25,15 @@ type Answer = Omit<Response, "json"> & { json(): Promise<Record<string, unknown>
  * on a machine's files. `runsInstalled` makes it run from ~/.t3modal/daemon.mjs, as after an install.
  * Its restart ends every connection at once, as the process exiting would.
  */
-async function daemon(opts: { runsInstalled?: boolean; provisioner?: ProvisionRoutes; closeOnRestart?: boolean } = {}) {
+async function daemon(opts: {
+  runsInstalled?: boolean;
+  provisioner?: ProvisionRoutes;
+  closeOnRestart?: boolean;
+  restoredPath?: string;
+  bootId?: string;
+  onRestored?: (sandboxId: string, startedAt: number) => void;
+  onStatus?: () => void;
+} = {}) {
   const clock = { now: T0 };
   const logs: string[] = [];
   const idle = await tracker();
@@ -40,15 +49,25 @@ async function daemon(opts: { runsInstalled?: boolean; provisioner?: ProvisionRo
     });
   const restarts = { count: 0 };
   const restores: [string, number][] = [];
+  const restoredPath = opts.restoredPath ?? join(files.home, ".t3modal", "restored.json");
+  const bootId = opts.bootId ?? "boot-1";
+  const idleRoutes = opts.onStatus
+    ? { ...idle.idle, status: () => { opts.onStatus!(); return idle.idle.status(); } }
+    : idle.idle;
   const server: Server = createDaemon({
-    onRestored: (sandboxId, startedAt) => restores.push([sandboxId, startedAt]),
+    onRestored: (sandboxId, startedAt) => {
+      restores.push([sandboxId, startedAt]);
+      opts.onRestored?.(sandboxId, startedAt);
+    },
+    restoredPath,
+    bootId,
     secret: SECRET,
     machineId: "m_1",
     sandboxId: "sb-1",
     startedAt: T0,
     clock: () => clock.now,
     log: (line) => logs.push(line),
-    idle: idle.idle,
+    idle: idleRoutes,
     provisioner,
     restartSelf: () => {
       restarts.count++;
@@ -62,7 +81,7 @@ async function daemon(opts: { runsInstalled?: boolean; provisioner?: ProvisionRo
     fetch(base + path, { ...init, headers: secret === undefined ? {} : { authorization: `Bearer ${secret}` } });
   const post = (path: string, body?: string, secret = SECRET) =>
     fetch(base + path, { method: "POST", body, headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" } }) as Promise<Answer>;
-  return { clock, logs, call, post, idle, files, restarts, restores, port: (server.address() as AddressInfo).port };
+  return { clock, logs, call, post, idle, files, restarts, restores, restoredPath, port: (server.address() as AddressInfo).port };
 }
 
 /** Sends request bytes as written, for a request target that fetch refuses to build. */
@@ -218,14 +237,70 @@ test("a body of exactly 64 KB is read, and one byte more isn't", async () => {
 });
 
 test("POST /restored takes the sandbox id and start time of a memory restore, and /status reports them", async () => {
-  const { post, call, restores } = await daemon();
+  const { post, call, restores, idle, restoredPath } = await daemon();
+  await post("/keep-awake", JSON.stringify({ minutes: 30 }));
 
   const r = await post("/restored", JSON.stringify({ sandboxId: "sb-2", startedAt: T0 + 60_000 }));
 
   assert.equal(r.status, 200);
+  const reply = await r.json();
+  assert.equal(reply.keepAwakeSecs, 0);
   assert.deepEqual(restores, [["sb-2", T0 + 60_000]]);
   const status = (await (await call("/status", SECRET)).json()) as Record<string, unknown>;
   assert.deepEqual([status.sandboxId, status.startedAt], ["sb-2", T0 + 60_000]);
+  // Indefinite keep-awake after restore counts from the restored start time, not the initial boot.
+  await post("/keep-awake", JSON.stringify({ minutes: null }));
+  assert.equal(idle.idle.schedule().keepAwakeUntil, T0 + 60_000 + 24 * 60 * 60_000);
+  // Persisted to restored.json so a daemon restart on the same boot keeps the restored identity.
+  assert.deepEqual(loadRestored(restoredPath, "boot-1"), { sandboxId: "sb-2", startedAt: T0 + 60_000 });
+  assert.equal(loadRestored(restoredPath, "boot-2"), null);
+});
+
+test("POST /restored writes the 200 answer before calling onRestored", async () => {
+  const order: string[] = [];
+  const { post } = await daemon({
+    onStatus: () => order.push("status"),
+    onRestored: () => order.push("onRestored"),
+  });
+
+  const r = await post("/restored", JSON.stringify({ sandboxId: "sb-2", startedAt: T0 + 60_000 }));
+  assert.equal(r.status, 200);
+  await r.json();
+
+  assert.deepEqual(order, ["status", "onRestored"]);
+});
+
+test("POST /restored returns 500 and keeps the old sandbox id if saving restored.json fails", async () => {
+  const dir = join(machineFiles().home, "blocked-dir");
+  mkdirSync(dir, { recursive: true });
+  const { post, call, restores } = await daemon({ restoredPath: dir });
+
+  const r = await post("/restored", JSON.stringify({ sandboxId: "sb-2", startedAt: T0 + 60_000 }));
+
+  assert.equal(r.status, 500);
+  assert.equal((await r.json()).error, "restore_save_failed");
+  assert.deepEqual(restores, []);
+  assert.equal(((await (await call("/status", SECRET)).json()) as Record<string, unknown>).sandboxId, "sb-1");
+});
+
+test("loadRestored ignores missing, malformed or invalid restored.json files", async () => {
+  const { restoredPath } = await daemon();
+  assert.equal(loadRestored(restoredPath, "boot-1"), null);
+
+  saveRestored(restoredPath, { sandboxId: "sb-9", startedAt: T0, bootId: "boot-1" });
+  assert.deepEqual(loadRestored(restoredPath, "boot-1"), { sandboxId: "sb-9", startedAt: T0 });
+  assert.equal(loadRestored(restoredPath, "boot-2"), null);
+
+  for (const bad of [
+    "{not json",
+    JSON.stringify(["sb-9", T0, "boot-1"]),
+    JSON.stringify({ sandboxId: "im-9", startedAt: T0, bootId: "boot-1" }),
+    JSON.stringify({ sandboxId: "sb-9", startedAt: 0, bootId: "boot-1" }),
+    JSON.stringify({ sandboxId: "sb-9", startedAt: T0 + 0.5, bootId: "boot-1" }),
+  ]) {
+    writeFileSync(restoredPath, bad);
+    assert.equal(loadRestored(restoredPath, "boot-1"), null);
+  }
 });
 
 for (const [label, body] of [

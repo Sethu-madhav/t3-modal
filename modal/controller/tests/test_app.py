@@ -398,7 +398,7 @@ def test_a_memory_snapshot_goes_through_modals_experimental_snapshot(monkeypatch
     assert seen == ["sb-1"]
 
 
-def stub_restore(monkeypatch, *, tags, name_taken=False):
+def stub_restore(monkeypatch, *, tags, name_taken=False, set_tags_error=None, terminate_error=None):
     """A restore of any snapshot gives sb-restored, whose tags are tags. Returns the calls Modal got."""
     import modal
 
@@ -414,6 +414,13 @@ def stub_restore(monkeypatch, *, tags, name_taken=False):
 
         def set_tags(self, new_tags):
             calls.append(("set_tags", new_tags))
+            if set_tags_error is not None:
+                raise set_tags_error
+
+        def terminate(self, **kwargs):
+            calls.append(("terminate", kwargs))
+            if terminate_error is not None:
+                raise terminate_error
 
     def from_snapshot(snapshot, *, name):
         calls.append(("restore", snapshot, name))
@@ -458,6 +465,40 @@ def test_a_restore_whose_name_is_taken_returns_the_running_sandbox(monkeypatch):
 
     assert app.ModalCloud().restore("sn-1", args=ARGS) == "sb-restored"
     assert calls[1:] == [("from_name", "t3modal-controller", "m-abc123")]
+
+
+def test_a_restore_whose_tag_repair_fails_ends_the_newly_restored_sandbox_and_raises(monkeypatch):
+    import app
+
+    calls = stub_restore(monkeypatch, tags={}, set_tags_error=RuntimeError("tag failed"))
+
+    with pytest.raises(RuntimeError, match="tag failed"):
+        app.ModalCloud().restore("sn-1", args=ARGS)
+
+    assert ("terminate", {"wait": True}) in calls
+
+
+def test_a_restore_whose_tag_repair_and_cleanup_both_fail_raises_restore_cleanup_failed(monkeypatch):
+    import app
+    from t3modal_controller.controller import RestoreCleanupFailed
+
+    stub_restore(monkeypatch, tags={}, set_tags_error=RuntimeError("tag failed"), terminate_error=RuntimeError("end failed"))
+
+    with pytest.raises(RestoreCleanupFailed, match="end failed"):
+        app.ModalCloud().restore("sn-1", args=ARGS)
+
+
+def test_a_restore_of_an_existing_sandbox_whose_tag_repair_fails_surfaces_its_id_without_ending_it(monkeypatch):
+    import app
+    from t3modal_controller.controller import RestoreTagFailed
+
+    calls = stub_restore(monkeypatch, tags={}, name_taken=True, set_tags_error=RuntimeError("tag failed"))
+
+    with pytest.raises(RestoreTagFailed) as exc:
+        app.ModalCloud().restore("sn-1", args=ARGS)
+
+    assert exc.value.sandbox_id == "sb-restored"
+    assert not any(call[0] == "terminate" for call in calls)
 
 
 def tell(app):

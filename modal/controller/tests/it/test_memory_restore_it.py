@@ -78,7 +78,8 @@ def test_a_memory_sleep_keeps_a_process_and_the_chain_and_resize_rules_force_a_d
 
     def wake() -> tuple[dict, float]:
         t = time.monotonic()
-        status, answer = http("POST", f"{url}/machines/{machine_id}/wake", token=admin, body={})
+        # force skips the monthly budget check so accumulated spend in t3modal-state-it never blocks this test.
+        status, answer = http("POST", f"{url}/machines/{machine_id}/wake", token=admin, body={"force": True})
         assert status == 202, answer
         return wait_for_op(answer["opId"]), time.monotonic() - t
 
@@ -97,7 +98,7 @@ def test_a_memory_sleep_keeps_a_process_and_the_chain_and_resize_rules_force_a_d
             time.sleep(2)
         return False
 
-    status, created = http("POST", f"{url}/machines", token=admin, body={"name": "memory-it", "size": "small", "t3Version": T3_VERSION})
+    status, created = http("POST", f"{url}/machines", token=admin, body={"name": "memory-it", "size": "small", "t3Version": T3_VERSION, "force": True})
     assert status == 202, created
     machine_id, secret = created["id"], created["machineSecret"]
     assert wait_for_op(created["opId"]).get("status") == "done"

@@ -5,12 +5,14 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { ProvisionRequest, ProvisionResult, Provisioned } from "./provision.ts";
+import { SANDBOX_ID, saveRestored } from "./restored.ts";
 
 /** The part of the idle tracker the routes use. */
 export type IdleRoutes = {
   status: () => object;
   activity: () => void;
   keepAwake: (minutes: number | null) => void;
+  restored?: (startedAt: number) => void;
 };
 
 /** The part of the provisioner the routes use. */
@@ -32,6 +34,9 @@ export type DaemonOptions = {
   restartSelf: () => void;
   /** A memory restore moved the machine to a new sandbox, with a new start time (§4.4). */
   onRestored?: (sandboxId: string, startedAt: number) => void;
+  /** Where to persist {sandboxId, startedAt, bootId} across daemon restarts on the same boot. */
+  restoredPath?: string;
+  bootId?: string;
 };
 
 /** After MAX_FAILURES failed requests within FAILURE_WINDOW_MS, every request gets 429 for LOCKOUT_MS. */
@@ -101,9 +106,6 @@ export function createDaemon(opts: DaemonOptions): Server {
   });
 }
 
-/** Modal's sandbox ids, such as sb-a1B2c3, with room to grow. */
-const SANDBOX_ID = /^sb-[0-9A-Za-z]{1,61}$/;
-
 /**
  * POST /restored {sandboxId, startedAt}: the controller restored this machine from a memory
  * snapshot into a new sandbox (§4.4). The process kept the old sandbox's id and start time, so the
@@ -116,9 +118,27 @@ async function restored(req: IncomingMessage, res: ServerResponse, opts: DaemonO
   if (typeof sandboxId !== "string" || !SANDBOX_ID.test(sandboxId) || !Number.isSafeInteger(startedAt) || (startedAt as number) <= 0) {
     return send(res, 400, { error: "invalid_restore" });
   }
+  if (opts.restoredPath && opts.bootId) {
+    try {
+      saveRestored(opts.restoredPath, { sandboxId, startedAt: startedAt as number, bootId: opts.bootId });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      opts.log(`restored state not saved: ${message}`);
+      return send(res, 500, { error: "restore_save_failed", message });
+    }
+  }
   opts.sandboxId = sandboxId;
   opts.startedAt = startedAt as number;
-  opts.onRestored?.(sandboxId, startedAt as number);
+  opts.idle.restored?.(startedAt as number);
+  // Send the 200 before firing the post-restore heartbeat, so the controller can commit started() first.
+  let notified = false;
+  const notify = () => {
+    if (notified) return;
+    notified = true;
+    opts.onRestored?.(sandboxId, startedAt as number);
+  };
+  res.once("finish", notify);
+  res.once("close", notify);
   send(res, 200, status());
 }
 

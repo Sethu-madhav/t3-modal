@@ -110,6 +110,7 @@ class Machine:
     memory_chain_started_at: int | None = None  # ms since epoch of the first memory snapshot since the last fresh boot
     boot_credentials: dict[str, int] | None = None  # each credential kind's set time at the last fresh boot
     memory_fallbacks: int = 0  # memory snapshots and restores that failed in a row, for the laptop's notification at 3
+    disk_saved: bool = False  # this stopping mark's disk image is already recorded, so a replay skips snapshot_filesystem
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -143,6 +144,7 @@ class Machine:
             "memoryChainStartedAt": self.memory_chain_started_at,
             "bootCredentials": None if self.boot_credentials is None else dict(self.boot_credentials),
             "memoryFallbacks": self.memory_fallbacks,
+            "diskSaved": self.disk_saved,
         }
 
     @classmethod
@@ -177,6 +179,7 @@ class Machine:
             memory_chain_started_at=doc.get("memoryChainStartedAt"),
             boot_credentials=None if doc.get("bootCredentials") is None else dict(doc["bootCredentials"]),
             memory_fallbacks=doc.get("memoryFallbacks", 0),
+            disk_saved=doc.get("diskSaved", False),
         )
 
 
@@ -194,13 +197,14 @@ def started(
     failed: tuple[Image, ...] = (),
     restored: bool = False,
     credentials: dict[str, int] | None = None,
+    op_id: str | None = None,
 ) -> Machine:
     """failed holds the newer images this wake couldn't boot. They move to failed_images, so a later
     sleep can't prune the image that did boot in their favour. restored marks a memory restore, which
     continues the memory chain. A fresh boot ends it and records credentials, the set time of each
     credential Secret it got."""
-    if m.power != "starting":
-        raise IllegalTransition(f"machine {m.id} is {m.power}, not starting")
+    if m.power != "starting" or (op_id is not None and m.start_op_id != op_id):
+        raise IllegalTransition(f"machine {m.id} is {m.power} with operation {m.start_op_id}, not starting with {op_id}")
     run = {
         "sandboxId": sandbox_id,
         "start": now_ms,
@@ -246,7 +250,7 @@ def without_dead_marks(m: Machine, *, now_ms: int) -> Machine:
     """A machine whose sleep's or checkpoint's worker died is running again, since its sandbox may
     still be. Cleanup ends the sandbox if it isn't."""
     if m.power == "stopping" and m.stopping_since is not None and now_ms - m.stopping_since > DEAD_MARK_MS:
-        m = replace(m, power="running", stopping_since=None)
+        m = replace(m, power="running", stopping_since=None, disk_saved=False)
     if m.checkpointing_since is not None and now_ms - m.checkpointing_since > DEAD_MARK_MS:
         m = replace(m, checkpointing_since=None)
     return m
@@ -266,7 +270,7 @@ def stopping(m: Machine, *, sandbox_id: str, now_ms: int) -> Machine:
     check_idle(m)
     if m.power != "running" or m.sandbox_id != sandbox_id:
         raise StaleSandbox(f"sandbox {sandbox_id} is not machine {m.id}'s current sandbox")
-    return replace(m, power="stopping", stopping_since=now_ms)
+    return replace(m, power="stopping", stopping_since=now_ms, disk_saved=False)
 
 
 def slept(m: Machine, *, image: Image, now_ms: int) -> Machine:
@@ -284,6 +288,7 @@ def slept(m: Machine, *, image: Image, now_ms: int) -> Machine:
         restored_from_previous=False,
         memory_snapshot_id=None,
         memory_chain_started_at=None,
+        disk_saved=False,
     )
 
 
@@ -313,10 +318,13 @@ def can_restore(m: Machine, *, now_ms: int, credentials: dict[str, int]) -> bool
 
 def disk_saved(m: Machine, *, image: Image) -> Machine:
     """A memory sleep saved the disk. The machine stays stopping while its memory snapshot runs,
-    since the sandbox still runs until that snapshot ends it (§4.4)."""
+    since the sandbox still runs until that snapshot ends it (§4.4). If this stopping mark already
+    recorded its disk image, returns m unchanged so a replay never prunes the prior fallback image."""
     if m.power != "stopping":
         raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
-    return replace(m, images=[image, *m.images][:KEPT_IMAGES])
+    if m.disk_saved:
+        return m
+    return replace(m, images=[image, *m.images][:KEPT_IMAGES], disk_saved=True)
 
 
 def memory_slept(m: Machine, *, snapshot_id: str, now_ms: int) -> Machine:
@@ -335,6 +343,7 @@ def memory_slept(m: Machine, *, snapshot_id: str, now_ms: int) -> Machine:
         memory_snapshot_id=snapshot_id,
         memory_chain_started_at=now_ms if m.memory_chain_started_at is None else m.memory_chain_started_at,
         memory_fallbacks=0,
+        disk_saved=False,
     )
 
 
@@ -355,6 +364,7 @@ def memory_sleep_failed(m: Machine, *, now_ms: int) -> Machine:
         memory_snapshot_id=None,
         memory_chain_started_at=None,
         memory_fallbacks=m.memory_fallbacks + 1,
+        disk_saved=False,
     )
 
 
@@ -370,7 +380,7 @@ def sleep_failed(m: Machine) -> Machine:
     """The sleep saved nothing, so the sandbox keeps running."""
     if m.power != "stopping":
         raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
-    return replace(m, power="running", stopping_since=None)
+    return replace(m, power="running", stopping_since=None, disk_saved=False)
 
 
 def checkpointing(m: Machine, *, now_ms: int) -> Machine:
@@ -419,14 +429,14 @@ def ending(m: Machine, *, now_ms: int) -> Machine:
     check_idle(m)
     if m.power == "stopped":
         return m
-    return replace(m, power="stopping", stopping_since=now_ms)
+    return replace(m, power="stopping", stopping_since=now_ms, disk_saved=False)
 
 
 def end_failed(m: Machine) -> Machine:
     """The sandbox wouldn't end, so the machine is running again."""
     if m.power != "stopping":
         raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
-    return replace(m, power="running", stopping_since=None)
+    return replace(m, power="running", stopping_since=None, disk_saved=False)
 
 
 def terminated(m: Machine, *, now_ms: int) -> Machine:
@@ -435,7 +445,7 @@ def terminated(m: Machine, *, now_ms: int) -> Machine:
         return m
     if m.power != "stopping":
         raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
-    return replace(m, power="stopped", sandbox_id=None, endpoints=None, stopped_at=now_ms, stopping_since=None, runs=closed_runs(m.runs, now_ms=now_ms))
+    return replace(m, power="stopped", sandbox_id=None, endpoints=None, stopped_at=now_ms, stopping_since=None, runs=closed_runs(m.runs, now_ms=now_ms), disk_saved=False)
 
 
 def work_is_due(m: Machine, *, now_ms: int) -> bool:
