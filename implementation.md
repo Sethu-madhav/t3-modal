@@ -647,7 +647,7 @@ The service shows a macOS notification when:
 
 ### 8.5 Secrets on the laptop
 
-The Keychain holds the controller's admin token, each machine secret and each upstream T3 token. Connect tokens change at every wake, so the service keeps them in memory only. After a 401 from Modal, it gets fresh ones from `POST /machines/{id}/endpoints` (ADR 0003). The service uses a Keychain library that calls the macOS Security framework directly, never the `security` command with a secret as an argument, because arguments show in `ps`. Phase 3 picks a library that works under Bun. Later, on Linux, the fallback is a file in `~/.t3modal/` with mode 0600.
+The Keychain holds the controller's admin token, each machine secret and each upstream T3 token. Connect tokens change at every wake, so the service keeps them in memory only. After a 401 from Modal, it gets fresh ones from `POST /machines/{id}/endpoints` (ADR 0003). Phase 3 chose Bun's built-in `Bun.secrets` API, which calls macOS Keychain Services through the Security framework directly with 0 external dependencies and never runs the `security` command with a secret on a command line. Later, on Linux, the fallback is a file in `~/.t3modal/` with mode 0600.
 
 ---
 
