@@ -920,6 +920,62 @@ def test_putting_a_credential_again_replaces_it(client, cloud):
     assert cloud.secrets["claude"]["values"] == {"CLAUDE_CODE_OAUTH_TOKEN": TOKEN + "2"}
 
 
+GH_TOKEN = "github_pat_" + "y" * 40
+GITHUB = {"GH_TOKEN": GH_TOKEN, "GIT_USER_NAME": "Ada Lovelace", "GIT_USER_EMAIL": "1+ada@users.noreply.github.com"}
+
+
+def put_github(client, values):
+    return client.put("/credentials/github", content=json.dumps({"values": values}), headers={**AUTH, "Content-Type": "application/json"})
+
+
+def test_putting_the_github_token_name_and_email_stores_them_as_the_github_secret(client, cloud):
+    r = put_github(client, GITHUB)
+
+    assert (r.status_code, r.json()) == (200, {})
+    assert cloud.secrets == {"github": {"values": GITHUB, "setAt": NOW_MS}}
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"GH_TOKEN": GH_TOKEN, "GIT_USER_NAME": "Ada Lovelace"},
+        {"GH_TOKEN": GH_TOKEN, "GIT_USER_EMAIL": GITHUB["GIT_USER_EMAIL"]},
+        {**GITHUB, "GIT_AUTHOR_NAME": "Ada"},
+        {**GITHUB, "GH_TOKEN": GH_TOKEN[:20] + " " + GH_TOKEN[20:]},
+        {**GITHUB, "GIT_USER_NAME": ""},
+        {**GITHUB, "GIT_USER_NAME": "   "},
+        {**GITHUB, "GIT_USER_NAME": "Ada\nLovelace"},
+        {**GITHUB, "GIT_USER_NAME": "Ada\tLovelace"},
+        {**GITHUB, "GIT_USER_NAME": "Ada\x7f"},
+        {**GITHUB, "GIT_USER_NAME": "Ada <Lovelace"},
+        {**GITHUB, "GIT_USER_NAME": "Ada> Lovelace"},
+        {**GITHUB, "GIT_USER_NAME": "a" * 257},
+        {**GITHUB, "GIT_USER_NAME": 7},
+        {**GITHUB, "GIT_USER_EMAIL": ""},
+        {**GITHUB, "GIT_USER_EMAIL": "ada @example.com"},
+        {**GITHUB, "GIT_USER_EMAIL": "ada@example.com>"},
+        {**GITHUB, "GIT_USER_EMAIL": "<ada@example.com"},
+        {**GITHUB, "GIT_USER_EMAIL": "adé@example.com"},
+        {**GITHUB, "GIT_USER_EMAIL": "ada@example.com\n"},
+        {**GITHUB, "GIT_USER_EMAIL": "a" * 245 + "@example.com"},
+    ],
+)
+def test_a_bad_github_credential_is_refused_without_echoing_it(client, cloud, values):
+    r = put_github(client, values)
+
+    assert (r.status_code, r.json()["error"]) == (400, "invalid_credential")
+    assert GH_TOKEN not in r.text
+    assert cloud.secrets == {}
+
+
+@pytest.mark.parametrize("name,email", [("José da Silva", "1+ada@users.noreply.github.com"), ("a" * 256, "a" * 244 + "@example.com")])
+def test_a_name_with_spaces_and_letters_beyond_ascii_and_values_of_256_characters_are_accepted(client, cloud, name, email):
+    r = put_github(client, {**GITHUB, "GIT_USER_NAME": name, "GIT_USER_EMAIL": email})
+
+    assert r.status_code == 200
+    assert cloud.secrets["github"]["values"] == {**GITHUB, "GIT_USER_NAME": name, "GIT_USER_EMAIL": email}
+
+
 def test_a_write_that_cannot_get_the_lease_answers_503_state_locked(tmp_path, cloud):
     from test_lease import FakeClock, FakeDict, a_lease
 

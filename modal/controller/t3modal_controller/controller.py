@@ -92,11 +92,18 @@ class InvalidName(ValueError):
 
 # A token is printable ASCII with no spaces. A token copied from a wrapped terminal line holds
 # spaces, and Anthropic refuses it.
-_TOKEN = re.compile(r"[!-~]+")
+_TOKEN = (re.compile(r"[!-~]+"), "must be printable ASCII with no spaces or line breaks")
+# init.sh writes the commit name and email to /etc/gitconfig at every boot (§12.2). Git drops < and >
+# from an identity, and the 256-character cap keeps a pasted file out of the config.
+_GIT_NAME = (re.compile(r"(?=.*\S)[^\x00-\x1f\x7f<>]{1,256}"), "must be 1 to 256 characters, not all spaces, with no control characters, < or >")
+_GIT_EMAIL = (re.compile(r"[!-;=?-~]{1,256}"), "must be 1 to 256 printable ASCII characters with no spaces, < or >")
 
-# The keys each credential kind holds, and the form of each value (§11.3). A machine gets them as
-# environment variables.
-CREDENTIAL_KEYS = {"claude": {"CLAUDE_CODE_OAUTH_TOKEN": _TOKEN}}
+# The keys each credential kind holds, and the form of each value with the rule it states (§11.3,
+# §12.2). A machine gets them as environment variables.
+CREDENTIAL_KEYS = {
+    "claude": {"CLAUDE_CODE_OAUTH_TOKEN": _TOKEN},
+    "github": {"GH_TOKEN": _TOKEN, "GIT_USER_NAME": _GIT_NAME, "GIT_USER_EMAIL": _GIT_EMAIL},
+}
 
 
 class UnknownCredentialKind(KeyError):
@@ -117,7 +124,7 @@ def check_t3_version(t3_version: str) -> None:
         raise InvalidT3Version(f"t3Version {t3_version!r} is not a version number such as 0.1.10")
 
 
-def credential_keys(kind: str) -> dict[str, re.Pattern[str]]:
+def credential_keys(kind: str) -> dict[str, tuple[re.Pattern[str], str]]:
     if kind not in CREDENTIAL_KEYS:
         raise UnknownCredentialKind(kind)
     return CREDENTIAL_KEYS[kind]
@@ -931,9 +938,9 @@ class Controller:
         keys = credential_keys(kind)
         if not isinstance(values, dict) or set(values) != set(keys):
             raise InvalidCredential(f"values must hold exactly {sorted(keys)}")
-        for key, form in keys.items():
+        for key, (form, rule) in keys.items():
             if not isinstance(values[key], str) or not form.fullmatch(values[key]):
-                raise InvalidCredential(f"{key} must be printable ASCII with no spaces or line breaks")
+                raise InvalidCredential(f"{key} {rule}")
         self.cloud.put_credential(kind, values)
 
     def delete_credential(self, kind: str) -> bool:
