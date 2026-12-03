@@ -78,6 +78,38 @@ class FakeCloud:
         # their Secret is already gone.
         self.gone_at_create: list[set[str]] = []
         self.listed_but_gone: list[set[str]] = []
+        # Memory sleeps (§4.4). Each event is ("disk", sandbox id) or ("memory", sandbox id), in order.
+        self.saves: list[tuple[str, str]] = []
+        self.memory_snapshot_error: Exception | None = None
+        self.restore_error: Exception | None = None
+        self.restored: list[str] = []  # each sandbox a restore started
+        self.told_restored: list[tuple[str, str, str, int]] = []  # (sandbox id, daemon url, machine secret, started at)
+
+    def restore(self, snapshot_id: str, *, args: dict) -> str:
+        """As Modal's _experimental_from_snapshot under the machine's name, which keeps the same size."""
+        if self.restore_error:
+            raise self.restore_error
+        if args["name"] in self.running:
+            return self.running[args["name"]]
+        self.created.append({"snapshot": snapshot_id, "image": None, **args})
+        self.running[args["name"]] = sandbox_id = f"sb-{len(self.created)}"
+        self.booted[sandbox_id] = snapshot_id
+        self.restored.append(sandbox_id)
+        return sandbox_id
+
+    def tell_restored(self, sandbox_id: str, daemon: Endpoint, machine_secret: str, *, started_at: int) -> bool:
+        """As the daemon's POST /restored, which the controller retries for 30 s."""
+        self.told_restored.append((sandbox_id, daemon.url, machine_secret, started_at))
+        return self.booted.get(sandbox_id) not in self.silent_images
+
+    def memory_snapshot(self, sandbox_id: str) -> str:
+        """As Modal's _experimental_snapshot, which ends the sandbox once it succeeds. A failed one
+        may leave the sandbox running."""
+        if self.memory_snapshot_error:
+            raise self.memory_snapshot_error
+        self.saves.append(("memory", sandbox_id))
+        self.running = {name: i for name, i in self.running.items() if i != sandbox_id}
+        return f"sn-{sum(1 for kind, _ in self.saves if kind == 'memory')}"
 
     def bill(self, machine_id: str, hour_ms: int, usd: float) -> None:
         """Modal's stats report usd for the machine's sandboxes in the hour that starts at hour_ms."""
@@ -132,6 +164,7 @@ class FakeCloud:
         if self.snapshot_error:
             raise self.snapshot_error
         self.snapshots.append(sandbox_id)
+        self.saves.append(("disk", sandbox_id))
         return f"im-{len(self.snapshots)}"
 
     def delete_image(self, image_id: str) -> None:

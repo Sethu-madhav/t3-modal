@@ -199,15 +199,16 @@ Memory sleeps matter more than first planned. A fresh boot reads file contents a
 
 #### Mechanism 1: memory sleep
 
-The API is in alpha, so the names may change:
+The API is in alpha, so the names may change. These are the calls in Modal SDK 1.6.4, the pinned version:
 - Create every sandbox with `runtime="vm"` and `_experimental_enable_snapshot=True`.
-- Sleep with `sb._experimental_snapshot()`, which saves the sandbox and ends it.
-- Wake with `modal.Sandbox._experimental_from_snapshot(snapshot)`, or look the snapshot up with `modal.SandboxSnapshot.from_id(id)`.
+- Sleep with `sb._experimental_snapshot()`, which saves the sandbox and ends it. It takes no timeout. Modal waits up to 55 s for it and raises after that. Phase 0 measured 3.4 s.
+- Wake with `modal.Sandbox._experimental_from_snapshot(modal.SandboxSnapshot.from_id(id), name=...)`.
+- SDK 1.6.4 has no call to delete a memory snapshot. A fresh boot and a delete only drop the stored id, and the snapshot expires 7 days after its chain began.
 
 Limits from Modal's docs:
-- **A snapshot expires 7 days after creation.** A snapshot taken from a restored sandbox keeps the original expiry, so a whole chain expires 7 days after its first snapshot. The controller stores `memoryChainStartedAt`. Once a chain is 6 days old, the next sleep is a disk sleep.
+- **A snapshot expires 7 days after creation.** A snapshot taken from a restored sandbox keeps the original expiry, so a whole chain expires 7 days after its first snapshot. The controller stores `memoryChainStartedAt`, the time of the first memory snapshot since the last fresh boot. A memory restore keeps it, and a fresh boot clears it. Once a chain is 6 days old, the next sleep is a disk sleep and the next wake is a fresh boot.
 - **Open TCP connections close.** The proxy reconnects to the new connect URL. A sleep happens only when no agent is working, so no call to a model's API is cut off.
-- **A restore uses the same machine type.** A pending resize forces a disk sleep.
+- **A restore uses the same machine type.** A pending resize forces a disk sleep, and a wake with a resize pending is a fresh boot.
 - **No `exec` may run at snapshot time.** t3modal doesn't use `exec`.
 
 What Phase 0 measured on a VM sandbox:
@@ -219,21 +220,25 @@ What Phase 0 measured on a VM sandbox:
 Memory sleep order:
 1. The daemon drains, as t3boat's watchdog does. It publishes the manifest. The laptop service refreshes the capture and acknowledges. If the laptop is offline, the daemon continues without the acknowledgement, and the old capture is marked stale (§10.4).
 2. The daemon copies T3's database with `sqlite3 statev2.sqlite ".backup ~/.t3modal/statev2.backup.sqlite"`, writes a marker naming the copy, and runs `sync`.
-3. The controller runs `snapshot_filesystem(ttl=None)` while the sandbox still runs.
-4. The controller writes the new image id to the machine's state and commits the Volume.
-5. The controller runs `_experimental_snapshot()`, which ends the sandbox, then stores `memorySnapshotId`.
+3. The daemon asks for `POST /sleep {mode: "memory"}`. The controller runs `snapshot_filesystem(ttl=None)` while the sandbox still runs.
+4. The controller writes the new image id to the machine's state and commits the Volume. The machine stays `stopping`, so no wake adopts the sandbox and Cleanup doesn't end it. In the same write, the controller turns the sleep into a disk sleep if the chain is 6 days old or a resize is pending, and ends the sandbox as a disk sleep does.
+5. The controller runs `_experimental_snapshot()`, which ends the sandbox, then marks the machine `stopped` and stores `memorySnapshotId`.
 
-If step 5 fails, the controller ends the sandbox anyway, because step 3 already saved the disk. The next wake is a fresh boot.
+The sleep operation's result has `mode`, `"memory"` or `"disk"`, so the daemon and the laptop see which sleep happened.
 
-The memory snapshot calls are alpha. The controller pins the Modal SDK version, and only a t3modal release upgrades it. Any error from a memory snapshot or restore falls back to a disk sleep or a fresh boot. After 3 such failures in a row, the laptop shows a notification.
+If step 5 fails, the controller marks the machine `stopped` and ends the sandbox anyway, because step 3 already saved the disk. The operation ends done with `mode: "disk"`, and the next wake is a fresh boot. If the state write after step 5 fails, the sandbox has already ended. The operation fails with `memorySnapshotId` in its result, and the machine keeps its `stopping` mark until it expires (§6.6).
+
+The memory snapshot calls are alpha. The controller pins the Modal SDK version, and only a t3modal release upgrades it. Any error from a memory snapshot or restore falls back to a disk sleep or a fresh boot. Each fallback adds 1 to the machine's `memoryFallbacks`, and a memory snapshot or restore that succeeds sets it to 0. `GET /machines` reports it, and the laptop shows a notification when it reaches 3.
 
 Wake order:
-1. If `memorySnapshotId` exists, its chain is under 6 days old, the size is unchanged, and no credential or credential mode changed since the machine's last fresh boot, do a memory restore. A restore keeps the process environment from that boot and attaches no Secrets, so a credential changed after it would never reach the machine.
-2. Otherwise, or if the restore fails, do a fresh boot from `images[0]`. If that image carries the backup marker, `init.sh` replaces `statev2.sqlite` with the backup before T3 starts.
+1. If `memorySnapshotId` exists, its chain is under 6 days old, no resize is pending, and no credential or credential mode changed since the machine's last fresh boot, do a memory restore. A restore keeps the process environment from that boot and attaches no Secrets, so a credential changed after it would never reach the machine. Each fresh boot stores `bootCredentials`, the time each credential Secret was set, and a restore needs the same Secrets with the same times. Credential mode comes with per-machine sign-in (§11.3).
+2. The restore passes the machine's name, makes connect tokens, and calls the daemon's `POST /restored` with the new sandbox id and start time. It retries for up to 30 s until the daemon answers 200, which also shows the daemon runs.
+3. If the restore raises, or the daemon doesn't answer within 30 s, the controller ends the restored sandbox, clears `memorySnapshotId` and adds 1 to `memoryFallbacks`. The failed restore is never tried again, even if the fresh boot fails too. If ending the restored sandbox fails, the wake fails rather than falling through to a fresh boot that could adopt the broken sandbox.
+4. Otherwise, or after a failed restore, do a fresh boot from `images[0]`, falling back to `images[1]` as usual (§6.6). A failed restore never moves an image to `failedImages`. If the image carries the backup marker, `init.sh` replaces `statev2.sqlite` with the backup before T3 starts.
 
 After a memory restore, the daemon sees its clock jump. t3boat's watchdog treats a tick more than 30 seconds late as a resume and ends any keep-awake. The daemon does the same.
 
-The daemon still holds the old sandbox's `MODAL_SANDBOX_ID` and start time after a restore. Right after the restore, the controller sends the daemon its new sandbox id and start time, because a due wake runs while the laptop may be closed. Without the new id, every heartbeat and sleep request gets 409. Without the new start time, the rollover at 23 hours 40 minutes counts from the first boot. Phase 0 showed that a restore gets a new 24-hour timeout.
+The daemon still holds the old sandbox's `MODAL_SANDBOX_ID` and start time after a restore. Right after the restore, the controller sends the daemon its new sandbox id and start time, because a due wake runs while the laptop may be closed. The daemon writes them atomically with the kernel's `boot_id` to `~/.t3modal/restored.json`, so a daemon restart on that restored sandbox keeps them and a fresh boot ignores them. Without the new id, every heartbeat and sleep request gets 409. Without the new start time, the rollover at 23 hours 40 minutes and any indefinite keep-awake count from the first boot. Phase 0 showed that a restore gets a new 24-hour timeout.
 
 Phase 0 showed the wall clock jumps across a memory sleep, while the monotonic clock, such as `/proc/uptime` or `performance.now()`, pauses. The daemon detects a resume from the wall-clock jump and measures idle time with the monotonic clock, so a sleep never counts as active time. Its lockout stays on the wall clock, so a lockout that began before a sleep has run out by the wake, and the controller's call with the new sandbox id gets through.
 
@@ -323,7 +328,9 @@ One file per machine, `/state/machines/<machineId>.json`:
   ],
   "failedImages": [],              // images a wake couldn't boot. Kept, but never booted, counted or pruned
   "restoredFromPrevious": false,   // the last wake fell back to images[1]. The next sleep clears it
-  "memorySnapshotId": null, "memoryChainStartedAt": null,
+  "memorySnapshotId": null, "memoryChainStartedAt": null, // the memory sleep a wake can restore, and its chain's first snapshot (§4.4)
+  "bootCredentials": {"claude": 0}, // each credential Secret's set time at the last fresh boot. A restore needs the same
+  "memoryFallbacks": 0,            // memory snapshots and restores that failed in a row. The laptop notifies at 3
   "baseImage": "t3-<t3Version>-<revision>",
   "sandboxId": null, "startedAt": 0, "stoppedAt": 0,
   "endpoints": {"t3": {"url": "https://…", "token": "…"}, "daemon": {"url": "https://…", "token": "…"}}, // connect URLs and tokens, made at each wake (ADR 0003)
@@ -369,14 +376,14 @@ Authentication:
 | `POST /machines` `{name, size, t3Version, force}` | laptop | Registers the machine, builds or reuses the base image (§7.1), and wakes it. Returns `{id, opId, machineSecret}`. No other answer carries the secret. Over the budget, answers 402 `budget_exceeded` and writes nothing, unless `force` is true (§6.5) |
 | `POST /machines/{id}/wake` `{force}` | laptop, timer | If running, answers 200 with the connect URLs and tokens. If starting, answers 202 with the running create's or wake's `opId`, or starts a new wake if that operation has ended. A wake records its operation before it marks the machine `starting`. If stopped, checks the budget (§6.5), starts a sandbox (§9.2) and answers 202 `{opId}`. A new wake over the budget answers 402 `budget_exceeded` with `spentUsd` and `monthlyUsd`, unless `force` is true. Only the admin token can call this route, so a machine secret can't set `force` |
 | `POST /machines/{id}/checkpoint` | laptop, timer | Disk snapshot without ending the sandbox (§9.7). Answers 202 `{opId}`. A machine that isn't running gets 409 `not_running` |
-| `POST /machines/{id}/sleep` `{sandboxId, sequence, mode, wakeAfter}` | daemon | Snapshots and ends the sandbox (§9.3). Answers 202 `{opId}`. A `sandboxId` that isn't the machine's current one gets 409 `stale_sandbox` |
+| `POST /machines/{id}/sleep` `{sandboxId, sequence, mode, wakeAfter}` | daemon | Snapshots and ends the sandbox (§9.3). `mode` is `"disk"` or `"memory"`, and any other gets 400 `invalid_mode`. The operation's result names the sleep that happened in `mode`, since a memory sleep can turn into a disk sleep (§4.4). Answers 202 `{opId}`. A `sandboxId` that isn't the machine's current one gets 409 `stale_sandbox` |
 | `POST /machines/{id}/heartbeat` `{sandboxId, nextDueAt, keepAwakeUntil}` | daemon, every 60 s | Liveness for cleanup and schedule data for the timer |
-| `GET /machines` | laptop | Every machine's power state, sandbox id, connect URLs and tokens, `stoppedAt`, `lastSleep`, `pendingSize` and image count |
+| `GET /machines` | laptop | Every machine's power state, sandbox id, connect URLs and tokens, `stoppedAt`, `lastSleep`, `pendingSize`, image count and `memoryFallbacks` |
 | `GET /machines/{id}` | laptop | The same for one machine |
 | `POST /machines/{id}/endpoints` | laptop | Makes fresh connect tokens for the running sandbox, stores them and answers 200 with the machine. The old tokens keep working. The laptop calls it after a 401 from Modal. A stopped machine gets 409 `not_running`. A `starting` or `stopping` machine gets 409 `busy`, and so does one that moved to another sandbox while the tokens were made. If Modal won't make a token for the sandbox the machine still runs in, answers 502 `connect_failed` and keeps the old tokens |
 | `POST /machines/{id}/resize` `{size}` | laptop | Sets `pendingSize` |
 | `POST /machines/{id}/terminate` | laptop | Ends the sandbox without a snapshot, for "delete anyway" or a stuck sandbox. Keeps the images. Marks the machine `stopping`, ends the sandbox, then marks it `stopped`. Answers 200 when done, and 200 with nothing changed for a stopped machine. If the sandbox won't end, returns the machine to `running` and answers 502 `terminate_failed` |
-| `DELETE /machines/{id}` | laptop | Marks the machine `stopping`, ends the sandbox, and deletes its images, failed images, memory snapshot and state. Answers 200 when done. The machine stays `stopping` until its state is deleted, so a wake meanwhile gets 409 `busy`. It deletes the state before the images. If the sandbox won't end, returns the machine to `running`. If the state won't go, marks the machine `stopped`. If the sandbox won't end or the state won't go, answers 502 `delete_failed` and deletes no image. If another operation took the machine after its `stopping` mark expired, answers 409 `busy` and keeps the state. An image that fails to delete is logged and skipped, so an image that is already gone can't block a delete |
+| `DELETE /machines/{id}` | laptop | Marks the machine `stopping`, ends the sandbox, and deletes its images, failed images and state. Modal SDK 1.6.4 can't delete a memory snapshot, so it expires 7 days after its chain began (§4.4). Answers 200 when done. The machine stays `stopping` until its state is deleted, so a wake meanwhile gets 409 `busy`. It deletes the state before the images. If the sandbox won't end, returns the machine to `running`. If the state won't go, marks the machine `stopped`. If the sandbox won't end or the state won't go, answers 502 `delete_failed` and deletes no image. If another operation took the machine after its `stopping` mark expired, answers 409 `busy` and keeps the state. An image that fails to delete is logged and skipped, so an image that is already gone can't block a delete |
 | `POST /machines/{id}/import` `{images}` | laptop | Rebuilds a lost state file from the laptop's copy of the image records |
 | `GET /usage?since=<unix>` | laptop | Dollars per machine from `costByDay` for the UTC days from `since`, by default the start of the UTC month, plus an estimate for awake time the stats don't cover yet (§6.5). Answers `{statsUntil, machines, totalUsd}`. Each machine has `id`, `name`, `deleted`, `costByDay`, `reportedUsd` and `estimatedUsd`. Includes machines deleted since `since`, and a machine deleted earlier that cost something on a day from `since`. A `since` before 0 or after the year 9999 gets 400 `invalid_since` |
 | `GET /budget`, `PUT /budget` `{monthlyUsd}` | laptop | Reads or sets the monthly budget. Both answer `{monthlyUsd, spentUsd, blockedAt}`, where `spentUsd` is the UTC month's spending and `blockedAt` is null unless the budget refused a wake this month. A `monthlyUsd` that isn't a number from 0 to 100,000 gets 400 `invalid_budget`. A `PUT` clears `blockedAt` |
@@ -434,7 +441,8 @@ The test deploy, `t3modal-controller-it`, has no schedule. A schedule there woul
 | A wake finds a sandbox with the same name running | The controller adopts it, makes fresh connect tokens and returns its URLs and tokens |
 | A create's worker is lost after `Sandbox.create`, and Modal runs the create again | The sandbox name is taken, so the create adopts the running sandbox. The operation ends done with one sandbox |
 | A laptop wake and a timer wake race | The lease makes the first wake's `starting` mark one step. The second wake finds the machine `starting` and joins its operation, or finds it running and gets its URLs |
-| A memory snapshot or restore fails | The controller falls back to a disk sleep, or to a fresh boot from `images[0]`. After 3 failures in a row, the laptop shows a notification |
+| A memory snapshot or restore fails | The controller falls back to a disk sleep, or to a fresh boot from `images[0]`. A failed memory snapshot still ends the sandbox, since the disk is saved. A failed restore ends any sandbox it started. Each fallback adds 1 to `memoryFallbacks`, and the laptop shows a notification at 3 (§4.4) |
+| Writing the state fails after a memory snapshot | The memory snapshot has ended the sandbox, and the image is already recorded. The operation fails with `memorySnapshotId` in its result. The machine keeps its `stopping` mark for 20 minutes, then counts as `running` with a sandbox that has ended |
 | A VM sandbox can't start | The wake fails with a clear error. There is no fallback to the default runtime (ADR 0004) |
 
 ### 6.7 How machines authenticate
@@ -899,7 +907,7 @@ Steps, each skipped if already done:
 | Local API and MCP server | Programs on the laptop | Bound to `127.0.0.1`. A token file with mode 0600. Requests with a browser `Origin` are rejected |
 | Proxy ports | Programs on the laptop | Bound to `127.0.0.1`. T3 Code must pair, and the proxy checks its tokens |
 | Laptop secrets | The local user | The Keychain (§8.5) |
-| Snapshots | The user's Modal workspace | They contain repos and on-disk credentials. Deleting a machine deletes its images and memory snapshot |
+| Snapshots | The user's Modal workspace | They contain repos and on-disk credentials. Deleting a machine deletes its images. A memory snapshot expires 7 days after its chain began, since Modal SDK 1.6.4 can't delete one |
 
 ### 15.2 Code running on a machine
 

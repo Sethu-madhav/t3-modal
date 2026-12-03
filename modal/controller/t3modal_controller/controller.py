@@ -8,7 +8,7 @@ import traceback
 from collections.abc import Callable, MutableMapping
 from typing import Any, Protocol
 
-from .machines import WOULD_BOOT, BudgetExceeded, Busy, Endpoint, IllegalTransition, Image, Machine, NotDue, StaleSandbox, TooSoon, check_connectable, check_idle, checkpoint_failed, checkpointed, checkpointing, due_wake_undone, end_failed, ending, heartbeat, new_machine, reconnected, sleep_failed, slept, start_failed, started, stopping, terminated, waking, without_dead_marks, work_is_due
+from .machines import WOULD_BOOT, BudgetExceeded, Busy, Endpoint, IllegalTransition, Image, Machine, NotDue, StaleSandbox, TooSoon, can_restore, can_sleep_in_memory, check_connectable, check_idle, checkpoint_failed, checkpointed, checkpointing, disk_saved, due_wake_undone, end_failed, ending, heartbeat, memory_sleep_failed, memory_slept, new_machine, reconnected, restore_failed, sleep_failed, slept, start_failed, started, stopping, terminated, waking, without_dead_marks, work_is_due
 from .signing import machine_secret
 from .sizes import Resources, resources
 from .store import StateStore, is_machine_id
@@ -24,6 +24,7 @@ SILENT_MS = 15 * 60_000  # the timer logs a running machine with no heartbeat fo
 ENDED_OP_KEPT_MS = 24 * 3600_000  # the timer removes an operation this long after it ended (§6.4)
 STUCK_OP_MS = 20 * 60_000  # run_op stops at 15 minutes, so an operation still running after this lost its worker (§6.4)
 BOOT_LIMIT_S = 60  # a wake whose daemon hasn't answered by then failed to boot (§6.6)
+RESTORED_LIMIT_S = 30  # a memory restore whose daemon hasn't taken its new sandbox id by then failed (§4.4)
 STATS_REACH_MS = 7 * DAY_MS  # the timer catches up on stats this far back at most (§6.4)
 STATS_LATE_MS = 2 * HOUR_MS  # the timer reads stats again this far before the last run's end (§6.4)
 
@@ -40,6 +41,18 @@ class InvalidT3Version(ValueError):
 
 class BootFailed(Exception):
     pass
+
+
+class RestoreCleanupFailed(Exception):
+    """A failed restore left its sandbox running because ending it failed, so a fresh boot can't safely run."""
+
+
+class RestoreTagFailed(Exception):
+    """Modal adopted an existing restored sandbox under the machine's name, then tag repair failed."""
+
+    def __init__(self, message: str, *, sandbox_id: str):
+        super().__init__(message)
+        self.sandbox_id = sandbox_id
 
 
 class TakenOver(Exception):
@@ -161,8 +174,20 @@ class Cloud(Protocol):
         """Calls the daemon's GET /status through its connect URL until it answers 200. False if the
         sandbox exits first, or BOOT_LIMIT_S pass."""
         ...
+    def restore(self, snapshot_id: str, *, args: dict[str, Any]) -> str:
+        """Starts a sandbox from a memory snapshot under args["name"], with args["tags"], and returns
+        its id. If a sandbox with that name is running, returns its id and restores nothing."""
+        ...
+    def tell_restored(self, sandbox_id: str, daemon: Endpoint, machine_secret: str, *, started_at: int) -> bool:
+        """Calls the daemon's POST /restored with its new sandbox id and start time until it answers
+        200. False if the sandbox exits first, or RESTORED_LIMIT_S pass."""
+        ...
     def snapshot(self, sandbox_id: str) -> str:
         """Saves the sandbox's whole disk as an image that never expires, and returns its id (§4.1)."""
+        ...
+    def memory_snapshot(self, sandbox_id: str) -> str:
+        """Saves the sandbox's memory and disk, which ends the sandbox, and returns the snapshot's id
+        (§4.4). A failed one may leave the sandbox running."""
         ...
     def delete_image(self, image_id: str) -> None: ...
     def put_credential(self, kind: str, values: dict[str, str]) -> None:
@@ -529,14 +554,17 @@ class Controller:
             self.store.update(machine_id, lambda current: due_wake_undone(current, at=logged_at))
             raise
 
-    def begin_sleep(self, machine_id: str, *, sandbox_id: str) -> str | None:
-        """Marks the machine stopping and records an operation to sleep it. None if the machine
-        doesn't exist. Raises StaleSandbox unless sandbox_id is its current sandbox."""
+    def begin_sleep(self, machine_id: str, *, sandbox_id: str, mode: str = "disk") -> str | None:
+        """Marks the machine stopping and records an operation to sleep it, in mode "disk" or
+        "memory". None if the machine doesn't exist. Raises StaleSandbox unless sandbox_id is its
+        current sandbox."""
         now_ms = self.clock_ms()
         if self.store.update(machine_id, lambda m: stopping(m, sandbox_id=sandbox_id, now_ms=now_ms)) is None:
             return None
         op_id = self.new_id("op")
-        self.ops[op_id] = {"id": op_id, "kind": "sleep", "machineId": machine_id, "status": "running", "error": None, "startedAt": now_ms}
+        self.ops[op_id] = {
+            "id": op_id, "kind": "sleep", "machineId": machine_id, "status": "running", "error": None, "startedAt": now_ms, "requestedMode": mode,
+        }
         return op_id
 
     def begin_checkpoint(self, machine_id: str) -> str | None:
@@ -566,23 +594,39 @@ class Controller:
             # Modal ran this call again after an earlier run finished.
             self._report_sleep_end(op_id, m)
             return
+        if not _owns(m.stopping_since, op):
+            self._end_op(op_id, "failed", error="another operation took over")
+            return
+        if m.disk_saved:
+            # An earlier run of this memory sleep already recorded the disk image.
+            self._sleep_in_memory(op_id, m)
+            return
         try:
             image = Image(self.cloud.snapshot(m.sandbox_id), "sleep", self.clock_ms())
         except Exception as e:
             # Nothing was saved, so the sandbox keeps running (§6.6).
             self._fail_sleep(op_id, f"{type(e).__name__}: {e}")
             return
+        memory = op.get("requestedMode") == "memory"
         before: Machine | None = None
 
         def sleep(current: Machine) -> Machine:
             nonlocal before
             before = current
+            if current.power == "stopping" and not _owns(current.stopping_since, op):
+                raise TakenOver(op_id)
+            if memory and can_sleep_in_memory(current, now_ms=image.taken_at):
+                return disk_saved(current, image=image)
             return slept(current, image=image, now_ms=image.taken_at)
 
         try:
             after = self.store.update(m.id, sleep)
             if after is None:
                 raise RuntimeError(f"machine {m.id} no longer exists")
+        except TakenOver:
+            self._delete_image(image.id)
+            self._end_op(op_id, "failed", error="another operation took over")
+            return
         except IllegalTransition:
             # Another run of this sleep finished first and recorded its own image.
             self._delete_image(image.id)
@@ -599,9 +643,50 @@ class Controller:
         for old in [image, *before.images]:
             if old not in after.images:
                 self._delete_image(old.id)
+        if after.power == "stopping":
+            self._sleep_in_memory(op_id, after)
+            return
         # The machine is stopped and names no sandbox, so if this fails, Cleanup ends it (§6.4).
         self._end_unless_current(m.sandbox_id, None)
-        self._end_op(op_id, "done")
+        self._end_op(op_id, "done", mode="disk")
+
+    def _sleep_in_memory(self, op_id: str, m: Machine) -> None:
+        """Takes the memory snapshot, which ends the sandbox, once the disk image is recorded (§4.4).
+        If it fails, the sleep ends as a disk sleep, so the next wake is a fresh boot."""
+        assert m.sandbox_id is not None
+        try:
+            snapshot_id = self.cloud.memory_snapshot(m.sandbox_id)
+        except Exception:
+            traceback.print_exc()
+            if self._end_memory_sleep(op_id, m, lambda current: memory_sleep_failed(current, now_ms=self.clock_ms()), mode="disk"):
+                # The machine is stopped and names no sandbox, so if this fails, Cleanup ends it (§6.4).
+                self._end_unless_current(m.sandbox_id, self._read_or_none(m.id))
+            return
+        self._end_memory_sleep(op_id, m, lambda current: memory_slept(current, snapshot_id=snapshot_id, now_ms=self.clock_ms()), mode="memory", memorySnapshotId=snapshot_id)
+
+    def _end_memory_sleep(self, op_id: str, m: Machine, change: Callable[[Machine], Machine], *, mode: str, **result: Any) -> bool:
+        op = self.ops[op_id]
+
+        def finish(current: Machine) -> Machine:
+            if current.power == "stopping" and not _owns(current.stopping_since, op):
+                raise TakenOver(op_id)
+            return change(current)
+
+        try:
+            after = self.store.update(m.id, finish)
+            if after is None:
+                raise RuntimeError(f"machine {m.id} no longer exists")
+        except TakenOver:
+            self._end_op(op_id, "failed", error="another operation took over", **result)
+            return False
+        except Exception as e:
+            # The machine keeps its stopping mark until it expires (§6.6). The operation fails rather
+            # than return the machine to running, since its sandbox may have ended.
+            traceback.print_exc()
+            self._end_op(op_id, "failed", error=f"{type(e).__name__}: {e}", **result)
+            return False
+        self._end_op(op_id, "done", mode=mode)
+        return True
 
     def _checkpoint(self, op_id: str) -> None:
         """Saves the disk and records the image. The sandbox keeps running (§9.7)."""
@@ -673,7 +758,8 @@ class Controller:
         sandbox_id = None
         try:
             res = resources(m.size)
-            credentials = sorted(self.cloud.credentials())
+            listed = self.cloud.credentials()
+            credentials = sorted(listed)
             # Newest first. A wake never falls back to the base image, which would hide that the
             # machine's files are missing (§6.6).
             candidates: list[Image | None] = list(m.images) or [None]
@@ -686,37 +772,53 @@ class Controller:
                     credentials=credentials,
                 )
 
-            for tried, image in enumerate(candidates):
-                try:
+            restored = self._restore(op_id, m, res) if can_restore(m, now_ms=self.clock_ms(), credentials=listed) else None
+            if restored is not None:
+                sandbox_id, endpoints, now_ms = restored
+                failed: tuple[Image, ...] = ()  # a memory restore boots no image
+            else:
+                for tried, image in enumerate(candidates):
                     try:
-                        sandbox_id = create(image)
+                        try:
+                            sandbox_id = create(image)
+                        except MissingCredential:
+                            # A credential changed while this wake ran, which says nothing about the
+                            # image. Try the same image once more with the Secrets that exist now.
+                            traceback.print_exc()
+                            listed = self.cloud.credentials()
+                            credentials = sorted(listed)
+                            sandbox_id = create(image)
+                        endpoints = {"t3": self.cloud.connect(sandbox_id, T3_PORT), "daemon": self.cloud.connect(sandbox_id, DAEMON_PORT)}
+                        if op["kind"] == "wake" and not self.cloud.wait_for_daemon(sandbox_id, endpoints["daemon"], self.machine_secret(m.id)):
+                            raise BootFailed(f"the daemon didn't answer within {BOOT_LIMIT_S} s")
+                        break
                     except MissingCredential:
-                        # A credential changed while this wake ran, which says nothing about the
-                        # image. Try the same image once more with the Secrets that exist now.
+                        raise  # fails the operation, and never moves an image to failedImages
+                    except Exception:
+                        if tried == len(candidates) - 1:
+                            raise
                         traceback.print_exc()
-                        credentials = sorted(self.cloud.credentials())
-                        sandbox_id = create(image)
-                    endpoints = {"t3": self.cloud.connect(sandbox_id, T3_PORT), "daemon": self.cloud.connect(sandbox_id, DAEMON_PORT)}
-                    if op["kind"] == "wake" and not self.cloud.wait_for_daemon(sandbox_id, endpoints["daemon"], self.machine_secret(m.id)):
-                        raise BootFailed(f"the daemon didn't answer within {BOOT_LIMIT_S} s")
-                    break
-                except MissingCredential:
-                    raise  # fails the operation, and never moves an image to failedImages
-                except Exception:
-                    if tried == len(candidates) - 1:
-                        raise
-                    traceback.print_exc()
-                    # Another run of this operation may have started the machine on this sandbox.
-                    self._end_unless_current(sandbox_id, self.store.get(m.id))
-                    sandbox_id = None
-            failed = tuple(i for i in candidates[:tried] if i is not None)
-            now_ms = self.clock_ms()
+                        # Another run of this operation may have started the machine on this sandbox.
+                        self._end_unless_current(sandbox_id, self.store.get(m.id))
+                        sandbox_id = None
+                failed = tuple(i for i in candidates[:tried] if i is not None)
+                now_ms = self.clock_ms()
             seen: Machine | None = None
 
             def start(current: Machine) -> Machine:
                 nonlocal seen
                 seen = current
-                return started(current, sandbox_id=sandbox_id, endpoints=endpoints, resources=res, now_ms=now_ms, failed=failed)
+                return started(
+                    current,
+                    sandbox_id=sandbox_id,
+                    endpoints=endpoints,
+                    resources=res,
+                    now_ms=now_ms,
+                    failed=failed,
+                    restored=restored is not None,
+                    credentials=listed,
+                    op_id=op_id,
+                )
 
             # The machine is read again here, because creating the sandbox takes many seconds and a
             # second run of this operation may have started the machine in that time.
@@ -730,15 +832,61 @@ class Controller:
                 self._report_end(op_id, seen)
                 return
             self._end_op(op_id, "done")
+        except TakenOver:
+            self._report_end(op_id, self._read_or_none(m.id))
         except Exception as e:
             self.fail(op_id, f"{type(e).__name__}: {e}", sandbox_id=sandbox_id)
+
+    def _restore(self, op_id: str, m: Machine, res: Resources) -> tuple[str, dict[str, Endpoint], int] | None:
+        """Restores the machine's memory snapshot under its name, and tells the daemon its new sandbox
+        id and start time (§4.4). Returns the sandbox, its endpoints and its start time, or None if
+        the restore failed and a fresh boot may run. Raises TakenOver if another operation took the
+        machine, or RestoreCleanupFailed if the broken restored sandbox couldn't be ended."""
+        assert m.memory_snapshot_id is not None
+        sandbox_id = None
+        cleanup_error: Exception | None = None
+        try:
+            sandbox_id = self.cloud.restore(m.memory_snapshot_id, args=sandbox_args(m, res))
+            endpoints = {"t3": self.cloud.connect(sandbox_id, T3_PORT), "daemon": self.cloud.connect(sandbox_id, DAEMON_PORT)}
+            started_at = self.clock_ms()
+            # Until the daemon knows its new sandbox id, the controller refuses its heartbeats and sleeps.
+            if not self.cloud.tell_restored(sandbox_id, endpoints["daemon"], self.machine_secret(m.id), started_at=started_at):
+                raise BootFailed(f"the daemon didn't take its new sandbox id within {RESTORED_LIMIT_S} s")
+        except Exception as e:
+            traceback.print_exc()
+            if isinstance(e, RestoreTagFailed):
+                sandbox_id = e.sandbox_id
+            if isinstance(e, RestoreCleanupFailed):
+                cleanup_error = e
+            elif sandbox_id is not None:
+                # Another run of this operation may have started the machine on this sandbox.
+                current = self._read_or_none(m.id)
+                if current is None or current.sandbox_id != sandbox_id:
+                    try:
+                        self.cloud.terminate(sandbox_id)
+                    except Exception as end_err:
+                        traceback.print_exc()
+                        cleanup_error = RestoreCleanupFailed(f"failed to end restored sandbox {sandbox_id}: {end_err}")
+            try:
+                if self.store.update(m.id, lambda current: restore_failed(current, op_id=op_id)) is None:
+                    raise TakenOver(op_id)
+            except IllegalTransition as taken:
+                raise TakenOver(op_id) from taken
+            except TakenOver:
+                raise
+            except Exception:
+                # The fresh boot still goes ahead unless ending the restored sandbox failed.
+                traceback.print_exc()
+            if cleanup_error is not None:
+                raise cleanup_error
+            return None
+        return sandbox_id, endpoints, started_at
 
     def _report_sleep_end(self, op_id: str, m: Machine | None) -> None:
         """Ends a sleep operation whose machine has already left stopping. It is done if the machine is
         stopped, and failed otherwise."""
-        op = self.ops[op_id]
         if m is not None and m.power == "stopped":
-            self._end_op(op_id, "done")
+            self._end_op(op_id, "done", mode="memory" if m.memory_snapshot_id is not None else "disk")
         else:
             self._end_op(op_id, "failed", error=f"machine is {m.power}" if m else "machine no longer exists")
 

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { createHeartbeat } from "./heartbeat.ts";
 import { createIdle } from "./idle.ts";
 import { createProvisioner } from "./provision.ts";
+import { loadRestored } from "./restored.ts";
 import { createDaemon } from "./server.ts";
 
 const PORT = 3774;
@@ -26,8 +27,13 @@ if (missing.length > 0) {
 }
 const env = Object.fromEntries(NAMES.map((name) => [name, process.env[name]!])) as Record<(typeof NAMES)[number], string>;
 
-const startedAt = Date.now();
 const home = homedir();
+const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+const restoredPath = join(home, ".t3modal", "restored.json");
+// A daemon restart on a restored sandbox keeps the restored sandbox id and start time (§4.4).
+const savedRestore = loadRestored(restoredPath, bootId);
+const sandboxId = savedRestore?.sandboxId ?? env.MODAL_SANDBOX_ID;
+const startedAt = savedRestore?.startedAt ?? Date.now();
 const idle = createIdle({
   clock: Date.now,
   monotonic: () => performance.now(),
@@ -37,7 +43,7 @@ const idle = createIdle({
   readProcStat: () => readFileSync("/proc/stat", "utf8"),
   cpuCount: availableParallelism(),
   keepAwakePath: join(home, ".t3modal", "keep-awake-until"),
-  bootId: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+  bootId,
   startedAt,
   log,
 });
@@ -54,8 +60,10 @@ const provisioner = createProvisioner({
 const server = createDaemon({
   secret: env.T3MODAL_MACHINE_SECRET,
   machineId: env.T3MODAL_MACHINE_ID,
-  sandboxId: env.MODAL_SANDBOX_ID,
+  sandboxId,
   startedAt,
+  restoredPath,
+  bootId,
   clock: Date.now,
   log,
   idle,
@@ -64,18 +72,24 @@ const server = createDaemon({
     log("exiting, so init.sh starts the daemon provisioning installed");
     process.exit(0);
   },
+  // Tells the controller after sending 200, retrying once on 409 if started() hasn't committed yet.
+  onRestored: (newSandboxId) => {
+    heartbeat.moveTo(newSandboxId);
+    void heartbeat.beatRestored();
+  },
 });
 server.listen(PORT, "0.0.0.0", () => log(`listening on ${PORT}`));
 
-createHeartbeat({
+const heartbeat = createHeartbeat({
   controllerUrl: env.T3MODAL_CONTROLLER_URL,
   machineId: env.T3MODAL_MACHINE_ID,
-  sandboxId: env.MODAL_SANDBOX_ID,
+  sandboxId,
   secret: env.T3MODAL_MACHINE_SECRET,
   clock: Date.now,
   log,
   schedule: idle.schedule,
-}).start();
+});
+heartbeat.start();
 
 // One tick at a time, so a slow T3 check never overlaps the next tick.
 async function loop(): Promise<void> {

@@ -19,9 +19,10 @@ export type HeartbeatOptions = {
 
 export function createHeartbeat(opts: HeartbeatOptions) {
   const path = `/machines/${opts.machineId}/heartbeat`;
+  let sandboxId = opts.sandboxId;
 
-  async function beat(): Promise<void> {
-    const body = Buffer.from(JSON.stringify({ sandboxId: opts.sandboxId, ...opts.schedule() }));
+  async function beat(): Promise<number | null> {
+    const body = Buffer.from(JSON.stringify({ sandboxId, ...opts.schedule() }));
     const timestamp = Math.floor(opts.clock() / 1000);
     const nonce = randomBytes(16).toString("hex");
     let res: Response;
@@ -40,11 +41,12 @@ export function createHeartbeat(opts: HeartbeatOptions) {
       });
     } catch (e) {
       opts.log(`heartbeat failed: ${e instanceof Error ? e.message : String(e)}`);
-      return;
+      return null;
     }
     if (!res.ok) opts.log(`heartbeat answered ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
     // Ends the answer's body, so the connection is free for the next heartbeat.
     else await res.body?.cancel().catch(() => {});
+    return res.status;
   }
 
   /** Beats now and then every intervalMs. Returns a function that stops it. */
@@ -54,5 +56,23 @@ export function createHeartbeat(opts: HeartbeatOptions) {
     return () => clearInterval(timer);
   }
 
-  return { beat, start };
+  /** A memory restore moved the machine to a new sandbox, which later heartbeats name (§4.4). */
+  function moveTo(newSandboxId: string): void {
+    sandboxId = newSandboxId;
+  }
+
+  /**
+   * Beats right after a memory restore. If the controller hasn't finished committing the restored
+   * sandbox yet it answers 409, so retry once after retryMs instead of waiting 60 s.
+   */
+  async function beatRestored(retryMs = 2_000): Promise<void> {
+    const target = sandboxId;
+    const status = await beat();
+    if (status === 409 && sandboxId === target) {
+      await new Promise((resolve) => setTimeout(resolve, retryMs));
+      if (sandboxId === target) await beat();
+    }
+  }
+
+  return { beat, start, moveTo, beatRestored };
 }

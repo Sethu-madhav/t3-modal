@@ -176,7 +176,7 @@ def stub_daemon(monkeypatch, *, answers, exit_code=None):
             raise status
         if status is None:
             raise urllib.error.URLError("connection refused")
-        if status != 200:
+        if status >= 400:
             raise urllib.error.HTTPError(request.full_url, status, "error", {}, None)
         return Reply(status)
 
@@ -379,3 +379,178 @@ def test_a_revision_that_isnt_an_ascii_number_never_reaches_the_build_shell(monk
 
     with pytest.raises(ValueError):
         app.revision_command()
+
+
+def test_a_memory_snapshot_goes_through_modals_experimental_snapshot(monkeypatch):
+    import modal
+
+    import app
+
+    seen = []
+
+    class Sandbox:
+        def _experimental_snapshot(self):
+            return type("SandboxSnapshot", (), {"object_id": "sn-saved"})()
+
+    monkeypatch.setattr(modal.Sandbox, "from_id", staticmethod(lambda sandbox_id: seen.append(sandbox_id) or Sandbox()))
+
+    assert app.ModalCloud().memory_snapshot("sb-1") == "sn-saved"
+    assert seen == ["sb-1"]
+
+
+def stub_restore(monkeypatch, *, tags, name_taken=False, set_tags_error=None, terminate_error=None):
+    """A restore of any snapshot gives sb-restored, whose tags are tags. Returns the calls Modal got."""
+    import modal
+
+    import app
+
+    calls = []
+
+    class Restored:
+        object_id = "sb-restored"
+
+        def get_tags(self):
+            return dict(tags)
+
+        def set_tags(self, new_tags):
+            calls.append(("set_tags", new_tags))
+            if set_tags_error is not None:
+                raise set_tags_error
+
+        def terminate(self, **kwargs):
+            calls.append(("terminate", kwargs))
+            if terminate_error is not None:
+                raise terminate_error
+
+    def from_snapshot(snapshot, *, name):
+        calls.append(("restore", snapshot, name))
+        if name_taken:
+            raise modal.exception.AlreadyExistsError("name taken")
+        return Restored()
+
+    monkeypatch.setattr(modal.SandboxSnapshot, "from_id", staticmethod(lambda snapshot_id: f"snapshot {snapshot_id}"))
+    monkeypatch.setattr(modal.Sandbox, "_experimental_from_snapshot", staticmethod(from_snapshot))
+    monkeypatch.setattr(modal.Sandbox, "from_name", staticmethod(lambda app_name, name: calls.append(("from_name", app_name, name)) or Restored()))
+    return calls
+
+
+ARGS = {"name": "m-abc123", "tags": {"t3modal": "m_abc123"}, "runtime": "vm"}
+
+
+def test_a_restore_starts_the_snapshot_under_the_machines_name(monkeypatch):
+    import app
+
+    calls = stub_restore(monkeypatch, tags={"t3modal": "m_abc123"})
+
+    assert app.ModalCloud().restore("sn-1", args=ARGS) == "sb-restored"
+    assert calls == [("restore", "snapshot sn-1", "m-abc123")]
+
+
+def test_a_restore_puts_the_machines_tag_back_when_modal_drops_it(monkeypatch):
+    # Cost stats and Cleanup find a machine's sandboxes by this tag (§6.4).
+    import app
+
+    calls = stub_restore(monkeypatch, tags={"other": "x"})
+
+    app.ModalCloud().restore("sn-1", args=ARGS)
+
+    assert calls[1:] == [("set_tags", {"other": "x", "t3modal": "m_abc123"})]
+
+
+def test_a_restore_whose_name_is_taken_returns_the_running_sandbox(monkeypatch):
+    # A retried wake finds the sandbox its lost worker restored.
+    import app
+
+    calls = stub_restore(monkeypatch, tags={"t3modal": "m_abc123"}, name_taken=True)
+
+    assert app.ModalCloud().restore("sn-1", args=ARGS) == "sb-restored"
+    assert calls[1:] == [("from_name", "t3modal-controller", "m-abc123")]
+
+
+def test_a_restore_whose_tag_repair_fails_ends_the_newly_restored_sandbox_and_raises(monkeypatch):
+    import app
+
+    calls = stub_restore(monkeypatch, tags={}, set_tags_error=RuntimeError("tag failed"))
+
+    with pytest.raises(RuntimeError, match="tag failed"):
+        app.ModalCloud().restore("sn-1", args=ARGS)
+
+    assert ("terminate", {"wait": True}) in calls
+
+
+def test_a_restore_whose_tag_repair_and_cleanup_both_fail_raises_restore_cleanup_failed(monkeypatch):
+    import app
+    from t3modal_controller.controller import RestoreCleanupFailed
+
+    stub_restore(monkeypatch, tags={}, set_tags_error=RuntimeError("tag failed"), terminate_error=RuntimeError("end failed"))
+
+    with pytest.raises(RestoreCleanupFailed, match="end failed"):
+        app.ModalCloud().restore("sn-1", args=ARGS)
+
+
+def test_a_restore_of_an_existing_sandbox_whose_tag_repair_fails_surfaces_its_id_without_ending_it(monkeypatch):
+    import app
+    from t3modal_controller.controller import RestoreTagFailed
+
+    calls = stub_restore(monkeypatch, tags={}, name_taken=True, set_tags_error=RuntimeError("tag failed"))
+
+    with pytest.raises(RestoreTagFailed) as exc:
+        app.ModalCloud().restore("sn-1", args=ARGS)
+
+    assert exc.value.sandbox_id == "sb-restored"
+    assert not any(call[0] == "terminate" for call in calls)
+
+
+def tell(app):
+    from t3modal_controller.machines import Endpoint
+
+    return app.ModalCloud().tell_restored("sb-2", Endpoint(url="https://daemon.example", token="tok"), "secret", started_at=1234)
+
+
+def test_a_restore_tells_the_daemon_its_new_sandbox_id_and_start_time_until_it_answers(monkeypatch):
+    import http.client
+    import json
+
+    import app
+
+    seen, _ = stub_daemon(monkeypatch, answers=[None, 503, 204, http.client.BadStatusLine(""), 200])
+
+    assert tell(app) is True
+    assert len(seen) == 5
+    assert seen[0].get_method() == "POST"
+    assert seen[0].full_url == "https://daemon.example/restored?_modal_connect_token=tok"
+    assert seen[0].get_header("Authorization") == "Bearer secret"
+    assert json.loads(seen[0].data) == {"sandboxId": "sb-2", "startedAt": 1234}
+
+
+def test_telling_the_daemon_about_a_restore_stops_when_the_sandbox_exits(monkeypatch):
+    import app
+
+    seen, _ = stub_daemon(monkeypatch, answers=[], exit_code=1)
+
+    assert tell(app) is False
+    assert seen == []
+
+
+def test_telling_the_daemon_about_a_restore_gives_up_after_30_seconds(monkeypatch):
+    import app
+
+    seen, clock = stub_daemon(monkeypatch, answers=[])
+
+    assert tell(app) is False
+    assert (clock.now, len(seen)) == (30, 30)  # one try a second
+
+
+def test_the_modal_sdk_is_pinned_to_one_exact_version():
+    # The memory snapshot calls are alpha, so only a t3modal release changes the version (§4.4).
+    import re
+    import tomllib
+    from pathlib import Path
+
+    import modal
+
+    root = Path(__file__).resolve().parents[1]
+    deps = tomllib.loads((root / "pyproject.toml").read_text())["project"]["dependencies"]
+
+    assert [d for d in deps if re.match(r"modal\b", d)] == [f"modal=={modal.__version__}"]
+    assert re.search(rf"^modal=={re.escape(modal.__version__)} \\$", (root / "requirements.lock").read_text(), re.M)

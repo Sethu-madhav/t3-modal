@@ -478,6 +478,8 @@ export function createIdle(opts: IdleOptions) {
   }
 
   sampleCpu();
+  /** The sandbox's start time, ms since epoch. Updated on a memory restore (§4.4). */
+  let startedAt = opts.startedAt;
   /** The last wall-clock read, to spot a resume. */
   let lastSeenAt = opts.clock();
 
@@ -513,12 +515,26 @@ export function createIdle(opts: IdleOptions) {
   }
 
   /**
+   * The controller restored this machine from a memory snapshot into a new sandbox (§4.4). Updates
+   * startedAt so an indefinite keep-awake tracks the new 24-hour sandbox lifetime, and resets
+   * pre-sleep idle state even when the sleep was shorter than RESUMED_GAP_MS.
+   */
+  function restored(newStartedAt: number): void {
+    startedAt = newStartedAt;
+    lastSeenAt = opts.clock();
+    saveKeepAwake(0);
+    cpuLoad = 0;
+    cpuPrev = null;
+    touch();
+  }
+
+  /**
    * What the heartbeat tells the controller. JSON has no Infinity, so until the sandbox ends goes as
    * its last moment.
    */
   function schedule() {
     const now = wallClock();
-    return { nextDueAt: dueAt(now), keepAwakeUntil: keepAwakeUntil === Infinity ? opts.startedAt + SANDBOX_LIFETIME_MS : keepAwakeUntil };
+    return { nextDueAt: dueAt(now), keepAwakeUntil: keepAwakeUntil === Infinity ? startedAt + SANDBOX_LIFETIME_MS : keepAwakeUntil };
   }
 
   async function tick(): Promise<void> {
@@ -570,5 +586,5 @@ export function createIdle(opts: IdleOptions) {
     };
   }
 
-  return { tick, status, activity, keepAwake, schedule };
+  return { tick, status, activity, keepAwake, schedule, restored };
 }

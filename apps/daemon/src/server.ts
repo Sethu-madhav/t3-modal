@@ -5,12 +5,14 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { ProvisionRequest, ProvisionResult, Provisioned } from "./provision.ts";
+import { SANDBOX_ID, saveRestored } from "./restored.ts";
 
 /** The part of the idle tracker the routes use. */
 export type IdleRoutes = {
   status: () => object;
   activity: () => void;
   keepAwake: (minutes: number | null) => void;
+  restored?: (startedAt: number) => void;
 };
 
 /** The part of the provisioner the routes use. */
@@ -30,6 +32,11 @@ export type DaemonOptions = {
   provisioner: ProvisionRoutes;
   /** Ends this process, so init.sh starts it again from the bundle provisioning installed. */
   restartSelf: () => void;
+  /** A memory restore moved the machine to a new sandbox, with a new start time (§4.4). */
+  onRestored?: (sandboxId: string, startedAt: number) => void;
+  /** Where to persist {sandboxId, startedAt, bootId} across daemon restarts on the same boot. */
+  restoredPath?: string;
+  bootId?: string;
 };
 
 /** After MAX_FAILURES failed requests within FAILURE_WINDOW_MS, every request gets 429 for LOCKOUT_MS. */
@@ -94,8 +101,45 @@ export function createDaemon(opts: DaemonOptions): Server {
       });
     }
     if (req.method === "POST" && path === "/provision") return provisionRoute(req, res);
+    if (req.method === "POST" && path === "/restored") return void restored(req, res, opts, status);
     return send(res, 404, { error: "not_found" });
   });
+}
+
+/**
+ * POST /restored {sandboxId, startedAt}: the controller restored this machine from a memory
+ * snapshot into a new sandbox (§4.4). The process kept the old sandbox's id and start time, so the
+ * controller would refuse every heartbeat and sleep without the new id.
+ */
+async function restored(req: IncomingMessage, res: ServerResponse, opts: DaemonOptions, status: () => object): Promise<void> {
+  const body = await readJson(req);
+  if (body === undefined) return send(res, 400, { error: "bad_request" }, { connection: "close" });
+  const { sandboxId, startedAt } = (typeof body === "object" && body !== null ? body : {}) as { sandboxId?: unknown; startedAt?: unknown };
+  if (typeof sandboxId !== "string" || !SANDBOX_ID.test(sandboxId) || !Number.isSafeInteger(startedAt) || (startedAt as number) <= 0) {
+    return send(res, 400, { error: "invalid_restore" });
+  }
+  if (opts.restoredPath && opts.bootId) {
+    try {
+      saveRestored(opts.restoredPath, { sandboxId, startedAt: startedAt as number, bootId: opts.bootId });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      opts.log(`restored state not saved: ${message}`);
+      return send(res, 500, { error: "restore_save_failed", message });
+    }
+  }
+  opts.sandboxId = sandboxId;
+  opts.startedAt = startedAt as number;
+  opts.idle.restored?.(startedAt as number);
+  // Send the 200 before firing the post-restore heartbeat, so the controller can commit started() first.
+  let notified = false;
+  const notify = () => {
+    if (notified) return;
+    notified = true;
+    opts.onRestored?.(sandboxId, startedAt as number);
+  };
+  res.once("finish", notify);
+  res.once("close", notify);
+  send(res, 200, status());
 }
 
 /**
