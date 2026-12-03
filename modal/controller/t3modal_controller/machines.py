@@ -12,6 +12,7 @@ KEPT_IMAGES = 2  # a wake can fall back to the older one (§4.1)
 DUE_WAKE_LEAD_MS = 2 * 60_000  # the timer wakes a machine this long before its work is due (§6.4)
 DUE_WAKE_GIVE_UP_MS = 60 * 60_000  # a due wake that keeps failing is tried until the work is this overdue (§6.4)
 DUE_WAKE_GAP_MS = 15 * 60_000  # the timer wakes a machine for due work at most this often (§15.2)
+WAKE_AFTER_GAP_MS = 10 * 60_000  # a sleep with wakeAfter wakes a machine at most this often (§15.2)
 MEMORY_CHAIN_MS = 6 * 24 * 3600_000  # Modal keeps a chain's memory snapshots 7 days from its first, so stop at 6 (§4.4)
 DEAD_MARK_MS = 20 * 60_000  # a stopping or checkpointing mark this old means its worker died (§6.2)
 
@@ -81,6 +82,21 @@ class Image:
 
 
 @dataclass(frozen=True)
+class LastSleep:
+    """The sleep sequence and capture acknowledgement recorded by the last sleep (§6.2, §10.4)."""
+
+    sequence: int
+    acked: bool
+
+    def to_json(self) -> dict[str, Any]:
+        return {"sequence": self.sequence, "acked": self.acked}
+
+    @classmethod
+    def from_json(cls, doc: dict[str, Any]) -> "LastSleep":
+        return cls(sequence=doc["sequence"], acked=bool(doc["acked"]))
+
+
+@dataclass(frozen=True)
 class Machine:
     id: str
     name: str
@@ -98,11 +114,15 @@ class Machine:
     next_due_at: int | None = None  # ms since epoch, from the daemon (§6.4)
     keep_awake_until: int = 0
     stopping_since: int | None = None  # ms since epoch, while a sleep's snapshot runs
+    sleep_op_id: str | None = None  # the active sleep operation, while stopping. A retry for the same sequence joins it
+    sleep_sequence: int | None = None  # sequence of the active sleep operation, for idempotent retries
     failed_images: list[Image] = field(default_factory=list)  # images a wake couldn't boot, kept but never booted
     restored_from_previous: bool = False  # the last wake fell back to an older image
     checkpointing_since: int | None = None  # ms since epoch, while a checkpoint's snapshot runs
     start_op_id: str | None = None  # the create or wake operation, while starting. A second wake joins it
     wake_log: list[int] = field(default_factory=list)  # ms since epoch of the timer's recent due wakes, newest first
+    wake_after_log: list[int] = field(default_factory=list)  # ms since epoch of recent wakeAfter wakes, newest first
+    last_sleep: LastSleep | None = None  # sequence and ack status of the last sleep (§6.2)
     cost_by_day: dict[str, float] = field(default_factory=dict)  # UTC day "YYYY-MM-DD" -> dollars, from per-tag stats (§6.4)
     stats_until: int | None = None  # ms since epoch, the end of the last stats that reached cost_by_day
     pending_size: str | None = None  # applied at the next wake (§9.5)
@@ -132,11 +152,15 @@ class Machine:
             "nextDueAt": self.next_due_at,
             "keepAwakeUntil": self.keep_awake_until,
             "stoppingSince": self.stopping_since,
+            "sleepOpId": self.sleep_op_id,
+            "sleepSequence": self.sleep_sequence,
             "failedImages": [i.to_json() for i in self.failed_images],
             "restoredFromPrevious": self.restored_from_previous,
             "checkpointingSince": self.checkpointing_since,
             "startOpId": self.start_op_id,
             "wakeLog": list(self.wake_log),
+            "wakeAfterLog": list(self.wake_after_log),
+            "lastSleep": None if self.last_sleep is None else self.last_sleep.to_json(),
             "costByDay": dict(self.cost_by_day),
             "statsUntil": self.stats_until,
             "pendingSize": self.pending_size,
@@ -167,11 +191,15 @@ class Machine:
             next_due_at=doc.get("nextDueAt"),
             keep_awake_until=doc.get("keepAwakeUntil", 0),
             stopping_since=doc.get("stoppingSince"),
+            sleep_op_id=doc.get("sleepOpId"),
+            sleep_sequence=doc.get("sleepSequence"),
             failed_images=[Image.from_json(i) for i in doc.get("failedImages", [])],
             restored_from_previous=doc.get("restoredFromPrevious", False),
             checkpointing_since=doc.get("checkpointingSince"),
             start_op_id=doc.get("startOpId"),
             wake_log=list(doc.get("wakeLog", [])),
+            wake_after_log=list(doc.get("wakeAfterLog", [])),
+            last_sleep=None if doc.get("lastSleep") is None else LastSleep.from_json(doc["lastSleep"]),
             cost_by_day=dict(doc.get("costByDay", {})),
             stats_until=doc.get("statsUntil"),
             pending_size=doc.get("pendingSize"),
@@ -250,7 +278,7 @@ def without_dead_marks(m: Machine, *, now_ms: int) -> Machine:
     """A machine whose sleep's or checkpoint's worker died is running again, since its sandbox may
     still be. Cleanup ends the sandbox if it isn't."""
     if m.power == "stopping" and m.stopping_since is not None and now_ms - m.stopping_since > DEAD_MARK_MS:
-        m = replace(m, power="running", stopping_since=None, disk_saved=False)
+        m = replace(m, power="running", stopping_since=None, disk_saved=False, sleep_op_id=None, sleep_sequence=None)
     if m.checkpointing_since is not None and now_ms - m.checkpointing_since > DEAD_MARK_MS:
         m = replace(m, checkpointing_since=None)
     return m
@@ -264,16 +292,34 @@ def check_idle(m: Machine) -> None:
         raise Busy(f"machine {m.id} is checkpointing")
 
 
-def stopping(m: Machine, *, sandbox_id: str, now_ms: int) -> Machine:
-    """A sleep has begun. Only the machine's current sandbox can ask for one."""
+def stopping(
+    m: Machine,
+    *,
+    sandbox_id: str,
+    now_ms: int,
+    op_id: str | None = None,
+    sequence: int | None = None,
+    is_running: Callable[[str], bool] | None = None,
+) -> Machine:
+    """A sleep has begun. Only the machine's current sandbox can ask for one. A retry for the same
+    sandbox and non-null sequence while the sleep operation is still running joins that operation."""
     m = without_dead_marks(m, now_ms=now_ms)
+    if (
+        sequence is not None
+        and m.power == "stopping"
+        and m.sandbox_id == sandbox_id
+        and m.sleep_sequence == sequence
+        and m.sleep_op_id is not None
+        and (is_running is None or is_running(m.sleep_op_id))
+    ):
+        return m
     check_idle(m)
     if m.power != "running" or m.sandbox_id != sandbox_id:
         raise StaleSandbox(f"sandbox {sandbox_id} is not machine {m.id}'s current sandbox")
-    return replace(m, power="stopping", stopping_since=now_ms, disk_saved=False)
+    return replace(m, power="stopping", stopping_since=now_ms, disk_saved=False, sleep_op_id=op_id, sleep_sequence=sequence)
 
 
-def slept(m: Machine, *, image: Image, now_ms: int) -> Machine:
+def slept(m: Machine, *, image: Image, now_ms: int, last_sleep: LastSleep | None = None) -> Machine:
     if m.power != "stopping":
         raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
     return replace(
@@ -289,6 +335,9 @@ def slept(m: Machine, *, image: Image, now_ms: int) -> Machine:
         memory_snapshot_id=None,
         memory_chain_started_at=None,
         disk_saved=False,
+        sleep_op_id=None,
+        sleep_sequence=None,
+        last_sleep=last_sleep,
     )
 
 
@@ -327,7 +376,7 @@ def disk_saved(m: Machine, *, image: Image) -> Machine:
     return replace(m, images=[image, *m.images][:KEPT_IMAGES], disk_saved=True)
 
 
-def memory_slept(m: Machine, *, snapshot_id: str, now_ms: int) -> Machine:
+def memory_slept(m: Machine, *, snapshot_id: str, now_ms: int, last_sleep: LastSleep | None = None) -> Machine:
     """The memory snapshot ended the sandbox. The disk image is already recorded."""
     if m.power != "stopping":
         raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
@@ -344,10 +393,13 @@ def memory_slept(m: Machine, *, snapshot_id: str, now_ms: int) -> Machine:
         memory_chain_started_at=now_ms if m.memory_chain_started_at is None else m.memory_chain_started_at,
         memory_fallbacks=0,
         disk_saved=False,
+        sleep_op_id=None,
+        sleep_sequence=None,
+        last_sleep=last_sleep,
     )
 
 
-def memory_sleep_failed(m: Machine, *, now_ms: int) -> Machine:
+def memory_sleep_failed(m: Machine, *, now_ms: int, last_sleep: LastSleep | None = None) -> Machine:
     """The memory snapshot failed after the disk image was recorded, so the sleep ends as a disk
     sleep and the next wake is a fresh boot (§4.4)."""
     if m.power != "stopping":
@@ -365,6 +417,9 @@ def memory_sleep_failed(m: Machine, *, now_ms: int) -> Machine:
         memory_chain_started_at=None,
         memory_fallbacks=m.memory_fallbacks + 1,
         disk_saved=False,
+        sleep_op_id=None,
+        sleep_sequence=None,
+        last_sleep=last_sleep,
     )
 
 
@@ -380,7 +435,7 @@ def sleep_failed(m: Machine) -> Machine:
     """The sleep saved nothing, so the sandbox keeps running."""
     if m.power != "stopping":
         raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
-    return replace(m, power="running", stopping_since=None, disk_saved=False)
+    return replace(m, power="running", stopping_since=None, disk_saved=False, sleep_op_id=None, sleep_sequence=None)
 
 
 def checkpointing(m: Machine, *, now_ms: int) -> Machine:
@@ -429,14 +484,14 @@ def ending(m: Machine, *, now_ms: int) -> Machine:
     check_idle(m)
     if m.power == "stopped":
         return m
-    return replace(m, power="stopping", stopping_since=now_ms, disk_saved=False)
+    return replace(m, power="stopping", stopping_since=now_ms, disk_saved=False, sleep_op_id=None, sleep_sequence=None)
 
 
 def end_failed(m: Machine) -> Machine:
     """The sandbox wouldn't end, so the machine is running again."""
     if m.power != "stopping":
         raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
-    return replace(m, power="running", stopping_since=None, disk_saved=False)
+    return replace(m, power="running", stopping_since=None, disk_saved=False, sleep_op_id=None, sleep_sequence=None)
 
 
 def terminated(m: Machine, *, now_ms: int) -> Machine:
@@ -445,7 +500,18 @@ def terminated(m: Machine, *, now_ms: int) -> Machine:
         return m
     if m.power != "stopping":
         raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
-    return replace(m, power="stopped", sandbox_id=None, endpoints=None, stopped_at=now_ms, stopping_since=None, runs=closed_runs(m.runs, now_ms=now_ms), disk_saved=False)
+    return replace(
+        m,
+        power="stopped",
+        sandbox_id=None,
+        endpoints=None,
+        stopped_at=now_ms,
+        stopping_since=None,
+        runs=closed_runs(m.runs, now_ms=now_ms),
+        disk_saved=False,
+        sleep_op_id=None,
+        sleep_sequence=None,
+    )
 
 
 def work_is_due(m: Machine, *, now_ms: int) -> bool:
@@ -463,16 +529,30 @@ def due_wake_undone(m: Machine, *, at: int) -> Machine:
     return replace(m, wake_log=[t for t in m.wake_log if t != at])
 
 
+def wake_after_undone(m: Machine, *, at: int) -> Machine:
+    """Takes back the wakeAfter logged at `at`, whose operation never started, so it doesn't count
+    toward the 10-minute limit."""
+    return replace(m, wake_after_log=[t for t in m.wake_after_log if t != at])
+
+
 def waking(
-    m: Machine, *, op_id: str, now_ms: int, is_running: Callable[[str], bool], due: bool = False, blocked: BudgetExceeded | None = None
+    m: Machine,
+    *,
+    op_id: str,
+    now_ms: int,
+    is_running: Callable[[str], bool],
+    due: bool = False,
+    wake_after: bool = False,
+    blocked: BudgetExceeded | None = None,
 ) -> Machine:
     """A machine that is already starting keeps its operation while is_running says that operation
     still runs, and this wake joins it. If the operation ended without writing the machine, this
     wake replaces it. A running machine is returned unchanged, since another wake finished first.
     A due wake, from the timer, checks again under the lease that the work is still due, and raises
-    NotDue if not. It is refused with TooSoon within DUE_WAKE_GAP_MS of the last one. blocked, if
-    set, is raised in place of starting a new wake, so joining a wake or finding the machine running
-    is never blocked, and a blocked due wake doesn't count toward the gap."""
+    NotDue if not. It is refused with TooSoon within DUE_WAKE_GAP_MS of the last one. A wake_after
+    wake, from a sleep request, is refused with TooSoon within WAKE_AFTER_GAP_MS of the last one.
+    blocked, if set, is raised in place of starting a new wake, so joining a wake or finding the
+    machine running is never blocked, and a blocked wake doesn't count toward either gap."""
     m = without_dead_marks(m, now_ms=now_ms)
     if due:
         if not work_is_due(m, now_ms=now_ms):
@@ -487,11 +567,17 @@ def waking(
     if m.power == "starting" and m.start_op_id is not None:
         if is_running(m.start_op_id):
             return m
+        if wake_after and m.wake_after_log and now_ms - m.wake_after_log[0] < WAKE_AFTER_GAP_MS:
+            raise TooSoon(f"wakeAfter woke machine {m.id} less than 10 minutes ago")
         if blocked:
             raise blocked
-        return replace(m, error=None, start_op_id=op_id)
+        extra = {"wake_after_log": [now_ms, *m.wake_after_log][:2]} if wake_after else {}
+        return replace(m, error=None, start_op_id=op_id, **extra)
     if m.power != "stopped":
         raise Busy(f"machine {m.id} is {m.power}")
+    if wake_after and m.wake_after_log and now_ms - m.wake_after_log[0] < WAKE_AFTER_GAP_MS:
+        raise TooSoon(f"wakeAfter woke machine {m.id} less than 10 minutes ago")
     if blocked:
         raise blocked
-    return replace(m, power="starting", error=None, start_op_id=op_id)
+    extra = {"wake_after_log": [now_ms, *m.wake_after_log][:2]} if wake_after else {}
+    return replace(m, power="starting", error=None, start_op_id=op_id, **extra)

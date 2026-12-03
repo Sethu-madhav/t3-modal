@@ -320,3 +320,78 @@ def test_a_git_config_that_fails_logs_one_line_for_each_key_and_the_boot_goes_on
         f"git config --system user.name exited with {code}",
         f"git config --system user.email exited with {code}",
     ]
+
+
+def run_clean_boot_state(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Runs init.sh's clean_boot_state against temporary state, logs and docker.pid paths."""
+    src = INIT_SH.read_text()
+    log_max = re.search(r"^LOG_MAX_BYTES=.*$", src, re.M).group(0)
+    clean_fn = re.search(r"^clean_boot_state\(\) \{\n.*?^\}$", src, re.M | re.S).group(0)
+    state = tmp_path / "state"
+    logs = tmp_path / "logs"
+    docker_pid = tmp_path / "docker.pid"
+    state.mkdir(exist_ok=True)
+    logs.mkdir(exist_ok=True)
+    script = f"set -u\nSTATE={state}\nLOGS={logs}\nDOCKER_PID={docker_pid}\n{log_max}\n{clean_fn}\nclean_boot_state\n"
+    subprocess.run([DASH, "-c", script], check=True)
+    return state, logs, docker_pid
+
+
+def test_boot_cleanup_removes_stale_hold_pid_and_docker_pid_files(tmp_path):
+    state = tmp_path / "state"
+    logs = tmp_path / "logs"
+    state.mkdir()
+    logs.mkdir()
+    for name in ("t3.hold", "t3.pid", "daemon.pid", "t3.pid.tmp"):
+        (state / name).write_text("123\n")
+    (state / "config.json").write_text('{"t3Token":"keep"}\n')
+    docker_pid = tmp_path / "docker.pid"
+    docker_pid.write_text("999\n")
+
+    run_clean_boot_state(tmp_path)
+
+    assert not (state / "t3.hold").exists()
+    assert not (state / "t3.pid").exists()
+    assert not (state / "daemon.pid").exists()
+    assert not (state / "t3.pid.tmp").exists()
+    assert not docker_pid.exists()
+    assert (state / "config.json").read_text() == '{"t3Token":"keep"}\n'
+
+
+def test_boot_cleanup_succeeds_when_state_and_logs_directories_are_empty(tmp_path):
+    state, logs, docker_pid = run_clean_boot_state(tmp_path)
+
+    assert list(state.iterdir()) == []
+    assert list(logs.iterdir()) == []
+    assert not docker_pid.exists()
+
+
+def test_boot_cleanup_trims_logs_over_1_mib_and_keeps_smaller_logs_intact(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    one_mib = 1024 * 1024
+    big = b"A" * 500 + b"B" * one_mib
+    exact = b"C" * one_mib
+    small = b"small log\n"
+    (logs / "t3.log").write_bytes(big)
+    (logs / "daemon.log").write_bytes(exact)
+    (logs / "supervisor.log").write_bytes(small)
+
+    run_clean_boot_state(tmp_path)
+
+    assert (logs / "t3.log").read_bytes() == b"B" * one_mib
+    assert (logs / "daemon.log").read_bytes() == exact
+    assert (logs / "supervisor.log").read_bytes() == small
+    assert not list(logs.glob("*.tmp"))
+
+
+def test_supervise_writes_pid_files_atomically_through_a_temp_file_and_rename():
+    src = INIT_SH.read_text()
+    supervise = re.search(r"^supervise\(\) \{\n.*?^\}$", src, re.M | re.S).group(0)
+
+    assert '>"$STATE/$name.pid.tmp"' in supervise
+    assert 'mv -f "$STATE/$name.pid.tmp" "$STATE/$name.pid"' in supervise
+    assert 'echo "$pid" >"$STATE/$name.pid"' not in supervise
+    assert "\nclean_boot_state\n" in src
+    assert "DOCKER_PID=/var/run/docker.pid" in src
+    assert "LOG_MAX_BYTES=1048576" in src

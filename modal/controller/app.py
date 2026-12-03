@@ -29,7 +29,7 @@ SNAPSHOT_TIMEOUT_S = 600
 # CONTROLLER_REVISION: bump it by 1 on every change to what the controller deploys, so setup
 # redeploys (§6.1). That covers modal/controller, modal/sandbox/daemon.mjs, modal/sandbox/init.sh
 # and the machine image's build, because the image copies modal/sandbox in at deploy.
-REVISION = "20"
+REVISION = "21"
 CLAUDE_CODE_VERSION = "2.1.329"  # pinned per release (§7.1)
 NODE_VERSION = "22.23.5"  # pinned per release (§7.1), as NodeSource's nodejs package NODE_VERSION-1nodesource1
 STATE_ROOT = "/state"
@@ -309,7 +309,7 @@ def run_op(op_id: str) -> None:
         clock_ms=now_ms,
         hmac_key=os.environ["HMAC_KEY"],
         controller_url=api.get_web_url().rstrip("/"),
-    ).perform(op_id)
+    ).perform(op_id, start=lambda next_op_id: run_op.spawn(next_op_id))
 
 
 @app.function(

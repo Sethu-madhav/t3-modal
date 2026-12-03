@@ -8,7 +8,7 @@ import traceback
 from collections.abc import Callable, MutableMapping
 from typing import Any, Protocol
 
-from .machines import WOULD_BOOT, BudgetExceeded, Busy, Endpoint, IllegalTransition, Image, Machine, NotDue, StaleSandbox, TooSoon, can_restore, can_sleep_in_memory, check_connectable, check_idle, checkpoint_failed, checkpointed, checkpointing, disk_saved, due_wake_undone, end_failed, ending, heartbeat, memory_sleep_failed, memory_slept, new_machine, reconnected, restore_failed, sleep_failed, slept, start_failed, started, stopping, terminated, waking, without_dead_marks, work_is_due
+from .machines import WOULD_BOOT, BudgetExceeded, Busy, Endpoint, IllegalTransition, Image, LastSleep, Machine, NotDue, StaleSandbox, TooSoon, can_restore, can_sleep_in_memory, check_connectable, check_idle, checkpoint_failed, checkpointed, checkpointing, disk_saved, due_wake_undone, end_failed, ending, heartbeat, memory_sleep_failed, memory_slept, new_machine, reconnected, restore_failed, sleep_failed, slept, start_failed, started, stopping, terminated, wake_after_undone, waking, without_dead_marks, work_is_due
 from .signing import machine_secret
 from .sizes import Resources, resources
 from .store import StateStore, is_machine_id
@@ -279,15 +279,23 @@ class Controller:
         return m.id, op_id
 
     def begin_wake(
-        self, machine_id: str, *, due: bool = False, force: bool = False, budget_block: Callable[[], BudgetExceeded | None] | None = None
+        self,
+        machine_id: str,
+        *,
+        due: bool = False,
+        wake_after: bool = False,
+        force: bool = False,
+        budget_block: Callable[[], BudgetExceeded | None] | None = None,
     ) -> tuple[Machine, bool] | None:
         """Marks a stopped machine starting and records an operation to wake it. Returns the machine
         and whether this call started its operation, or None if the machine doesn't exist. A machine
         that is already starting names its create's or wake's operation in start_op_id, which the
         caller joins. A machine that is running has no operation. due marks a wake by the timer for
-        due work, which raises TooSoon within 15 minutes of the last one. A new wake raises
-        BudgetExceeded once the month's spending reaches the budget, unless force is set. budget_block
-        gives that refusal, or None, and the timer passes one that reads spending once per run."""
+        due work, which raises TooSoon within 15 minutes of the last one. wake_after marks a wake
+        triggered by a sleep request, which raises TooSoon within 10 minutes of the last one. A new
+        wake raises BudgetExceeded once the month's spending reaches the budget, unless force is
+        set. budget_block gives that refusal, or None, and the timer passes one that reads spending
+        once per run."""
         now_ms = self.clock_ms()
         if budget_block is None:
             budget_block = lambda: self._budget_block(now_ms=now_ms)  # noqa: E731
@@ -297,7 +305,12 @@ class Controller:
         self.ops[op_id] = {"id": op_id, "kind": "wake", "machineId": machine_id, "status": "running", "error": None, "startedAt": now_ms}
 
         def wake(blocked: BudgetExceeded | None) -> Machine | None:
-            return self.store.update(machine_id, lambda m: waking(m, op_id=op_id, now_ms=now_ms, is_running=self._op_is_running, due=due, blocked=blocked))
+            return self.store.update(
+                machine_id,
+                lambda m: waking(
+                    m, op_id=op_id, now_ms=now_ms, is_running=self._op_is_running, due=due, wake_after=wake_after, blocked=blocked
+                ),
+            )
 
         try:
             try:
@@ -554,18 +567,77 @@ class Controller:
             self.store.update(machine_id, lambda current: due_wake_undone(current, at=logged_at))
             raise
 
-    def begin_sleep(self, machine_id: str, *, sandbox_id: str, mode: str = "disk") -> str | None:
-        """Marks the machine stopping and records an operation to sleep it, in mode "disk" or
-        "memory". None if the machine doesn't exist. Raises StaleSandbox unless sandbox_id is its
-        current sandbox."""
+    def begin_sleep_op(
+        self,
+        machine_id: str,
+        *,
+        sandbox_id: str,
+        mode: str = "disk",
+        sequence: int | None = None,
+        acked: bool = False,
+        wake_after: bool = False,
+    ) -> tuple[str, bool] | None:
+        """Marks the machine stopping and records an operation to sleep it, returning (op_id, True).
+        If the machine is already stopping for the same sandbox and non-null sequence with a running
+        sleep operation, joins that operation and returns (existing_op_id, False). None if the
+        machine doesn't exist. Raises StaleSandbox unless sandbox_id is its current sandbox."""
         now_ms = self.clock_ms()
-        if self.store.update(machine_id, lambda m: stopping(m, sandbox_id=sandbox_id, now_ms=now_ms)) is None:
-            return None
         op_id = self.new_id("op")
         self.ops[op_id] = {
-            "id": op_id, "kind": "sleep", "machineId": machine_id, "status": "running", "error": None, "startedAt": now_ms, "requestedMode": mode,
+            "id": op_id,
+            "kind": "sleep",
+            "machineId": machine_id,
+            "status": "running",
+            "error": None,
+            "startedAt": now_ms,
+            "requestedMode": mode,
+            "sequence": sequence,
+            "acked": acked,
+            "wakeAfter": wake_after,
         }
-        return op_id
+        try:
+            m = self.store.update(
+                machine_id,
+                lambda current: stopping(
+                    current,
+                    sandbox_id=sandbox_id,
+                    now_ms=now_ms,
+                    op_id=op_id,
+                    sequence=sequence,
+                    is_running=self._op_is_running,
+                ),
+            )
+        except BaseException:
+            self.ops.pop(op_id, None)
+            raise
+        if m is None:
+            self.ops.pop(op_id, None)
+            return None
+        if m.sleep_op_id != op_id:
+            self.ops.pop(op_id, None)
+            assert m.sleep_op_id is not None
+            return m.sleep_op_id, False
+        return op_id, True
+
+    def begin_sleep(
+        self,
+        machine_id: str,
+        *,
+        sandbox_id: str,
+        mode: str = "disk",
+        sequence: int | None = None,
+        acked: bool = False,
+        wake_after: bool = False,
+    ) -> str | None:
+        begun = self.begin_sleep_op(
+            machine_id,
+            sandbox_id=sandbox_id,
+            mode=mode,
+            sequence=sequence,
+            acked=acked,
+            wake_after=wake_after,
+        )
+        return None if begun is None else begun[0]
 
     def begin_checkpoint(self, machine_id: str) -> str | None:
         """Marks the machine checkpointing and records an operation to save its disk. None if the
@@ -577,16 +649,53 @@ class Controller:
         self.ops[op_id] = {"id": op_id, "kind": "checkpoint", "machineId": machine_id, "status": "running", "error": None, "startedAt": now_ms}
         return op_id
 
-    def perform(self, op_id: str) -> None:
+    def perform(self, op_id: str, *, start: Callable[[str], None] | None = None) -> None:
         kind = self.ops[op_id]["kind"]
         if kind == "sleep":
-            self._sleep(op_id)
+            self._sleep(op_id, start=start or self.perform)
         elif kind == "checkpoint":
             self._checkpoint(op_id)
         else:
             self._start(op_id)
 
-    def _sleep(self, op_id: str) -> None:
+    def _last_sleep(self, op: dict[str, Any]) -> LastSleep | None:
+        seq = op.get("sequence")
+        return None if seq is None else LastSleep(sequence=seq, acked=bool(op.get("acked", False)))
+
+    def _wake_after(self, machine_id: str, *, start: Callable[[str], None]) -> dict[str, Any]:
+        """Starts a wake after a sleep with wakeAfter set, obeying the 10-minute rate limit and the
+        monthly budget (§6.5, §15.2). Never fails the sleep itself."""
+        try:
+            begun = self.begin_wake(machine_id, wake_after=True)
+        except TooSoon as e:
+            print(f"wakeAfter for machine {machine_id} refused: {e}", flush=True)
+            return {"wakeOpId": None, "wakeSkipped": "too_soon"}
+        except BudgetExceeded as e:
+            print(f"wakeAfter for machine {machine_id} refused: {e}", flush=True)
+            return {"wakeOpId": None, "wakeSkipped": "budget_exceeded"}
+        except Exception:
+            traceback.print_exc()
+            return {"wakeOpId": None, "wakeSkipped": "wake_failed"}
+        if begun is None:
+            return {"wakeOpId": None, "wakeSkipped": "not_found"}
+        woken, started_new = begun
+        if not started_new:
+            return {"wakeOpId": woken.start_op_id}
+        wake_op_id, logged_at = woken.start_op_id, woken.wake_after_log[0]
+        assert wake_op_id is not None
+        try:
+            start(wake_op_id)
+        except Exception as e:
+            traceback.print_exc()
+            self.fail(wake_op_id, f"{type(e).__name__}: {e}")
+            try:
+                self.store.update(machine_id, lambda current: wake_after_undone(current, at=logged_at))
+            except Exception:
+                traceback.print_exc()
+            return {"wakeOpId": None, "wakeSkipped": "start_failed"}
+        return {"wakeOpId": wake_op_id}
+
+    def _sleep(self, op_id: str, *, start: Callable[[str], None]) -> None:
         """Saves the disk, records the image, then ends the sandbox (§9.3)."""
         op = self.ops[op_id]
         m = self.store.get(op["machineId"])
@@ -599,7 +708,7 @@ class Controller:
             return
         if m.disk_saved:
             # An earlier run of this memory sleep already recorded the disk image.
-            self._sleep_in_memory(op_id, m)
+            self._sleep_in_memory(op_id, m, start=start)
             return
         try:
             image = Image(self.cloud.snapshot(m.sandbox_id), "sleep", self.clock_ms())
@@ -608,6 +717,7 @@ class Controller:
             self._fail_sleep(op_id, f"{type(e).__name__}: {e}")
             return
         memory = op.get("requestedMode") == "memory"
+        last_sleep = self._last_sleep(op)
         before: Machine | None = None
 
         def sleep(current: Machine) -> Machine:
@@ -617,7 +727,7 @@ class Controller:
                 raise TakenOver(op_id)
             if memory and can_sleep_in_memory(current, now_ms=image.taken_at):
                 return disk_saved(current, image=image)
-            return slept(current, image=image, now_ms=image.taken_at)
+            return slept(current, image=image, now_ms=image.taken_at, last_sleep=last_sleep)
 
         try:
             after = self.store.update(m.id, sleep)
@@ -644,27 +754,43 @@ class Controller:
             if old not in after.images:
                 self._delete_image(old.id)
         if after.power == "stopping":
-            self._sleep_in_memory(op_id, after)
+            self._sleep_in_memory(op_id, after, start=start)
             return
         # The machine is stopped and names no sandbox, so if this fails, Cleanup ends it (§6.4).
-        self._end_unless_current(m.sandbox_id, None)
-        self._end_op(op_id, "done", mode="disk")
+        ended = self._end_unless_current(m.sandbox_id, None)
+        extra: dict[str, Any] = {}
+        if op.get("wakeAfter"):
+            extra = self._wake_after(m.id, start=start) if ended else {"wakeOpId": None, "wakeSkipped": "terminate_failed"}
+        self._end_op(op_id, "done", mode="disk", **extra)
 
-    def _sleep_in_memory(self, op_id: str, m: Machine) -> None:
+    def _sleep_in_memory(self, op_id: str, m: Machine, *, start: Callable[[str], None]) -> None:
         """Takes the memory snapshot, which ends the sandbox, once the disk image is recorded (§4.4).
         If it fails, the sleep ends as a disk sleep, so the next wake is a fresh boot."""
         assert m.sandbox_id is not None
+        op = self.ops[op_id]
+        last_sleep = self._last_sleep(op)
         try:
             snapshot_id = self.cloud.memory_snapshot(m.sandbox_id)
         except Exception:
             traceback.print_exc()
-            if self._end_memory_sleep(op_id, m, lambda current: memory_sleep_failed(current, now_ms=self.clock_ms()), mode="disk"):
+            if self._commit_memory_sleep(op_id, m, lambda current: memory_sleep_failed(current, now_ms=self.clock_ms(), last_sleep=last_sleep)):
                 # The machine is stopped and names no sandbox, so if this fails, Cleanup ends it (§6.4).
-                self._end_unless_current(m.sandbox_id, self._read_or_none(m.id))
+                ended = self._end_unless_current(m.sandbox_id, self._read_or_none(m.id))
+                extra: dict[str, Any] = {}
+                if op.get("wakeAfter"):
+                    extra = self._wake_after(m.id, start=start) if ended else {"wakeOpId": None, "wakeSkipped": "terminate_failed"}
+                self._end_op(op_id, "done", mode="disk", **extra)
             return
-        self._end_memory_sleep(op_id, m, lambda current: memory_slept(current, snapshot_id=snapshot_id, now_ms=self.clock_ms()), mode="memory", memorySnapshotId=snapshot_id)
+        if self._commit_memory_sleep(
+            op_id,
+            m,
+            lambda current: memory_slept(current, snapshot_id=snapshot_id, now_ms=self.clock_ms(), last_sleep=last_sleep),
+            memorySnapshotId=snapshot_id,
+        ):
+            extra = self._wake_after(m.id, start=start) if op.get("wakeAfter") else {}
+            self._end_op(op_id, "done", mode="memory", **extra)
 
-    def _end_memory_sleep(self, op_id: str, m: Machine, change: Callable[[Machine], Machine], *, mode: str, **result: Any) -> bool:
+    def _commit_memory_sleep(self, op_id: str, m: Machine, change: Callable[[Machine], Machine], **result: Any) -> bool:
         op = self.ops[op_id]
 
         def finish(current: Machine) -> Machine:
@@ -685,7 +811,6 @@ class Controller:
             traceback.print_exc()
             self._end_op(op_id, "failed", error=f"{type(e).__name__}: {e}", **result)
             return False
-        self._end_op(op_id, "done", mode=mode)
         return True
 
     def _checkpoint(self, op_id: str) -> None:
@@ -884,9 +1009,24 @@ class Controller:
 
     def _report_sleep_end(self, op_id: str, m: Machine | None) -> None:
         """Ends a sleep operation whose machine has already left stopping. It is done if the machine is
-        stopped, and failed otherwise."""
+        stopped, or if a wakeAfter sleep already moved it to starting or running with this sequence,
+        and failed otherwise."""
+        op = self.ops[op_id]
         if m is not None and m.power == "stopped":
             self._end_op(op_id, "done", mode="memory" if m.memory_snapshot_id is not None else "disk")
+        elif (
+            m is not None
+            and op.get("wakeAfter")
+            and op.get("sequence") is not None
+            and m.last_sleep is not None
+            and m.last_sleep.sequence == op["sequence"]
+            and m.power in ("starting", "running")
+        ):
+            was_memory = op.get("requestedMode") == "memory" and (
+                m.memory_snapshot_id is not None or m.memory_chain_started_at is not None
+            )
+            extra = {"wakeOpId": m.start_op_id} if m.power == "starting" and m.start_op_id is not None else {}
+            self._end_op(op_id, "done", mode="memory" if was_memory else "disk", **extra)
         else:
             self._end_op(op_id, "failed", error=f"machine is {m.power}" if m else "machine no longer exists")
 
@@ -900,14 +1040,16 @@ class Controller:
             error = (m.error if m else None) or (f"machine is {m.power}" if m else "machine no longer exists")
             self._end_op(op_id, "failed", error=error)
 
-    def _end_unless_current(self, sandbox_id: str | None, m: Machine | None) -> None:
-        """Ends a sandbox this run started, unless machine m runs on it."""
+    def _end_unless_current(self, sandbox_id: str | None, m: Machine | None) -> bool:
+        """Ends a sandbox this run started, unless machine m runs on it. False if terminate raised."""
         if sandbox_id is None or (m is not None and m.sandbox_id == sandbox_id):
-            return
+            return True
         try:
             self.cloud.terminate(sandbox_id)
+            return True
         except Exception:
             traceback.print_exc()
+            return False
 
     def fail(self, op_id: str, error: str, *, sandbox_id: str | None = None) -> None:
         kind = self.ops[op_id]["kind"]

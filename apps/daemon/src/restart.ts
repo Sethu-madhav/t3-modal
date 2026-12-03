@@ -77,7 +77,7 @@ export function createRestarter(opts: RestarterOptions) {
   }
 
   /** Stops every T3 the loop records, until the PID file has stayed gone for settleMs. */
-  async function stop(): Promise<void> {
+  async function stop(abortSignal?: AbortSignal): Promise<void> {
     const termAt = new Map<number, number>();
     const killed = new Set<number>();
     let lastNew = performance.now();
@@ -103,7 +103,12 @@ export function createRestarter(opts: RestarterOptions) {
         }
         if (now - lastNew >= opts.killAfterMs + opts.giveUpMs) throw new Error(`T3 did not stop within ${(opts.killAfterMs + opts.giveUpMs) / 1000} s`);
       }
-      await sleep(opts.pollMs);
+      try {
+        await sleep(opts.pollMs, undefined, abortSignal ? { signal: abortSignal } : undefined);
+      } catch (e) {
+        if (abortSignal?.aborted) throw new Error("stop aborted");
+        throw e;
+      }
     }
   }
 
@@ -116,6 +121,37 @@ export function createRestarter(opts: RestarterOptions) {
       if (performance.now() - begun >= opts.startTimeoutMs) throw new Error(`T3 didn't start again within ${opts.startTimeoutMs / 1000} s`);
       await sleep(opts.pollMs);
     }
+  }
+
+  function enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = restarting.then(fn);
+    restarting = run.catch(() => {});
+    return run;
+  }
+
+  /** Creates t3.hold, stops every T3 PID, and leaves t3.hold in place. Removes t3.hold on failure or abort. */
+  function stopAndHold(abortSignal?: AbortSignal): Promise<void> {
+    return enqueue(async () => {
+      if (abortSignal?.aborted) throw new Error("stop aborted");
+      mkdirSync(opts.stateDir, { recursive: true });
+      writeFileSync(holdPath, "");
+      try {
+        await stop(abortSignal);
+      } catch (e) {
+        rmSync(holdPath, { force: true });
+        throw e;
+      }
+    });
+  }
+
+  /** Removes t3.hold and waits for init.sh to start T3 again, returning its new PID. */
+  function releaseAndStart(): Promise<number> {
+    return enqueue(async () => {
+      rmSync(holdPath, { force: true });
+      const pid = await started();
+      opts.log(`restarted T3, now pid ${pid}`);
+      return pid;
+    });
   }
 
   async function restartOnce(): Promise<number> {
@@ -133,10 +169,8 @@ export function createRestarter(opts: RestarterOptions) {
 
   /** Restarts T3 and returns its new PID. Restarts run one at a time. */
   function restart(): Promise<number> {
-    const run = restarting.then(restartOnce);
-    restarting = run.catch(() => {});
-    return run;
+    return enqueue(restartOnce);
   }
 
-  return { restart };
+  return { restart, stopAndHold, releaseAndStart };
 }

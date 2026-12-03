@@ -1,5 +1,5 @@
 // apps/daemon/src/main.ts
-import { readFileSync as readFileSync5 } from "node:fs";
+import { readFileSync as readFileSync6 } from "node:fs";
 import { availableParallelism, homedir } from "node:os";
 import { join as join3 } from "node:path";
 
@@ -198,6 +198,7 @@ function failures(log) {
 }
 function createIdle(opts) {
   let lastActivityAt = opts.monotonic();
+  let useSeq = 0;
   let working = { threads: 0, subagents: 0, waiting: 0 };
   const agentsWorking = () => working.threads + working.subagents > 0;
   let unknownSince = null;
@@ -205,6 +206,7 @@ function createIdle(opts) {
   const unknownBusy = (mono) => unknownSince !== null && mono - unknownSince < UNKNOWN_BUSY_MS;
   let lastUsedAt = opts.monotonic();
   function hold() {
+    useSeq++;
     lastActivityAt = opts.monotonic();
   }
   function touch() {
@@ -447,7 +449,15 @@ function createIdle(opts) {
       workDue: due
     };
   }
-  return { tick, status, activity, keepAwake, schedule, restored };
+  function idleMs() {
+    wallClock();
+    return opts.monotonic() - lastActivityAt;
+  }
+  function activitySeq() {
+    wallClock();
+    return useSeq;
+  }
+  return { tick, status, activity, keepAwake, schedule, restored, idleMs, activitySeq, resetIdle: hold };
 }
 
 // apps/daemon/src/provision.ts
@@ -741,7 +751,7 @@ function createRestarter(opts) {
       throw e;
     }
   }
-  async function stop() {
+  async function stop(abortSignal) {
     const termAt = new Map;
     const killed = new Set;
     let lastNew = performance.now();
@@ -769,7 +779,13 @@ function createRestarter(opts) {
         if (now - lastNew >= opts.killAfterMs + opts.giveUpMs)
           throw new Error(`T3 did not stop within ${(opts.killAfterMs + opts.giveUpMs) / 1000} s`);
       }
-      await sleep(opts.pollMs);
+      try {
+        await sleep(opts.pollMs, undefined, abortSignal ? { signal: abortSignal } : undefined);
+      } catch (e) {
+        if (abortSignal?.aborted)
+          throw new Error("stop aborted");
+        throw e;
+      }
     }
   }
   async function started() {
@@ -782,6 +798,33 @@ function createRestarter(opts) {
         throw new Error(`T3 didn't start again within ${opts.startTimeoutMs / 1000} s`);
       await sleep(opts.pollMs);
     }
+  }
+  function enqueue(fn) {
+    const run = restarting.then(fn);
+    restarting = run.catch(() => {});
+    return run;
+  }
+  function stopAndHold(abortSignal) {
+    return enqueue(async () => {
+      if (abortSignal?.aborted)
+        throw new Error("stop aborted");
+      mkdirSync3(opts.stateDir, { recursive: true });
+      writeFileSync4(holdPath, "");
+      try {
+        await stop(abortSignal);
+      } catch (e) {
+        rmSync3(holdPath, { force: true });
+        throw e;
+      }
+    });
+  }
+  function releaseAndStart() {
+    return enqueue(async () => {
+      rmSync3(holdPath, { force: true });
+      const pid = await started();
+      opts.log(`restarted T3, now pid ${pid}`);
+      return pid;
+    });
   }
   async function restartOnce() {
     mkdirSync3(opts.stateDir, { recursive: true });
@@ -796,11 +839,9 @@ function createRestarter(opts) {
     return pid;
   }
   function restart() {
-    const run = restarting.then(restartOnce);
-    restarting = run.catch(() => {});
-    return run;
+    return enqueue(restartOnce);
   }
-  return { restart };
+  return { restart, stopAndHold, releaseAndStart };
 }
 
 // apps/daemon/src/server.ts
@@ -812,13 +853,22 @@ var LOCKOUT_MS = 5 * 60000;
 var MAX_BODY_BYTES = 64 * 1024;
 var T3_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$/;
 var MAX_KEEP_AWAKE_MINUTES = 24 * 60;
+var PASSIVE_SLEEPER = {
+  status: () => ({ phase: "active", drain: null }),
+  drain: () => ({ ok: false, error: "busy" }),
+  sleepAck: () => ({ ok: false, error: "stale_sequence" }),
+  notifyUse: () => {},
+  beginMaintenance: () => () => {},
+  restored: () => {}
+};
 function createDaemon(opts) {
   if (!opts.secret)
     throw new Error("createDaemon needs a machine secret");
+  const sleeper = opts.sleeper ?? PASSIVE_SLEEPER;
   const expected = digest(`Bearer ${opts.secret}`);
   let failures = [];
   let lockedUntil = 0;
-  const provisionRoute = provisionHandler(opts);
+  const provisionRoute = provisionHandler(opts, sleeper);
   return createServer((req, res) => {
     const now = opts.clock();
     if (now < lockedUntil) {
@@ -838,7 +888,7 @@ function createDaemon(opts) {
     const status = () => ({
       machineId: opts.machineId,
       sandboxId: opts.sandboxId,
-      phase: "active",
+      ...sleeper.status(),
       startedAt: opts.startedAt,
       ...opts.idle.status(),
       provisioned: opts.provisioner.provisioned()
@@ -847,6 +897,7 @@ function createDaemon(opts) {
       return send(res, 200, status());
     if (req.method === "POST" && path === "/activity") {
       opts.idle.activity();
+      sleeper.notifyUse();
       return send(res, 200, status());
     }
     if (req.method === "POST" && path === "/keep-awake") {
@@ -858,19 +909,47 @@ function createDaemon(opts) {
         if (!valid)
           return send(res, 400, { error: "invalid_minutes" });
         opts.idle.keepAwake(minutes);
+        if (minutes !== 0)
+          sleeper.notifyUse();
+        send(res, 200, status());
+      });
+    }
+    if (req.method === "POST" && path === "/drain") {
+      return void readJson(req).then((body) => {
+        if (body === undefined)
+          return send(res, 400, { error: "bad_request" }, { connection: "close" });
+        const request = drainRequest(body);
+        if (request === null)
+          return send(res, 400, { error: "invalid_drain" });
+        const result = sleeper.drain(request);
+        if (!result.ok)
+          return send(res, 409, { error: result.error });
+        send(res, 200, status());
+      });
+    }
+    if (req.method === "POST" && path === "/sleep-ack") {
+      return void readJson(req).then((body) => {
+        if (body === undefined)
+          return send(res, 400, { error: "bad_request" }, { connection: "close" });
+        const sequence = sleepAckSequence(body);
+        if (sequence === null)
+          return send(res, 400, { error: "invalid_sequence" });
+        const result = sleeper.sleepAck(sequence);
+        if (!result.ok)
+          return send(res, 409, { error: result.error });
         send(res, 200, status());
       });
     }
     if (req.method === "POST" && path === "/provision")
       return provisionRoute.provision(req, res);
     if (req.method === "POST" && path === "/restored")
-      return void restored(req, res, opts, status);
+      return void restored(req, res, opts, sleeper, status);
     if (req.method === "POST" && path === "/restart-t3")
       return provisionRoute.restartT3(res);
     return send(res, 404, { error: "not_found" });
   });
 }
-async function restored(req, res, opts, status) {
+async function restored(req, res, opts, sleeper, status) {
   const body = await readJson(req);
   if (body === undefined)
     return send(res, 400, { error: "bad_request" }, { connection: "close" });
@@ -890,6 +969,7 @@ async function restored(req, res, opts, status) {
   opts.sandboxId = sandboxId;
   opts.startedAt = startedAt;
   opts.idle.restored?.(startedAt);
+  sleeper.restored(sandboxId);
   let notified = false;
   const notify = () => {
     if (notified)
@@ -901,7 +981,7 @@ async function restored(req, res, opts, status) {
   res.once("close", notify);
   send(res, 200, status());
 }
-function provisionHandler(opts) {
+function provisionHandler(opts, sleeper) {
   let provisioning = Promise.resolve();
   let restarting = false;
   let exited = false;
@@ -917,6 +997,10 @@ function provisionHandler(opts) {
     const request = provisionRequest(body);
     if (request === null)
       return send(res, 400, { error: "invalid_provision" });
+    const release = sleeper.beginMaintenance();
+    if (release === null)
+      return send(res, 409, { error: "busy" });
+    opts.idle.activity();
     const run = provisioning.then(() => {
       if (restarting)
         return null;
@@ -925,6 +1009,9 @@ function provisionHandler(opts) {
           restarting = true;
         return result;
       });
+    }).finally(() => {
+      if (!restarting)
+        release();
     });
     provisioning = run.catch(() => {});
     run.then((result) => {
@@ -950,7 +1037,11 @@ function provisionHandler(opts) {
     });
   });
   const restartT3 = (res) => {
-    const run = provisioning.then(() => restarting ? null : opts.restartT3());
+    const release = sleeper.beginMaintenance();
+    if (release === null)
+      return send(res, 409, { error: "busy" });
+    opts.idle.activity();
+    const run = provisioning.then(() => restarting ? null : opts.restartT3()).finally(release);
     provisioning = run.catch(() => {});
     run.then((pid) => {
       if (pid === null)
@@ -963,6 +1054,22 @@ function provisionHandler(opts) {
     });
   };
   return { provision, restartT3 };
+}
+function drainRequest(body) {
+  if (body === null)
+    return { wakeAfter: false };
+  if (typeof body !== "object" || Array.isArray(body))
+    return null;
+  const { wakeAfter = false, mode = "disk" } = body;
+  if (typeof wakeAfter !== "boolean" || mode !== "disk")
+    return null;
+  return { wakeAfter };
+}
+function sleepAckSequence(body) {
+  if (typeof body !== "object" || body === null || Array.isArray(body))
+    return null;
+  const { sequence } = body;
+  return typeof sequence === "number" && Number.isSafeInteger(sequence) && sequence > 0 ? sequence : null;
 }
 function provisionRequest(body) {
   if (typeof body !== "object" || body === null)
@@ -1008,6 +1115,466 @@ function send(res, status, body, headers = {}) {
   res.end(JSON.stringify(body));
 }
 
+// apps/daemon/src/sleep.ts
+import { execFile as execFile2 } from "node:child_process";
+import { randomBytes as randomBytes2 } from "node:crypto";
+import { existsSync as existsSync2, mkdirSync as mkdirSync4, readFileSync as readFileSync5, renameSync as renameSync3, rmSync as rmSync4, writeFileSync as writeFileSync5 } from "node:fs";
+import { dirname as dirname3 } from "node:path";
+import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
+var DEFAULT_IDLE_BEFORE_STANDBY_MS = 5 * 60000;
+var DEFAULT_STANDBY_MS = 60 * 60000;
+var DEFAULT_DRAIN_TIMEOUT_MS = 30000;
+var MAX_DRAIN_TIMEOUT_SECS = 2147483;
+var DEFAULT_OP_POLL_MS = 2000;
+var DEFAULT_OP_TIMEOUT_MS = 20 * 60000;
+var DEFAULT_STOPPING_RECOVERY_MS = 5 * 60000;
+var DEFAULT_POST_RETRY_DELAYS_MS = [2000, 4000];
+function defaultSync() {
+  return new Promise((resolve, reject) => {
+    execFile2("sync", [], { timeout: 60000 }, (error) => {
+      if (error)
+        reject(error);
+      else
+        resolve();
+    });
+  });
+}
+function defaultWalCheckpoint(dbPath, log) {
+  if (!existsSync2(dbPath))
+    return;
+  const db = new DatabaseSync2(dbPath, { timeout: 5000 });
+  try {
+    const row = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+    if (row && row.busy !== 0)
+      log(`WAL checkpoint left busy=${row.busy}`);
+  } finally {
+    db.close();
+  }
+}
+function createSleeper(opts) {
+  const syncDisk = opts.sync ?? defaultSync;
+  const checkpointWal = opts.walCheckpoint ?? ((path) => defaultWalCheckpoint(path, opts.log));
+  const opPollMs = opts.opPollMs ?? DEFAULT_OP_POLL_MS;
+  const opTimeoutMs = opts.opTimeoutMs ?? DEFAULT_OP_TIMEOUT_MS;
+  const stoppingRecoveryMs = opts.stoppingRecoveryMs ?? DEFAULT_STOPPING_RECOVERY_MS;
+  const postRetryDelaysMs = opts.postRetryDelaysMs ?? DEFAULT_POST_RETRY_DELAYS_MS;
+  let phase = "active";
+  let sandboxId = opts.sandboxId;
+  let standbySince = null;
+  let standbyActivitySeq = 0;
+  let activeDrain = null;
+  let drainActivitySeq = 0;
+  let lastSequence = 0;
+  let maintenanceDepth = 0;
+  let runId = 0;
+  let quiesceCancelled = false;
+  let cancelController = null;
+  let wakeDrain = null;
+  let inFlightIdleTick = Promise.resolve();
+  let closed = false;
+  const closeController = new AbortController;
+  function readTimers() {
+    let idleBeforeStandbyMs = opts.timers?.idleBeforeStandbyMs ?? DEFAULT_IDLE_BEFORE_STANDBY_MS;
+    let standbyMs = opts.timers?.standbyMs ?? DEFAULT_STANDBY_MS;
+    let drainTimeoutMs = opts.timers?.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
+    try {
+      const parsed = JSON.parse(readFileSync5(opts.configPath, "utf8"));
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        const cfg = parsed;
+        if (typeof cfg.idleBeforeStandbySecs === "number" && Number.isFinite(cfg.idleBeforeStandbySecs) && cfg.idleBeforeStandbySecs > 0) {
+          idleBeforeStandbyMs = cfg.idleBeforeStandbySecs * 1000;
+        }
+        if (typeof cfg.standbySecs === "number" && Number.isFinite(cfg.standbySecs) && cfg.standbySecs >= 0) {
+          standbyMs = cfg.standbySecs * 1000;
+        }
+        if (typeof cfg.drainTimeoutSecs === "number" && Number.isFinite(cfg.drainTimeoutSecs) && cfg.drainTimeoutSecs >= 0 && cfg.drainTimeoutSecs <= MAX_DRAIN_TIMEOUT_SECS) {
+          drainTimeoutMs = cfg.drainTimeoutSecs * 1000;
+        }
+      }
+    } catch {}
+    return { idleBeforeStandbyMs, standbyMs, drainTimeoutMs };
+  }
+  function nextSequence() {
+    let stored = 0;
+    try {
+      const text = readFileSync5(opts.sequencePath, "utf8").trim();
+      if (/^[1-9][0-9]*$/.test(text)) {
+        const parsed = Number(text);
+        if (Number.isSafeInteger(parsed))
+          stored = parsed;
+      }
+    } catch {}
+    const next = Math.max(stored, lastSequence) + 1;
+    lastSequence = next;
+    try {
+      mkdirSync4(dirname3(opts.sequencePath), { recursive: true });
+      const tmp = `${opts.sequencePath}.${process.pid}.tmp`;
+      rmSync4(tmp, { force: true });
+      writeFileSync5(tmp, `${next}
+`, { mode: 384 });
+      renameSync3(tmp, opts.sequencePath);
+    } catch (e) {
+      opts.log(`sleep sequence not saved: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    return next;
+  }
+  async function waitMs(ms, signal) {
+    if (ms <= 0)
+      return;
+    const signals = signal ? [closeController.signal, signal] : [closeController.signal];
+    const combined = AbortSignal.any(signals);
+    if (combined.aborted)
+      return;
+    try {
+      await delay(ms, undefined, { signal: combined });
+    } catch {}
+  }
+  async function signedFetch(method, path, payload) {
+    const body = payload === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(payload));
+    const timestamp = Math.floor(opts.clock() / 1000);
+    const nonce = randomBytes2(16).toString("hex");
+    const headers = {
+      "x-t3modal-machine": opts.machineId,
+      "x-t3modal-timestamp": String(timestamp),
+      "x-t3modal-nonce": nonce,
+      "x-t3modal-signature": sign(opts.secret, { method, path, timestamp, nonce, body })
+    };
+    if (payload !== undefined)
+      headers["content-type"] = "application/json";
+    return fetch(new URL(path, opts.controllerUrl), {
+      method,
+      body: payload === undefined ? undefined : body,
+      headers,
+      signal: AbortSignal.any([AbortSignal.timeout(30000), closeController.signal])
+    });
+  }
+  function cancelToActive(reason) {
+    if (phase === "standby") {
+      phase = "active";
+      standbySince = null;
+      opts.log(`cancelled standby: ${reason}`);
+    } else if (phase === "draining") {
+      runId++;
+      cancelController?.abort();
+      cancelController = null;
+      const wake = wakeDrain;
+      wakeDrain = null;
+      wake?.();
+      phase = "active";
+      activeDrain = null;
+      opts.log(`cancelled draining: ${reason}`);
+    } else if (phase === "quiescing") {
+      if (!quiesceCancelled) {
+        quiesceCancelled = true;
+        cancelController?.abort();
+        opts.log(`cancelling quiescing: ${reason}`);
+      }
+    }
+  }
+  function syncCancellation() {
+    if (phase === "standby") {
+      const seq = opts.idle.activitySeq();
+      if (maintenanceDepth > 0 || opts.idle.status().busy || seq !== standbyActivitySeq) {
+        cancelToActive("machine became active");
+      }
+    } else if (phase === "draining") {
+      const seq = opts.idle.activitySeq();
+      if (maintenanceDepth > 0 || opts.idle.status().busy || seq !== drainActivitySeq) {
+        cancelToActive("machine became active");
+      }
+    }
+  }
+  async function recoverToActive(myRun, resetIdle) {
+    try {
+      await opts.releaseAndStart();
+    } catch (e) {
+      opts.log(`failed to restart T3 after sleep recovery: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    if (myRun !== runId || closed)
+      return;
+    if (resetIdle)
+      opts.idle.resetIdle();
+    cancelController = null;
+    activeDrain = null;
+    quiesceCancelled = false;
+    phase = "active";
+  }
+  async function requestSleep(manifest, myRun) {
+    const path = `/machines/${opts.machineId}/sleep`;
+    const payload = {
+      sandboxId,
+      sequence: manifest.sequence,
+      acked: manifest.acked,
+      mode: manifest.mode,
+      wakeAfter: manifest.wakeAfter
+    };
+    const attempts = postRetryDelaysMs.length + 1;
+    for (let attempt = 0;attempt < attempts; attempt++) {
+      if (myRun !== runId || closed)
+        return null;
+      try {
+        const res = await signedFetch("POST", path, payload);
+        if (res.status === 202) {
+          const data = await res.json().catch(() => null);
+          if (typeof data?.opId === "string" && data.opId !== "")
+            return data.opId;
+          opts.log("controller sleep answer had no opId");
+          return null;
+        }
+        const text = (await res.text().catch(() => "")).slice(0, 200);
+        opts.log(`controller sleep answered ${res.status}: ${text}`);
+        if (res.status < 500 && res.status !== 429)
+          return null;
+      } catch (e) {
+        opts.log(`controller sleep request failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      if (attempt < postRetryDelaysMs.length) {
+        await waitMs(postRetryDelaysMs[attempt]);
+      }
+    }
+    return null;
+  }
+  async function waitForSleepOp(opId, myRun) {
+    const stoppingSince = opts.monotonic();
+    let doneSince = null;
+    const path = `/ops/${opId}`;
+    while (myRun === runId && !closed) {
+      try {
+        const res = await signedFetch("GET", path);
+        if (res.ok) {
+          const op = await res.json().catch(() => null);
+          if (op?.status === "failed") {
+            opts.log(`sleep operation ${opId} failed: ${typeof op.error === "string" ? op.error : "unknown error"}`);
+            await recoverToActive(myRun, true);
+            return;
+          }
+          if (op?.status === "done") {
+            doneSince ??= opts.monotonic();
+          }
+        } else {
+          const text = (await res.text().catch(() => "")).slice(0, 200);
+          opts.log(`sleep operation ${opId} poll answered ${res.status}: ${text}`);
+        }
+      } catch (e) {
+        if (closed)
+          return;
+        opts.log(`sleep operation poll failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      if (doneSince !== null && opts.monotonic() - doneSince >= stoppingRecoveryMs) {
+        opts.log(`sandbox still running ${stoppingRecoveryMs / 1000} s after sleep ${opId} finished, returning to active`);
+        await recoverToActive(myRun, true);
+        return;
+      }
+      if (opts.monotonic() - stoppingSince >= opTimeoutMs) {
+        opts.log(`sleep operation ${opId} timed out after ${opTimeoutMs / 1000} s, returning to active`);
+        await recoverToActive(myRun, true);
+        return;
+      }
+      await waitMs(opPollMs);
+    }
+  }
+  function startDrain(wakeAfter) {
+    const myRun = ++runId;
+    const timers = readTimers();
+    const now = opts.clock();
+    const sequence = nextSequence();
+    const ac = new AbortController;
+    cancelController = ac;
+    quiesceCancelled = false;
+    phase = "draining";
+    drainActivitySeq = opts.idle.activitySeq();
+    activeDrain = {
+      sequence,
+      mode: "disk",
+      wakeAfter,
+      startedAt: now,
+      deadlineAt: now + timers.drainTimeoutMs,
+      acked: false
+    };
+    opts.log(`draining for disk sleep sequence ${sequence}${wakeAfter ? " with wakeAfter" : ""}`);
+    runDrainAndSleep(myRun, timers.drainTimeoutMs, ac);
+  }
+  async function runDrainAndSleep(myRun, drainTimeoutMs, ac) {
+    if (drainTimeoutMs > 0) {
+      await new Promise((resolve) => {
+        let settled = false;
+        const onAbort = () => done();
+        const done = () => {
+          if (settled)
+            return;
+          settled = true;
+          clearTimeout(timer);
+          ac.signal.removeEventListener("abort", onAbort);
+          closeController.signal.removeEventListener("abort", onAbort);
+          if (wakeDrain === done)
+            wakeDrain = null;
+          resolve();
+        };
+        wakeDrain = done;
+        const timer = setTimeout(done, drainTimeoutMs);
+        ac.signal.addEventListener("abort", onAbort, { once: true });
+        closeController.signal.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+    if (myRun !== runId || closed)
+      return;
+    await inFlightIdleTick;
+    if (myRun !== runId || closed)
+      return;
+    syncCancellation();
+    if (myRun !== runId || phase !== "draining" || activeDrain === null)
+      return;
+    phase = "quiescing";
+    opts.log(`quiescing for disk sleep sequence ${activeDrain.sequence} (acked=${activeDrain.acked})`);
+    try {
+      await opts.stopAndHold(ac.signal);
+      if (quiesceCancelled || myRun !== runId || closed) {
+        await recoverToActive(myRun, false);
+        return;
+      }
+      checkpointWal(opts.dbPath);
+      if (quiesceCancelled || myRun !== runId || closed) {
+        await recoverToActive(myRun, false);
+        return;
+      }
+      await syncDisk();
+      if (quiesceCancelled || myRun !== runId || closed) {
+        await recoverToActive(myRun, false);
+        return;
+      }
+    } catch (e) {
+      if (!quiesceCancelled && !closed) {
+        opts.log(`quiescing failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      await recoverToActive(myRun, !quiesceCancelled);
+      return;
+    }
+    const manifest = { ...activeDrain };
+    phase = "stopping";
+    cancelController = null;
+    opts.log(`requesting disk sleep sequence ${manifest.sequence} from controller`);
+    const opId = await requestSleep(manifest, myRun);
+    if (myRun !== runId || closed)
+      return;
+    if (opId === null) {
+      await recoverToActive(myRun, true);
+      return;
+    }
+    await waitForSleepOp(opId, myRun);
+  }
+  const isT3Paused = () => phase === "quiescing" || phase === "stopping";
+  async function tick() {
+    if (closed || isT3Paused())
+      return;
+    const run = opts.idle.tick();
+    inFlightIdleTick = run.catch(() => {});
+    await run;
+    if (closed || isT3Paused())
+      return;
+    const idleStatus = opts.idle.status();
+    const seq = opts.idle.activitySeq();
+    const idleMs = opts.idle.idleMs();
+    const timers = readTimers();
+    if (phase === "active") {
+      if (maintenanceDepth === 0 && !idleStatus.busy && idleMs >= timers.idleBeforeStandbyMs) {
+        if (timers.standbyMs > 0) {
+          phase = "standby";
+          standbySince = opts.monotonic();
+          standbyActivitySeq = seq;
+          opts.log("entered standby");
+        } else {
+          startDrain(false);
+        }
+      }
+    } else if (phase === "standby") {
+      if (maintenanceDepth > 0 || idleStatus.busy || seq !== standbyActivitySeq) {
+        cancelToActive("machine became active");
+      } else if (opts.monotonic() - standbySince >= timers.standbyMs) {
+        standbySince = null;
+        startDrain(false);
+      }
+    } else if (phase === "draining") {
+      if (maintenanceDepth > 0 || idleStatus.busy || seq !== drainActivitySeq) {
+        cancelToActive("machine became active");
+      }
+    }
+  }
+  function drain(req = {}) {
+    const wakeAfter = req.wakeAfter === true;
+    syncCancellation();
+    if (maintenanceDepth > 0 || phase === "quiescing" || phase === "stopping") {
+      return { ok: false, error: "busy" };
+    }
+    if (phase === "draining") {
+      if (wakeAfter && activeDrain && !activeDrain.wakeAfter) {
+        activeDrain = { ...activeDrain, wakeAfter: true };
+      }
+      return { ok: true };
+    }
+    if (opts.idle.status().busy) {
+      return { ok: false, error: "busy" };
+    }
+    standbySince = null;
+    startDrain(wakeAfter);
+    return { ok: true };
+  }
+  function sleepAck(sequence) {
+    syncCancellation();
+    if (phase !== "draining" || activeDrain === null || activeDrain.sequence !== sequence) {
+      return { ok: false, error: "stale_sequence" };
+    }
+    activeDrain = { ...activeDrain, acked: true };
+    const wake = wakeDrain;
+    wakeDrain = null;
+    wake?.();
+    return { ok: true };
+  }
+  function notifyUse() {
+    cancelToActive("activity");
+  }
+  function beginMaintenance() {
+    if (phase === "quiescing" || phase === "stopping")
+      return null;
+    if (phase === "standby" || phase === "draining")
+      cancelToActive("maintenance");
+    maintenanceDepth++;
+    let released = false;
+    return () => {
+      if (released)
+        return;
+      released = true;
+      maintenanceDepth = Math.max(0, maintenanceDepth - 1);
+    };
+  }
+  function restored(newSandboxId) {
+    sandboxId = newSandboxId;
+    if (phase === "stopping") {
+      runId++;
+      cancelController?.abort();
+      cancelController = null;
+      phase = "active";
+      activeDrain = null;
+      return;
+    }
+    cancelToActive("restored");
+  }
+  function status() {
+    syncCancellation();
+    return { phase, drain: activeDrain ? { ...activeDrain } : null };
+  }
+  function close() {
+    closed = true;
+    runId++;
+    closeController.abort();
+    cancelController?.abort();
+    const wake = wakeDrain;
+    wakeDrain = null;
+    wake?.();
+  }
+  return { tick, drain, sleepAck, notifyUse, beginMaintenance, restored, status, close };
+}
+
 // apps/daemon/src/main.ts
 var PORT = 3774;
 var TICK_MS = 5000;
@@ -1022,18 +1589,20 @@ if (missing.length > 0) {
 }
 var env = Object.fromEntries(NAMES.map((name) => [name, process.env[name]]));
 var home = homedir();
-var bootId = readFileSync5("/proc/sys/kernel/random/boot_id", "utf8").trim();
+var bootId = readFileSync6("/proc/sys/kernel/random/boot_id", "utf8").trim();
 var restoredPath = join3(home, ".t3modal", "restored.json");
 var savedRestore = loadRestored(restoredPath, bootId);
 var sandboxId = savedRestore?.sandboxId ?? env.MODAL_SANDBOX_ID;
 var startedAt = savedRestore?.startedAt ?? Date.now();
+var configPath = join3(home, ".t3modal", "config.json");
+var dbPath = join3(home, ".t3", "userdata", "statev2.sqlite");
 var idle = createIdle({
   clock: Date.now,
   monotonic: () => performance.now(),
   t3Url: "http://127.0.0.1:3773",
-  configPath: join3(home, ".t3modal", "config.json"),
-  dbPath: join3(home, ".t3", "userdata", "statev2.sqlite"),
-  readProcStat: () => readFileSync5("/proc/stat", "utf8"),
+  configPath,
+  dbPath,
+  readProcStat: () => readFileSync6("/proc/stat", "utf8"),
   cpuCount: availableParallelism(),
   keepAwakePath: join3(home, ".t3modal", "keep-awake-until"),
   bootId,
@@ -1049,11 +1618,26 @@ var restarter = createRestarter({
   startTimeoutMs: START_TIMEOUT_MS,
   log
 });
+var sleeper = createSleeper({
+  controllerUrl: env.T3MODAL_CONTROLLER_URL,
+  machineId: env.T3MODAL_MACHINE_ID,
+  sandboxId,
+  secret: env.T3MODAL_MACHINE_SECRET,
+  clock: Date.now,
+  monotonic: () => performance.now(),
+  configPath,
+  sequencePath: join3(home, ".t3modal", "sleep-sequence"),
+  dbPath,
+  idle,
+  stopAndHold: restarter.stopAndHold,
+  releaseAndStart: restarter.releaseAndStart,
+  log
+});
 var provisioner = createProvisioner({
   home,
   sourceDir: "/opt/t3modal",
   t3Bin: join3(home, ".local", "bin", "t3"),
-  runningBundle: readFileSync5(process.argv[1]),
+  runningBundle: readFileSync6(process.argv[1]),
   installUrl: "https://t3.codes/install.sh",
   restartT3: restarter.restart,
   log
@@ -1068,6 +1652,7 @@ var server = createDaemon({
   clock: Date.now,
   log,
   idle,
+  sleeper,
   provisioner,
   restartT3: restarter.restart,
   restartSelf: () => {
@@ -1091,7 +1676,7 @@ var heartbeat = createHeartbeat({
 });
 heartbeat.start();
 async function loop() {
-  await idle.tick().catch((e) => log(`tick failed: ${e instanceof Error ? e.message : String(e)}`));
+  await sleeper.tick().catch((e) => log(`tick failed: ${e instanceof Error ? e.message : String(e)}`));
   setTimeout(loop, TICK_MS);
 }
 loop();

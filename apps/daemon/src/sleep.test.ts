@@ -1,0 +1,782 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingHttpHeaders } from "node:http";
+import type { AddressInfo } from "node:net";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { createRestarter } from "./restart.ts";
+import { sign } from "./signing.ts";
+import {
+  createSleeper,
+  DEFAULT_DRAIN_TIMEOUT_MS,
+  DEFAULT_IDLE_BEFORE_STANDBY_MS,
+  DEFAULT_STANDBY_MS,
+  type SleepOptions,
+} from "./sleep.ts";
+import { alive, cleanUp, fakeSupervisor, runningThread, T0, tempDir, tracker } from "./testkit.ts";
+
+const SECRET = "b3fb340d8e907cf8e3f170ae47ddae81133e3fe4de72f292a82333dfb7f25289";
+
+type SeenReq = { method: string; url: string; headers: IncomingHttpHeaders; body: Buffer };
+const closers: (() => void)[] = [];
+after(() => closers.forEach((close) => close()));
+after(cleanUp);
+
+/** Fake controller handling POST /machines/:id/sleep and GET /ops/:opId. */
+async function fakeController(opts: {
+  sleepStatuses?: number[];
+  opStatuses?: ({ status: string; error?: string; mode?: string } | number)[];
+} = {}) {
+  const seen: SeenReq[] = [];
+  const sleepReplies = [...(opts.sleepStatuses ?? [202])];
+  const opReplies = [...(opts.opStatuses ?? [{ status: "running" }])];
+  let opCount = 0;
+  let onRequest: ((req: SeenReq) => void) | null = null;
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const entry: SeenReq = { method: req.method!, url: req.url!, headers: req.headers, body: Buffer.concat(chunks) };
+      seen.push(entry);
+      onRequest?.(entry);
+      if (req.method === "POST" && req.url?.endsWith("/sleep")) {
+        const status = sleepReplies.length > 1 ? sleepReplies.shift()! : sleepReplies[0]!;
+        res.writeHead(status, { "content-type": "application/json" });
+        if (status === 202) {
+          opCount++;
+          res.end(JSON.stringify({ opId: `op_${opCount}` }));
+        } else {
+          res.end(JSON.stringify({ error: status === 409 ? "stale_sandbox" : "start_failed" }));
+        }
+        return;
+      }
+      if (req.method === "GET" && req.url?.startsWith("/ops/")) {
+        const next = opReplies.length > 1 ? opReplies.shift()! : opReplies[0]!;
+        if (typeof next === "number") {
+          res.writeHead(next, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "unavailable" }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: req.url.slice(5), machineId: "m_1", kind: "sleep", ...next }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  closers.push(() => server.close());
+  return {
+    seen,
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    setOpReplies(next: ({ status: string; error?: string; mode?: string } | number)[]) {
+      opReplies.length = 0;
+      opReplies.push(...next);
+    },
+    setSleepReplies(next: number[]) {
+      sleepReplies.length = 0;
+      sleepReplies.push(...next);
+    },
+    waitForRequest(pred: (r: SeenReq) => boolean): Promise<SeenReq> {
+      const found = seen.find(pred);
+      if (found) return Promise.resolve(found);
+      return new Promise((resolve) => {
+        const prev = onRequest;
+        onRequest = (r) => {
+          prev?.(r);
+          if (pred(r)) {
+            onRequest = prev;
+            resolve(r);
+          }
+        };
+      });
+    },
+  };
+}
+
+function waitUntil(cond: () => boolean, timeoutMs = 5_000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const start = performance.now();
+    const check = () => {
+      if (cond()) return resolve();
+      if (performance.now() - start >= timeoutMs) return reject(new Error("timed out waiting for condition"));
+      setTimeout(check, 5);
+    };
+    check();
+  });
+}
+
+async function setup(overrides: Partial<SleepOptions> & {
+  controller?: Awaited<ReturnType<typeof fakeController>>;
+  withSupervisor?: boolean;
+  ignoreTerm?: boolean;
+} = {}) {
+  const tr = await tracker();
+  const ctrl = overrides.controller ?? (await fakeController());
+  const logs: string[] = [];
+  let syncCalls = 0;
+  let stopHoldCalls = 0;
+  let releaseCalls = 0;
+  const sup = overrides.withSupervisor ? fakeSupervisor({ ignoreTerm: overrides.ignoreTerm }) : null;
+  if (sup) await sup.startedCount(1);
+  const restarter = sup
+    ? createRestarter({
+        stateDir: sup.stateDir,
+        pollMs: 10,
+        settleMs: 60,
+        killAfterMs: 300,
+        giveUpMs: 300,
+        startTimeoutMs: 2_000,
+        log: (l) => logs.push(l),
+      })
+    : null;
+  const stateDir = sup?.stateDir ?? tempDir();
+  const sequencePath = join(stateDir, "sleep-sequence");
+  const sleeper = createSleeper({
+    controllerUrl: ctrl.url,
+    machineId: "m_1",
+    sandboxId: "sb-1",
+    secret: SECRET,
+    clock: () => tr.clock.wall,
+    monotonic: () => tr.clock.mono,
+    configPath: tr.options.configPath,
+    sequencePath,
+    dbPath: tr.db.path,
+    idle: tr.idle,
+    stopAndHold: restarter
+      ? (signal) => {
+          stopHoldCalls++;
+          return restarter.stopAndHold(signal);
+        }
+      : async () => {
+          stopHoldCalls++;
+        },
+    releaseAndStart: restarter
+      ? () => {
+          releaseCalls++;
+          return restarter.releaseAndStart();
+        }
+      : async () => {
+          releaseCalls++;
+          return 4242;
+        },
+    sync: async () => {
+      syncCalls++;
+    },
+    opPollMs: 15,
+    opTimeoutMs: 500,
+    stoppingRecoveryMs: 100,
+    postRetryDelaysMs: [10, 10],
+    log: (l) => logs.push(l),
+    ...overrides,
+  });
+  closers.push(() => sleeper.close());
+  return {
+    tr,
+    ctrl,
+    sup,
+    sleeper,
+    logs,
+    sequencePath,
+    get syncCalls() {
+      return syncCalls;
+    },
+    get stopHoldCalls() {
+      return stopHoldCalls;
+    },
+    get releaseCalls() {
+      return releaseCalls;
+    },
+    async advance(ms: number) {
+      let left = ms;
+      do {
+        const step = Math.min(left, 5_000);
+        tr.clock.wall += step;
+        tr.clock.mono += step;
+        tr.cpu.total += step * 4;
+        tr.cpu.busy += step * tr.cpu.cores;
+        left -= step;
+        await sleeper.tick();
+      } while (left > 0);
+    },
+  };
+}
+
+test("an idle machine stays active before 5 idle minutes and enters standby at 5 idle minutes", async () => {
+  const s = await setup();
+  assert.equal(DEFAULT_IDLE_BEFORE_STANDBY_MS, 5 * 60_000);
+  assert.equal(DEFAULT_STANDBY_MS, 60 * 60_000);
+  assert.equal(DEFAULT_DRAIN_TIMEOUT_MS, 30_000);
+
+  await s.advance(5 * 60_000 - 1);
+  assert.equal(s.sleeper.status().phase, "active");
+  assert.equal(s.sleeper.status().drain, null);
+
+  await s.advance(1);
+  assert.equal(s.sleeper.status().phase, "standby");
+  assert.equal(s.sleeper.status().drain, null);
+});
+
+test("a machine in standby enters draining after 1 hour", async () => {
+  const s = await setup({ timers: { drainTimeoutMs: 60_000 } });
+  await s.advance(5 * 60_000);
+  assert.equal(s.sleeper.status().phase, "standby");
+
+  await s.advance(60 * 60_000 - 1);
+  assert.equal(s.sleeper.status().phase, "standby");
+
+  await s.advance(1);
+  const st = s.sleeper.status();
+  assert.equal(st.phase, "draining");
+  assert.equal(st.drain?.sequence, 1);
+  assert.equal(st.drain?.mode, "disk");
+  assert.equal(st.drain?.wakeAfter, false);
+  assert.equal(st.drain?.acked, false);
+  assert.equal(st.drain?.startedAt, s.tr.clock.wall);
+  assert.equal(st.drain?.deadlineAt, s.tr.clock.wall + 60_000);
+});
+
+test("standbySecs of 0 skips standby and moves straight from active to draining", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 60_000 } });
+
+  await s.advance(4_999);
+  assert.equal(s.sleeper.status().phase, "active");
+
+  await s.advance(1);
+  assert.equal(s.sleeper.status().phase, "draining");
+});
+
+test("config.json overrides default timers and invalid values fall back to defaults", async () => {
+  const s = await setup();
+  writeFileSync(
+    s.tr.options.configPath,
+    JSON.stringify({ t3Token: "tok", idleBeforeStandbySecs: 10, standbySecs: 20, drainTimeoutSecs: 5 }),
+  );
+
+  await s.advance(10_000);
+  assert.equal(s.sleeper.status().phase, "standby");
+  await s.advance(20_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+  assert.equal(s.sleeper.status().drain?.deadlineAt, s.tr.clock.wall + 5_000);
+
+  // Cancel back to active and write invalid values for idle and standby, valid for drain.
+  s.tr.idle.activity();
+  s.sleeper.notifyUse();
+  assert.equal(s.sleeper.status().phase, "active");
+
+  writeFileSync(
+    s.tr.options.configPath,
+    JSON.stringify({ t3Token: "tok", idleBeforeStandbySecs: 0, standbySecs: -1, drainTimeoutSecs: "nope" }),
+  );
+  await s.advance(10_000);
+  assert.equal(s.sleeper.status().phase, "active");
+  await s.advance(5 * 60_000 - 10_000);
+  assert.equal(s.sleeper.status().phase, "standby");
+});
+
+test("config.json standbySecs of 0 skips standby", async () => {
+  const s = await setup();
+  writeFileSync(s.tr.options.configPath, JSON.stringify({ t3Token: "tok", idleBeforeStandbySecs: 5, standbySecs: 0, drainTimeoutSecs: 60 }));
+
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+});
+
+test("entering draining increments and persists the sleep sequence across restarts", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 60_000 } });
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().drain?.sequence, 1);
+  assert.equal(readFileSync(s.sequencePath, "utf8").trim(), "1");
+
+  // Simulate a new daemon instance reading the same sleep-sequence file.
+  const s2 = await setup({ sequencePath: s.sequencePath, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 60_000 } });
+  await s2.advance(5_000);
+  assert.equal(s2.sleeper.status().drain?.sequence, 2);
+  assert.equal(readFileSync(s.sequencePath, "utf8").trim(), "2");
+});
+
+test("sleepAck with the active sequence marks acked true and moves immediately to quiescing and stopping", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 60_000 } });
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+
+  const ack = s.sleeper.sleepAck(1);
+  assert.deepEqual(ack, { ok: true });
+
+  const req = await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+  assert.equal(s.sleeper.status().phase, "stopping");
+  assert.equal(s.sleeper.status().drain?.acked, true);
+  assert.deepEqual(JSON.parse(req.body.toString()), {
+    sandboxId: "sb-1",
+    sequence: 1,
+    acked: true,
+    mode: "disk",
+    wakeAfter: false,
+  });
+  const ts = Number(req.headers["x-t3modal-timestamp"]);
+  const nonce = String(req.headers["x-t3modal-nonce"]);
+  assert.equal(
+    req.headers["x-t3modal-signature"],
+    sign(SECRET, { method: "POST", path: "/machines/m_1/sleep", timestamp: ts, nonce, body: req.body }),
+  );
+});
+
+test("sleepAck with a wrong sequence or when not draining returns stale_sequence", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 60_000 } });
+  assert.deepEqual(s.sleeper.sleepAck(1), { ok: false, error: "stale_sequence" });
+
+  await s.advance(5_000);
+  assert.deepEqual(s.sleeper.sleepAck(2), { ok: false, error: "stale_sequence" });
+  assert.equal(s.sleeper.status().phase, "draining");
+});
+
+test("draining continues to quiescing with acked false when drainTimeoutMs elapses", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 30 } });
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+
+  const req = await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+  assert.deepEqual(JSON.parse(req.body.toString()), {
+    sandboxId: "sb-1",
+    sequence: 1,
+    acked: false,
+    mode: "disk",
+    wakeAfter: false,
+  });
+});
+
+test("use during standby cancels standby and returns to active", async () => {
+  const causes: [string, (s: Awaited<ReturnType<typeof setup>>) => Promise<void>][] = [
+    [
+      "activity",
+      async (s) => {
+        s.tr.idle.activity();
+        s.sleeper.notifyUse();
+      },
+    ],
+    [
+      "keep-awake",
+      async (s) => {
+        s.tr.idle.keepAwake(5);
+        s.sleeper.notifyUse();
+      },
+    ],
+    [
+      "running agent",
+      async (s) => {
+        s.tr.t3.threads = [runningThread("t1")];
+        await s.advance(5_000);
+      },
+    ],
+    [
+      "person event in T3 db",
+      async (s) => {
+        s.tr.db.event("thread.visited");
+        await s.advance(5_000);
+      },
+    ],
+    [
+      "CPU load",
+      async (s) => {
+        s.tr.cpu.cores = 2;
+        await s.advance(30_000);
+      },
+    ],
+    [
+      "work due soon",
+      async (s) => {
+        s.tr.db.task("task-1", new Date(s.tr.clock.wall + 60_000).toISOString());
+        await s.advance(5_000);
+      },
+    ],
+    [
+      "resume clock jump",
+      async (s) => {
+        s.tr.clock.wall += 31_000;
+        assert.equal(s.sleeper.status().phase, "active");
+      },
+    ],
+  ];
+  for (const [name, trigger] of causes) {
+    const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 60 * 60_000 } });
+    await s.advance(5_000);
+    assert.equal(s.sleeper.status().phase, "standby", `${name}: expected standby`);
+    await trigger(s);
+    assert.equal(s.sleeper.status().phase, "active", `${name}: expected cancel to active`);
+  }
+});
+
+test("use during draining cancels the drain, clears the manifest, and rejects a late sleepAck", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 60_000 } });
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+
+  s.tr.idle.activity();
+  s.sleeper.notifyUse();
+
+  assert.equal(s.sleeper.status().phase, "active");
+  assert.equal(s.sleeper.status().drain, null);
+  assert.deepEqual(s.sleeper.sleepAck(1), { ok: false, error: "stale_sequence" });
+  assert.equal(s.stopHoldCalls, 0);
+  assert.equal(s.ctrl.seen.length, 0);
+});
+
+test("an agent starting during draining cancels the drain on the next tick", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 60_000 } });
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+
+  s.tr.t3.threads = [runningThread("t1")];
+  await s.advance(5_000);
+
+  assert.equal(s.sleeper.status().phase, "active");
+  assert.equal(s.sleeper.status().drain, null);
+  assert.equal(s.stopHoldCalls, 0);
+});
+
+test("a person event during standby cancels standby in tick without needing a status call", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 10_000, drainTimeoutMs: 60_000 } });
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "standby");
+
+  // Record a person event (keeps busy=false, only increments activitySeq) and advance past standbyMs
+  // without calling status() in between, so tick() must cancel standby instead of entering draining.
+  s.tr.db.event("thread.visited");
+  await s.advance(10_000);
+
+  assert.equal(s.sleeper.status().phase, "standby");
+  assert.equal(s.sleeper.status().drain, null);
+  assert.equal(s.stopHoldCalls, 0);
+});
+
+test("a person event during draining cancels the drain before quiescing", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 40 } });
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+
+  // Person event keeps busy=false and only bumps activitySeq; idle.tick() picks it up before drain ends.
+  s.tr.db.event("thread.visited");
+  await s.tr.idle.tick();
+  await new Promise((resolve) => setTimeout(resolve, 80));
+
+  assert.equal(s.sleeper.status().phase, "active");
+  assert.equal(s.stopHoldCalls, 0);
+  assert.equal(s.ctrl.seen.length, 0);
+});
+
+test("quiescing stops T3 under t3.hold, checkpoints the WAL with TRUNCATE, runs sync, and skips T3 polling", async () => {
+  const s = await setup({ withSupervisor: true, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
+  const [firstPid] = s.sup!.started;
+  // Write rows to T3's WAL database so a non-empty -wal file exists before quiescing.
+  for (let i = 0; i < 10; i++) s.tr.db.event("thread.message-sent");
+  const walPath = `${s.tr.db.path}-wal`;
+  assert.ok(existsSync(walPath) && statSync(walPath).size > 0, "expected non-empty WAL before quiesce");
+  // Close the fakeDatabase writer connection just as stopping T3 releases its handle.
+  s.tr.db.close();
+
+  await s.advance(5_000);
+  await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+
+  assert.equal(alive(firstPid!), false);
+  assert.equal(existsSync(s.sup!.holdPath), true);
+  assert.equal(s.syncCalls, 1);
+  assert.equal(existsSync(walPath) ? statSync(walPath).size : 0, 0, "expected WAL truncated to 0 bytes");
+  // Verify the written events are safely inside the main database file.
+  const checkDb = new DatabaseSync(s.tr.db.path, { readOnly: true });
+  const count = (checkDb.prepare("SELECT COUNT(*) AS n FROM orchestration_events").get() as { n: number }).n;
+  checkDb.close();
+  assert.equal(count, 10);
+
+  // Ticking during stopping does not poll T3 or flip agentsUnknown.
+  const seenBefore = s.tr.t3.seen.length;
+  await s.advance(5_000);
+  assert.equal(s.tr.t3.seen.length, seenBefore);
+  assert.equal(s.tr.idle.status().agentsUnknown, false);
+});
+
+test("quiescing skips WAL checkpoint cleanly when statev2.sqlite does not exist", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
+  s.tr.db.close();
+  rmSync(s.tr.db.path, { force: true });
+  rmSync(`${s.tr.db.path}-wal`, { force: true });
+  rmSync(`${s.tr.db.path}-shm`, { force: true });
+
+  await s.advance(5_000);
+  await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+
+  assert.equal(existsSync(s.tr.db.path), false);
+  assert.equal(s.syncCalls, 1);
+});
+
+test("use during quiescing aborts stop, removes t3.hold, restarts T3, sends no sleep, and returns to active", async () => {
+  let enterSync!: () => void;
+  const inSync = new Promise<void>((resolve) => (enterSync = resolve));
+  let finishSync!: () => void;
+  const syncGate = new Promise<void>((resolve) => (finishSync = resolve));
+  const s = await setup({
+    withSupervisor: true,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+    sync: async () => {
+      enterSync();
+      await syncGate;
+    },
+  });
+  const [firstPid] = s.sup!.started;
+  s.tr.db.close();
+
+  await s.advance(5_000);
+  await inSync;
+  assert.equal(s.sleeper.status().phase, "quiescing");
+  assert.equal(existsSync(s.sup!.holdPath), true);
+  assert.equal(alive(firstPid!), false);
+
+  s.tr.idle.activity();
+  s.sleeper.notifyUse();
+  finishSync();
+
+  await waitUntil(() => s.sleeper.status().phase === "active");
+  assert.equal(s.sleeper.status().drain, null);
+  assert.equal(existsSync(s.sup!.holdPath), false);
+  assert.equal(s.sup!.started.length, 2);
+  assert.equal(s.ctrl.seen.length, 0);
+});
+
+test("use during stopping does not cancel the sleep or restart T3", async () => {
+  const s = await setup({ withSupervisor: true, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 }, opTimeoutMs: 60_000 });
+  s.tr.db.close();
+
+  await s.advance(5_000);
+  await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+  assert.equal(s.sleeper.status().phase, "stopping");
+
+  s.tr.idle.activity();
+  s.sleeper.notifyUse();
+
+  assert.equal(s.sleeper.status().phase, "stopping");
+  assert.equal(s.releaseCalls, 0);
+  assert.equal(existsSync(s.sup!.holdPath), true);
+});
+
+test("while stopping, the daemon polls GET /ops/:opId with signed requests", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 }, opTimeoutMs: 60_000 });
+  await s.advance(5_000);
+
+  const poll = await s.ctrl.waitForRequest((r) => r.method === "GET" && r.url === "/ops/op_1");
+  const ts = Number(poll.headers["x-t3modal-timestamp"]);
+  const nonce = String(poll.headers["x-t3modal-nonce"]);
+  assert.equal(
+    poll.headers["x-t3modal-signature"],
+    sign(SECRET, { method: "GET", path: "/ops/op_1", timestamp: ts, nonce, body: Buffer.alloc(0) }),
+  );
+});
+
+test("a failed snapshot restarts T3, resets the idle clock, returns to active, and retries after the next idle period", async () => {
+  const ctrl = await fakeController({ opStatuses: [{ status: "running" }, { status: "failed", error: "snapshot timed out" }] });
+  const s = await setup({ controller: ctrl, withSupervisor: true, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
+  s.tr.db.close();
+
+  await s.advance(5_000);
+  await waitUntil(() => s.releaseCalls === 1 && s.sleeper.status().phase === "active");
+
+  assert.equal(existsSync(s.sup!.holdPath), false);
+  assert.equal(s.sup!.started.length, 2);
+  assert.equal(s.sleeper.status().drain, null);
+  assert.equal(s.tr.idle.idleMs(), 0);
+
+  // Before a full new idle period, it stays active.
+  await s.advance(4_999);
+  assert.equal(s.sleeper.status().phase, "active");
+
+  // After a full new idle period, it tries sleeping again.
+  ctrl.setOpReplies([{ status: "running" }]);
+  await s.advance(1);
+  const secondSleep = await ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep" && JSON.parse(r.body.toString()).sequence === 2);
+  assert.equal(JSON.parse(secondSleep.body.toString()).sequence, 2);
+});
+
+test("POST /sleep retries transiently on 503 and recovers to active if it keeps failing", async () => {
+  const ctrl = await fakeController({ sleepStatuses: [503, 202] });
+  const s = await setup({ controller: ctrl, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 }, opTimeoutMs: 60_000 });
+  await s.advance(5_000);
+  await ctrl.waitForRequest((r) => r.method === "GET" && r.url === "/ops/op_1");
+  assert.equal(ctrl.seen.filter((r) => r.method === "POST").length, 2);
+  assert.equal(s.sleeper.status().phase, "stopping");
+  s.sleeper.close();
+
+  const failingCtrl = await fakeController({ sleepStatuses: [409] });
+  const s2 = await setup({ controller: failingCtrl, withSupervisor: true, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
+  s2.tr.db.close();
+  await s2.advance(5_000);
+  await waitUntil(() => s2.releaseCalls === 1 && s2.sleeper.status().phase === "active");
+  assert.equal(failingCtrl.seen.filter((r) => r.method === "POST").length, 1);
+  assert.equal(existsSync(s2.sup!.holdPath), false);
+});
+
+test("if the sandbox stays alive past stoppingRecoveryMs after op done, the daemon restarts T3 and returns to active", async () => {
+  const ctrl = await fakeController({ opStatuses: [{ status: "done", mode: "disk" }] });
+  const s = await setup({
+    controller: ctrl,
+    withSupervisor: true,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+    stoppingRecoveryMs: 100,
+  });
+  s.tr.db.close();
+
+  await s.advance(5_000);
+  await waitUntil(() => ctrl.seen.filter((r) => r.method === "GET" && r.url === "/ops/op_1").length >= 2);
+  assert.equal(s.sleeper.status().phase, "stopping");
+
+  s.tr.clock.mono += 100;
+  await waitUntil(() => s.releaseCalls === 1 && s.sleeper.status().phase === "active");
+  assert.equal(existsSync(s.sup!.holdPath), false);
+});
+
+test("if the sleep operation stays running past opTimeoutMs, the daemon restarts T3 and returns to active", async () => {
+  const ctrl = await fakeController({ opStatuses: [{ status: "running" }] });
+  const s = await setup({
+    controller: ctrl,
+    withSupervisor: true,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+    opTimeoutMs: 200,
+  });
+  s.tr.db.close();
+
+  await s.advance(5_000);
+  await waitUntil(() => ctrl.seen.filter((r) => r.method === "GET" && r.url === "/ops/op_1").length >= 2);
+  assert.equal(s.sleeper.status().phase, "stopping");
+
+  s.tr.clock.mono += 200;
+  await waitUntil(() => s.releaseCalls === 1 && s.sleeper.status().phase === "active");
+  assert.equal(existsSync(s.sup!.holdPath), false);
+});
+
+test("restored updates sandboxId and cancels pre-restore standby or draining", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+
+  s.tr.idle.restored(s.tr.clock.wall);
+  s.sleeper.restored("sb-2");
+  assert.equal(s.sleeper.status().phase, "active");
+
+  await s.advance(5_000);
+  const req = await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+  assert.equal(JSON.parse(req.body.toString()).sandboxId, "sb-2");
+});
+
+test("an in-flight idle.tick() overlapping draining -> quiescing finishes before quiesce and cancels on detected activity", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 40 } });
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+
+  // Hold T3's response while a tick is in flight and let drainTimeoutMs expire.
+  s.tr.t3.threads = [runningThread("t1")];
+  const releaseT3 = s.tr.t3.hold();
+  const ticking = s.sleeper.tick();
+  await new Promise((resolve) => setTimeout(resolve, 80));
+
+  // Must NOT enter quiescing while idle.tick() is still in flight.
+  assert.equal(s.sleeper.status().phase, "draining");
+  assert.equal(s.stopHoldCalls, 0);
+
+  releaseT3();
+  await ticking;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  assert.equal(s.sleeper.status().phase, "active");
+  assert.equal(s.stopHoldCalls, 0);
+  assert.equal(s.ctrl.seen.length, 0);
+});
+
+test("use during stopAndHold aborts stopping T3, removes t3.hold, restarts T3, and returns to active", async () => {
+  let enterStop!: () => void;
+  const inStop = new Promise<void>((resolve) => (enterStop = resolve));
+  let aborted = false;
+  const s = await setup({
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 10 },
+    stopAndHold: (signal) =>
+      new Promise<void>((_resolve, reject) => {
+        enterStop();
+        signal?.addEventListener("abort", () => {
+          aborted = true;
+          reject(new Error("stop aborted"));
+        });
+      }),
+  });
+
+  await s.advance(5_000);
+  await inStop;
+  assert.equal(s.sleeper.status().phase, "quiescing");
+
+  s.tr.idle.activity();
+  s.sleeper.notifyUse();
+
+  await waitUntil(() => s.sleeper.status().phase === "active");
+  assert.equal(aborted, true);
+  assert.equal(s.releaseCalls, 1);
+  assert.equal(s.ctrl.seen.length, 0);
+});
+
+test("repeated drain and cancel cycles do not leak abort listeners on closeController", async () => {
+  const origAdd = AbortSignal.prototype.addEventListener;
+  const origRemove = AbortSignal.prototype.removeEventListener;
+  let added = 0;
+  let removed = 0;
+  AbortSignal.prototype.addEventListener = function (...args: Parameters<typeof origAdd>) {
+    added++;
+    return origAdd.apply(this, args);
+  };
+  AbortSignal.prototype.removeEventListener = function (...args: Parameters<typeof origRemove>) {
+    removed++;
+    return origRemove.apply(this, args);
+  };
+  try {
+    const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 60_000 } });
+    for (let i = 0; i < 10; i++) {
+      assert.deepEqual(s.sleeper.drain(), { ok: true });
+      s.tr.idle.activity();
+      s.sleeper.notifyUse();
+    }
+    assert.ok(added >= 20, `expected >= 20 abort listeners added, got ${added}`);
+    assert.equal(removed, added);
+  } finally {
+    AbortSignal.prototype.addEventListener = origAdd;
+    AbortSignal.prototype.removeEventListener = origRemove;
+  }
+});
+
+test("stoppingRecoveryMs still triggers recovery when GET /ops/:opId returns non-2xx after done, and logs the status", async () => {
+  const ctrl = await fakeController({ opStatuses: [{ status: "done", mode: "disk" }, 503] });
+  const s = await setup({
+    controller: ctrl,
+    withSupervisor: true,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+    stoppingRecoveryMs: 100,
+    opTimeoutMs: 60_000,
+  });
+  s.tr.db.close();
+
+  await s.advance(5_000);
+  await waitUntil(() => ctrl.seen.filter((r) => r.method === "GET" && r.url === "/ops/op_1").length >= 2);
+  assert.equal(s.sleeper.status().phase, "stopping");
+
+  s.tr.clock.mono += 100;
+  await waitUntil(() => s.releaseCalls === 1 && s.sleeper.status().phase === "active");
+  assert.ok(s.logs.some((l) => l.includes("503")));
+});
+
+test("drainTimeoutSecs over 32-bit setTimeout limit falls back to default and unsafe sleep-sequence resets safely", async () => {
+  const s = await setup();
+  writeFileSync(
+    s.tr.options.configPath,
+    JSON.stringify({ t3Token: "tok", idleBeforeStandbySecs: 5, standbySecs: 0, drainTimeoutSecs: 2_147_484 }),
+  );
+  writeFileSync(s.sequencePath, "999999999999999999999999999\n");
+
+  await s.advance(5_000);
+  const st = s.sleeper.status();
+  assert.equal(st.phase, "draining");
+  assert.equal(st.drain?.deadlineAt, s.tr.clock.wall + DEFAULT_DRAIN_TIMEOUT_MS);
+  assert.equal(st.drain?.sequence, 1);
+});

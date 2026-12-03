@@ -56,6 +56,9 @@ class Heartbeat(BaseModel):
 class Sleep(BaseModel):
     sandboxId: str
     mode: str
+    sequence: Any = None
+    acked: bool = False
+    wakeAfter: bool = False
 
 
 class CreateMachine(BaseModel):
@@ -79,7 +82,7 @@ def signed_path(scope: dict[str, Any]) -> str:
 
 def machine_view(m) -> dict[str, Any]:
     doc = m.to_json()
-    keys = ("id", "name", "size", "power", "sandboxId", "endpoints", "images", "failedImages", "restoredFromPrevious", "stoppedAt", "error", "lastHeartbeatAt", "nextDueAt", "keepAwakeUntil", "memoryFallbacks")
+    keys = ("id", "name", "size", "power", "sandboxId", "endpoints", "images", "failedImages", "restoredFromPrevious", "stoppedAt", "error", "lastHeartbeatAt", "nextDueAt", "keepAwakeUntil", "memoryFallbacks", "lastSleep")
     return {k: doc[k] for k in keys}
 
 
@@ -105,7 +108,11 @@ def create_api(
     controller = Controller(
         store=store, ops=ops, cloud=cloud, clock_ms=clock_ms, hmac_key=hmac_key, controller_url=controller_url
     )
-    start = run_op or controller.perform
+    def start(op_id: str) -> None:
+        if run_op is not None:
+            run_op(op_id)
+        else:
+            controller.perform(op_id, start=start)
     expected = f"Bearer {admin_token}".encode()
 
     def launch(op_id: str, **answer: str) -> JSONResponse | None:
@@ -264,15 +271,25 @@ def create_api(
             raise Forbidden()
         if body.mode not in ("disk", "memory"):
             return JSONResponse({"error": "invalid_mode", "message": 'mode must be "disk" or "memory"'}, status_code=400)
+        if body.sequence is not None and (isinstance(body.sequence, bool) or not isinstance(body.sequence, int) or body.sequence <= 0):
+            return JSONResponse({"error": "invalid_sequence", "message": "sequence must be a positive integer"}, status_code=400)
         try:
-            op_id = controller.begin_sleep(machine_id, sandbox_id=body.sandboxId, mode=body.mode)
+            begun = controller.begin_sleep_op(
+                machine_id,
+                sandbox_id=body.sandboxId,
+                mode=body.mode,
+                sequence=body.sequence,
+                acked=body.acked,
+                wake_after=body.wakeAfter,
+            )
         except Busy as e:
             return JSONResponse({"error": "busy", "message": str(e)}, status_code=409)
         except StaleSandbox as e:
             return JSONResponse({"error": "stale_sandbox", "message": str(e)}, status_code=409)
-        if op_id is None:
+        if begun is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
-        return launch(op_id) or {"opId": op_id}
+        op_id, new = begun
+        return (new and launch(op_id)) or {"opId": op_id}
 
     @api.post("/machines/{machine_id}/terminate")
     def terminate(machine_id: str):

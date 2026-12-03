@@ -11,6 +11,7 @@ import { createProvisioner } from "./provision.ts";
 import { loadRestored } from "./restored.ts";
 import { createRestarter, KILL_AFTER_MS, START_TIMEOUT_MS } from "./restart.ts";
 import { createDaemon } from "./server.ts";
+import { createSleeper } from "./sleep.ts";
 
 const PORT = 3774;
 /** The idle tracker looks at T3 and the CPU this often. */
@@ -35,12 +36,14 @@ const restoredPath = join(home, ".t3modal", "restored.json");
 const savedRestore = loadRestored(restoredPath, bootId);
 const sandboxId = savedRestore?.sandboxId ?? env.MODAL_SANDBOX_ID;
 const startedAt = savedRestore?.startedAt ?? Date.now();
+const configPath = join(home, ".t3modal", "config.json");
+const dbPath = join(home, ".t3", "userdata", "statev2.sqlite");
 const idle = createIdle({
   clock: Date.now,
   monotonic: () => performance.now(),
   t3Url: "http://127.0.0.1:3773",
-  configPath: join(home, ".t3modal", "config.json"),
-  dbPath: join(home, ".t3", "userdata", "statev2.sqlite"),
+  configPath,
+  dbPath,
   readProcStat: () => readFileSync("/proc/stat", "utf8"),
   cpuCount: availableParallelism(),
   keepAwakePath: join(home, ".t3modal", "keep-awake-until"),
@@ -56,6 +59,22 @@ const restarter = createRestarter({
   killAfterMs: KILL_AFTER_MS,
   giveUpMs: 5_000,
   startTimeoutMs: START_TIMEOUT_MS,
+  log,
+});
+
+const sleeper = createSleeper({
+  controllerUrl: env.T3MODAL_CONTROLLER_URL,
+  machineId: env.T3MODAL_MACHINE_ID,
+  sandboxId,
+  secret: env.T3MODAL_MACHINE_SECRET,
+  clock: Date.now,
+  monotonic: () => performance.now(),
+  configPath,
+  sequencePath: join(home, ".t3modal", "sleep-sequence"),
+  dbPath,
+  idle,
+  stopAndHold: restarter.stopAndHold,
+  releaseAndStart: restarter.releaseAndStart,
   log,
 });
 
@@ -80,6 +99,7 @@ const server = createDaemon({
   clock: Date.now,
   log,
   idle,
+  sleeper,
   provisioner,
   restartT3: restarter.restart,
   restartSelf: () => {
@@ -107,7 +127,7 @@ heartbeat.start();
 
 // One tick at a time, so a slow T3 check never overlaps the next tick.
 async function loop(): Promise<void> {
-  await idle.tick().catch((e: unknown) => log(`tick failed: ${e instanceof Error ? e.message : String(e)}`));
+  await sleeper.tick().catch((e: unknown) => log(`tick failed: ${e instanceof Error ? e.message : String(e)}`));
   setTimeout(loop, TICK_MS);
 }
 void loop();

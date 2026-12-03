@@ -23,6 +23,8 @@ T3_USER=t3
 T3_HOME=/home/t3
 STATE="$T3_HOME/.t3modal"
 LOGS=/var/log/t3modal
+DOCKER_PID=/var/run/docker.pid
+LOG_MAX_BYTES=1048576
 
 mkdir -p "$STATE" "$LOGS"
 chown "$T3_USER:$T3_USER" "$STATE"
@@ -88,6 +90,20 @@ set_up_github() {
     echo "$(date -u +%FT%TZ) gh auth setup-git exited with $?" >>"$LOGS/supervisor.log"
 }
 
+# clean_boot_state: prepares a fresh boot from a saved disk snapshot (§7.2). A disk sleep snapshots
+# the disk while t3.hold, docker.pid and PID files exist, and logs grow across snapshots. Remove
+# stale hold and PID files and keep the last 1 MiB of each log before starting the loops.
+clean_boot_state() {
+  rm -f "$STATE"/*.hold "$STATE"/*.pid "$STATE"/*.pid.tmp "$DOCKER_PID"
+  for f in "$LOGS"/*.log; do
+    [ -f "$f" ] || continue
+    size=$(wc -c <"$f" | tr -d ' ')
+    if [ "$size" -gt "$LOG_MAX_BYTES" ]; then
+      tail -c "$LOG_MAX_BYTES" "$f" >"$f.tmp" && mv -f "$f.tmp" "$f"
+    fi
+  done
+}
+
 # supervise <name> <how> <command...>: runs the command, as run_as describes, until the sandbox ends.
 supervise() {
   name=$1
@@ -102,7 +118,7 @@ supervise() {
     started=$(date +%s)
     (cd "$T3_HOME" && run_as "$how" "$@") >>"$LOGS/$name.log" 2>&1 &
     pid=$!
-    echo "$pid" >"$STATE/$name.pid"
+    printf '%s\n' "$pid" >"$STATE/$name.pid.tmp" && mv -f "$STATE/$name.pid.tmp" "$STATE/$name.pid"
     wait "$pid"
     code=$?
     rm -f "$STATE/$name.pid"
@@ -121,6 +137,7 @@ supervise() {
   done
 }
 
+clean_boot_state
 set_up_github
 supervise t3 t3 t3 serve --host 0.0.0.0 --port 3773 &
 # The sh picks the daemon file at each start, so a provisioned daemon replaces the image's one at
