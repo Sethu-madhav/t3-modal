@@ -10,6 +10,7 @@ import {
   ensureApiToken,
   readApiToken,
   resolveServiceConfig,
+  writeAtomic,
   type LocalMachineRecord,
   type ServiceState,
 } from "./index.ts";
@@ -233,5 +234,59 @@ describe("StateStore and api-token", () => {
     expect(store.allocatePort()).toBe(65535);
     store.upsertMachine(sampleMachine({ id: "m_last", name: "last", port: 65535 }));
     expect(() => store.allocatePort()).toThrow(/no free localhost ports/i);
+  });
+
+  test("load rejects corrupt machines, retiredPorts or out-of-range apiPort instead of wiping them", () => {
+    const store = new StateStore(dir);
+
+    writeFileSync(join(dir, "state.json"), JSON.stringify({ machines: "corrupt", retiredPorts: [] }));
+    expect(() => store.load()).toThrow(/machines/i);
+
+    writeFileSync(join(dir, "state.json"), JSON.stringify({ machines: [], retiredPorts: { bad: true } }));
+    expect(() => store.load()).toThrow(/corrupt retiredPorts/i);
+
+    for (const badPort of [-1, 65536, 3.5, "3775"]) {
+      writeFileSync(join(dir, "state.json"), JSON.stringify({ machines: [], retiredPorts: [], apiPort: badPort }));
+      expect(() => store.load()).toThrow(/apiPort/i);
+    }
+  });
+
+  test("resolveServiceConfig rejects an invalid fallback apiPort from state", () => {
+    expect(() =>
+      resolveServiceConfig({ machines: [], retiredPorts: [], apiPort: 70000 }, {}),
+    ).toThrow(/apiPort|port/i);
+    expect(() =>
+      resolveServiceConfig({ machines: [], retiredPorts: [], apiPort: -1 }, {}),
+    ).toThrow(/apiPort|port/i);
+  });
+
+  test("upsertMachine rejects out-of-range, retired or colliding ports while allowing same-id updates", () => {
+    const store = new StateStore(dir);
+    expect(() => store.upsertMachine(sampleMachine({ id: "m_bad1", port: 0 }))).toThrow(/port/i);
+    expect(() => store.upsertMachine(sampleMachine({ id: "m_bad2", port: 65536 }))).toThrow(/port/i);
+    expect(() => store.upsertMachine(sampleMachine({ id: "m_bad3", port: 4773.5 }))).toThrow(/port/i);
+
+    store.upsertMachine(sampleMachine({ id: "m_1", name: "one", port: 4773 }));
+    // Updating m_1 with its own port succeeds.
+    store.upsertMachine(sampleMachine({ id: "m_1", name: "one", port: 4773, environmentId: "env_1" }));
+    // Assigning m_1's port to m_2 fails.
+    expect(() => store.upsertMachine(sampleMachine({ id: "m_2", name: "two", port: 4773 }))).toThrow(/port/i);
+
+    // Retiring m_1's port blocks reusing it for m_2.
+    store.deleteMachine("m_1");
+    expect(() => store.upsertMachine(sampleMachine({ id: "m_2", name: "two", port: 4773 }))).toThrow(/retired/i);
+  });
+
+  test("writeAtomic creates missing parent directories and cleans temp files when rename fails", () => {
+    const nested = join(dir, "a", "b", "file.txt");
+    writeAtomic(nested, "hello", 0o600);
+    expect(readFileSync(nested, "utf8")).toBe("hello");
+    expect(readdirSync(join(dir, "a", "b"))).toEqual(["file.txt"]);
+
+    // Target is an existing directory, so renameSync fails with EISDIR/ENOTDIR and temp file is removed.
+    const conflictDir = join(dir, "target-dir");
+    mkdirSync(conflictDir);
+    expect(() => writeAtomic(conflictDir, "oops", 0o600)).toThrow();
+    expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
   });
 });

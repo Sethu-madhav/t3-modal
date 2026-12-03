@@ -163,30 +163,30 @@ export class HttpDaemonClient implements DaemonClient {
     }
 
     for (let attempt = 0; ; attempt += 1) {
-      const url = buildConnectUrl(currentEndpoint, req.path);
-      const headers: Record<string, string> = {};
-      if (req.machineSecret !== undefined) {
-        headers.Authorization = `Bearer ${req.machineSecret}`;
-      }
-      const init: RequestInit = {
-        method: req.method,
-        headers,
-        signal: AbortSignal.timeout(req.timeoutMs),
-      };
-      if (req.body !== undefined) {
-        headers["Content-Type"] = "application/json";
-        init.body = JSON.stringify(req.body);
-      }
-
       let res: Response;
+      let text: string;
       try {
+        const url = buildConnectUrl(currentEndpoint, req.path);
+        const headers: Record<string, string> = {};
+        if (req.machineSecret !== undefined) {
+          headers.Authorization = `Bearer ${req.machineSecret}`;
+        }
+        const init: RequestInit = {
+          method: req.method,
+          headers,
+          signal: AbortSignal.timeout(req.timeoutMs),
+        };
+        if (req.body !== undefined) {
+          headers["Content-Type"] = "application/json";
+          init.body = JSON.stringify(req.body);
+        }
         res = await this.fetchFn(url, init);
+        text = await res.text();
       } catch (e) {
         const detail = redactSecrets(e instanceof Error ? e.message : String(e), secretsToRedact);
         throw new Error(`request ${req.method} ${req.path} failed: ${detail}`);
       }
 
-      const text = await res.text();
       const parsed = tryParseJson(text);
 
       if (res.status === 401) {
@@ -202,7 +202,7 @@ export class HttpDaemonClient implements DaemonClient {
       }
 
       if (res.status === 404) {
-        if (isModalSandboxNotFound(text, res, parsed)) {
+        if (isModalSandboxNotFound(text, res, parsed, req.machineSecret !== undefined)) {
           throw new SandboxEndedError("sandbox has ended");
         }
         throw new DaemonError(404, "not_found", redactSecrets(text || "daemon route not found", secretsToRedact));
@@ -212,7 +212,7 @@ export class HttpDaemonClient implements DaemonClient {
         throw mapDaemonError(res, parsed, text, secretsToRedact);
       }
 
-      if (parsed === null || typeof parsed !== "object") {
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
         throw new DaemonError(res.status, "invalid_json", `non-JSON response from ${req.path} (${res.status})`);
       }
       return parsed as T;
@@ -220,10 +220,20 @@ export class HttpDaemonClient implements DaemonClient {
   }
 }
 
-function buildConnectUrl(endpoint: Endpoint, path: string): string {
-  const base = endpoint.url.trim().replace(/\/+$/, "");
-  const cleanPath = path.startsWith("/") ? path : `/${path}`;
-  const url = new URL(`${base}${cleanPath}`);
+export function buildConnectUrl(endpoint: Endpoint, path: string): string {
+  const url = new URL(endpoint.url.trim());
+  const qIndex = path.indexOf("?");
+  const rawPath = qIndex === -1 ? path : path.slice(0, qIndex);
+  const pathQuery = qIndex === -1 ? "" : path.slice(qIndex + 1);
+  const basePath = url.pathname.replace(/\/+$/, "");
+  const suffix = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+  url.pathname = `${basePath}${suffix}`;
+  if (pathQuery !== "") {
+    for (const [k, v] of new URLSearchParams(pathQuery).entries()) {
+      url.searchParams.append(k, v);
+    }
+  }
+  url.hash = "";
   url.searchParams.set("_modal_connect_token", endpoint.token);
   return url.toString();
 }
@@ -250,11 +260,21 @@ function isDaemonJsonError(res: Response, parsed: unknown, expectedCode: string)
   return (parsed as Record<string, unknown>).error === expectedCode;
 }
 
-function isModalSandboxNotFound(text: string, res: Response, parsed: unknown): boolean {
+function isModalSandboxNotFound(text: string, res: Response, parsed: unknown, isDaemonRequest: boolean): boolean {
   if (/sandbox not found/i.test(text)) {
     return true;
   }
-  return !isDaemonJsonError(res, parsed, "not_found");
+  if (!isDaemonRequest) {
+    return false;
+  }
+  const contentType = res.headers.get("content-type") ?? "";
+  if (
+    contentType.toLowerCase().includes("application/json") ||
+    (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed))
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function mapDaemonError(res: Response, parsed: unknown, text: string, secrets: readonly string[]): DaemonError {

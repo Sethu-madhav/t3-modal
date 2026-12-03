@@ -33,7 +33,11 @@ export type LaunchdManagerOptions = {
   args?: string[];
   env?: Record<string, string>;
   run?: LaunchctlRunner;
+  sleep?: (ms: number) => Promise<void>;
 };
+
+const BOOTSTRAP_RETRY_ATTEMPTS = 4;
+const BOOTSTRAP_RETRY_DELAY_MS = 250;
 
 /** Default launchd agent plist path under the user's home directory (§8.1). */
 export function defaultPlistPath(homeDir: string): string {
@@ -48,7 +52,10 @@ export function buildLaunchAgentPlist(opts: LaunchAgentOptions): string {
   if (opts.logDir.trim() === "") {
     throw new Error("logDir must not be empty");
   }
-  const label = opts.label ?? LAUNCHD_LABEL;
+  const label = (opts.label ?? LAUNCHD_LABEL).trim();
+  if (label === "") {
+    throw new Error("launchd label must not be empty");
+  }
   const programArgs = [opts.binaryPath, ...(opts.args ?? ["service"])];
   const logPath = join(opts.logDir, "service.log");
   const envEntries = opts.env ? Object.entries(opts.env).sort(([a], [b]) => a.localeCompare(b)) : [];
@@ -95,23 +102,33 @@ export class LaunchdManager {
   private readonly args: string[] | undefined;
   private readonly env: Record<string, string> | undefined;
   private readonly run: LaunchctlRunner;
+  private readonly sleepFn: (ms: number) => Promise<void>;
 
   constructor(opts: LaunchdManagerOptions) {
     if (opts.plistPath.trim() === "") {
       throw new Error("plistPath must not be empty");
     }
+    const label = (opts.label ?? LAUNCHD_LABEL).trim();
+    if (label === "") {
+      throw new Error("launchd label must not be empty");
+    }
     this.plistPath = opts.plistPath;
     this.binaryPath = opts.binaryPath;
     this.logDir = opts.logDir;
     this.uid = opts.uid ?? (process.getuid ? process.getuid() : 0);
-    this.label = opts.label ?? LAUNCHD_LABEL;
+    this.label = label;
     this.args = opts.args;
     this.env = opts.env;
     this.run = opts.run ?? defaultLaunchctlRunner;
+    this.sleepFn = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
   private domain(): string {
     return `gui/${this.uid}`;
+  }
+
+  private serviceTarget(): string {
+    return `${this.domain()}/${this.label}`;
   }
 
   async install(): Promise<void> {
@@ -123,17 +140,27 @@ export class LaunchdManager {
       args: this.args,
       env: this.env,
     });
+    const unloaded = await this.run(["bootout", this.serviceTarget()]);
     writeAtomic(this.plistPath, xml, 0o644);
-    await this.run(["bootout", this.domain(), this.plistPath]);
-    const loaded = await this.run(["bootstrap", this.domain(), this.plistPath]);
-    if (loaded.exitCode !== 0) {
-      const detail = (loaded.stderr || loaded.stdout || `exit code ${loaded.exitCode}`).trim();
-      throw new Error(`launchctl bootstrap failed: ${detail}`);
+
+    const maxAttempts = unloaded.exitCode === 0 ? BOOTSTRAP_RETRY_ATTEMPTS : 1;
+    let loaded: LaunchctlCallResult = { exitCode: 1, stdout: "", stderr: "" };
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      loaded = await this.run(["bootstrap", this.domain(), this.plistPath]);
+      if (loaded.exitCode === 0) {
+        return;
+      }
+      if (loaded.exitCode !== 5 || attempt === maxAttempts) {
+        break;
+      }
+      await this.sleepFn(BOOTSTRAP_RETRY_DELAY_MS);
     }
+    const detail = (loaded.stderr || loaded.stdout || `exit code ${loaded.exitCode}`).trim();
+    throw new Error(`launchctl bootstrap failed: ${detail}`);
   }
 
   async uninstall(): Promise<void> {
-    await this.run(["bootout", this.domain(), this.plistPath]);
+    await this.run(["bootout", this.serviceTarget()]);
     rmSync(this.plistPath, { force: true });
   }
 }

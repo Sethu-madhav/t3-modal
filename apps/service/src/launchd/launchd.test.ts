@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -52,12 +52,16 @@ describe("launchd plist and manager", () => {
 
     expect(() => buildLaunchAgentPlist({ binaryPath: "", logDir: "/tmp/logs" })).toThrow();
     expect(() => buildLaunchAgentPlist({ binaryPath: "/usr/local/bin/t3modal", logDir: "   " })).toThrow();
+    expect(() => buildLaunchAgentPlist({ binaryPath: "/usr/local/bin/t3modal", logDir: "/tmp/logs", label: "   " })).toThrow();
   });
 
-  test("LaunchdManager.install writes the plist atomically, creates logDir, and runs bootout then bootstrap", async () => {
+  test("LaunchdManager.install boots out by service target before overwriting plist, then bootstraps", async () => {
     const plistPath = join(dir, "LaunchAgents", "dev.t3modal.service.plist");
+    mkdirSync(join(dir, "LaunchAgents"), { recursive: true });
+    writeFileSync(plistPath, "<old-plist/>");
     const logDir = join(dir, "logs");
     const calls: string[][] = [];
+    let plistDuringBootout = "";
 
     const manager = new LaunchdManager({
       plistPath,
@@ -67,7 +71,8 @@ describe("launchd plist and manager", () => {
       run: async (args): Promise<LaunchctlCallResult> => {
         calls.push(args);
         if (args[0] === "bootout") {
-          return { exitCode: 5, stdout: "", stderr: "Boot-out failed: 5: Input/output error" };
+          plistDuringBootout = readFileSync(plistPath, "utf8");
+          return { exitCode: 3, stdout: "", stderr: "No such process" };
         }
         return { exitCode: 0, stdout: "", stderr: "" };
       },
@@ -75,35 +80,95 @@ describe("launchd plist and manager", () => {
 
     await manager.install();
 
+    expect(plistDuringBootout).toBe("<old-plist/>");
     expect(existsSync(logDir)).toBe(true);
     expect(existsSync(plistPath)).toBe(true);
     expect(statSync(plistPath).mode & 0o777).toBe(0o644);
     expect(readFileSync(plistPath, "utf8")).toContain("<string>dev.t3modal.service</string>");
     expect(calls).toEqual([
-      ["bootout", "gui/501", plistPath],
+      ["bootout", "gui/501/dev.t3modal.service"],
       ["bootstrap", "gui/501", plistPath],
     ]);
   });
 
-  test("LaunchdManager.install throws when launchctl bootstrap fails", async () => {
+  test("LaunchdManager.install retries transient bootstrap exit 5 after a successful bootout", async () => {
     const plistPath = join(dir, "dev.t3modal.service.plist");
+    let bootstrapCalls = 0;
+    const slept: number[] = [];
+
     const manager = new LaunchdManager({
       plistPath,
       binaryPath: "/usr/local/bin/t3modal",
       logDir: join(dir, "logs"),
       uid: 501,
-      run: async (args) =>
-        args[0] === "bootstrap"
-          ? { exitCode: 1, stdout: "", stderr: "Bootstrap failed: 5" }
-          : { exitCode: 0, stdout: "", stderr: "" },
+      sleep: async (ms) => {
+        slept.push(ms);
+      },
+      run: async (args) => {
+        if (args[0] === "bootout") {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        bootstrapCalls += 1;
+        if (bootstrapCalls < 3) {
+          return { exitCode: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    await manager.install();
+    expect(bootstrapCalls).toBe(3);
+    expect(slept).toHaveLength(2);
+  });
+
+  test("LaunchdManager.install does not retry bootstrap exit 5 when bootout did not unload a running agent", async () => {
+    const plistPath = join(dir, "dev.t3modal.service.plist");
+    let bootstrapCalls = 0;
+    const manager = new LaunchdManager({
+      plistPath,
+      binaryPath: "/usr/local/bin/t3modal",
+      logDir: join(dir, "logs"),
+      uid: 501,
+      sleep: async () => {},
+      run: async (args) => {
+        if (args[0] === "bootout") {
+          return { exitCode: 3, stdout: "", stderr: "No such process" };
+        }
+        bootstrapCalls += 1;
+        return { exitCode: 5, stdout: "", stderr: "Bootstrap failed: 5" };
+      },
     });
 
     await expect(manager.install()).rejects.toThrow(/Bootstrap failed: 5/);
+    expect(bootstrapCalls).toBe(1);
   });
 
-  test("LaunchdManager.uninstall runs bootout and removes the plist file", async () => {
+  test("LaunchdManager.install throws without retrying when launchctl bootstrap fails with a non-5 exit code", async () => {
+    const plistPath = join(dir, "dev.t3modal.service.plist");
+    let bootstrapCalls = 0;
+    const manager = new LaunchdManager({
+      plistPath,
+      binaryPath: "/usr/local/bin/t3modal",
+      logDir: join(dir, "logs"),
+      uid: 501,
+      sleep: async () => {},
+      run: async (args) => {
+        if (args[0] === "bootstrap") {
+          bootstrapCalls += 1;
+          return { exitCode: 1, stdout: "", stderr: "Bootstrap failed: 1" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    await expect(manager.install()).rejects.toThrow(/Bootstrap failed: 1/);
+    expect(bootstrapCalls).toBe(1);
+  });
+
+  test("LaunchdManager.uninstall runs bootout by service target before removing plist and tolerates absent plist", async () => {
     const plistPath = join(dir, "dev.t3modal.service.plist");
     const calls: string[][] = [];
+    let existedDuringBootout = false;
     const manager = new LaunchdManager({
       plistPath,
       binaryPath: "/usr/local/bin/t3modal",
@@ -111,6 +176,9 @@ describe("launchd plist and manager", () => {
       uid: 501,
       run: async (args) => {
         calls.push(args);
+        if (args[0] === "bootout") {
+          existedDuringBootout = existsSync(plistPath);
+        }
         return { exitCode: 0, stdout: "", stderr: "" };
       },
     });
@@ -120,17 +188,32 @@ describe("launchd plist and manager", () => {
 
     calls.length = 0;
     await manager.uninstall();
+    expect(existedDuringBootout).toBe(true);
     expect(existsSync(plistPath)).toBe(false);
-    expect(calls).toEqual([["bootout", "gui/501", plistPath]]);
+    expect(calls).toEqual([["bootout", "gui/501/dev.t3modal.service"]]);
+
+    // Calling uninstall again when plist is already absent succeeds cleanly.
+    calls.length = 0;
+    await manager.uninstall();
+    expect(calls).toEqual([["bootout", "gui/501/dev.t3modal.service"]]);
   });
 
-  test("LaunchdManager rejects an empty plistPath", () => {
+  test("LaunchdManager rejects an empty plistPath or blank label", () => {
     expect(
       () =>
         new LaunchdManager({
           plistPath: "   ",
           binaryPath: "/usr/local/bin/t3modal",
           logDir: join(dir, "logs"),
+        }),
+    ).toThrow();
+    expect(
+      () =>
+        new LaunchdManager({
+          plistPath: join(dir, "dev.t3modal.service.plist"),
+          binaryPath: "/usr/local/bin/t3modal",
+          logDir: join(dir, "logs"),
+          label: "   ",
         }),
     ).toThrow();
   });

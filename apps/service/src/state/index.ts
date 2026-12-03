@@ -87,10 +87,17 @@ export class StateStore {
       throw new Error(`${this.statePath} must contain a JSON object`);
     }
     const obj = parsed as Record<string, unknown>;
-    const machines = Array.isArray(obj.machines) ? (obj.machines as LocalMachineRecord[]) : [];
-    const retiredPorts = Array.isArray(obj.retiredPorts)
-      ? obj.retiredPorts.filter((p): p is number => typeof p === "number" && Number.isInteger(p))
-      : [];
+    if ("machines" in obj && obj.machines !== undefined && !Array.isArray(obj.machines)) {
+      throw new Error(`${this.statePath} has a corrupt machines field`);
+    }
+    if ("retiredPorts" in obj && obj.retiredPorts !== undefined && !Array.isArray(obj.retiredPorts)) {
+      throw new Error(`${this.statePath} has a corrupt retiredPorts field`);
+    }
+    const machines = obj.machines === undefined ? [] : (obj.machines as LocalMachineRecord[]);
+    const retiredPorts =
+      obj.retiredPorts === undefined
+        ? []
+        : (obj.retiredPorts as unknown[]).filter((p): p is number => typeof p === "number" && Number.isInteger(p));
     const state: ServiceState = { machines, retiredPorts };
     if (typeof obj.controllerUrl === "string" && obj.controllerUrl.trim() !== "") {
       state.controllerUrl = obj.controllerUrl;
@@ -98,7 +105,10 @@ export class StateStore {
     if (typeof obj.t3Version === "string" && obj.t3Version.trim() !== "") {
       state.t3Version = obj.t3Version;
     }
-    if (typeof obj.apiPort === "number" && Number.isInteger(obj.apiPort)) {
+    if ("apiPort" in obj && obj.apiPort !== undefined) {
+      if (typeof obj.apiPort !== "number" || !Number.isInteger(obj.apiPort) || obj.apiPort < 0 || obj.apiPort > MAX_PORT) {
+        throw new Error(`${this.statePath} has an invalid apiPort`);
+      }
       state.apiPort = obj.apiPort;
     }
     return state;
@@ -121,7 +131,17 @@ export class StateStore {
   }
 
   upsertMachine(record: LocalMachineRecord): ServiceState {
+    if (!Number.isInteger(record.port) || record.port < 1 || record.port > MAX_PORT) {
+      throw new Error(`machine port must be an integer from 1 to ${MAX_PORT}`);
+    }
     const state = this.load();
+    if (state.retiredPorts.includes(record.port)) {
+      throw new Error(`port ${record.port} is retired and cannot be reused`);
+    }
+    const collision = state.machines.find((m) => m.id !== record.id && m.port === record.port);
+    if (collision !== undefined) {
+      throw new Error(`port ${record.port} is already assigned to machine ${collision.id}`);
+    }
     const index = state.machines.findIndex((m) => m.id === record.id);
     const machines =
       index === -1
@@ -203,6 +223,9 @@ export function resolveServiceConfig(
 
 function resolvePort(envValue: string | undefined, fallback: number): number {
   if (envValue === undefined || envValue.trim() === "") {
+    if (!Number.isInteger(fallback) || fallback < 0 || fallback > MAX_PORT) {
+      throw new Error(`apiPort must be an integer from 0 to ${MAX_PORT}`);
+    }
     return fallback;
   }
   if (!/^[0-9]+$/.test(envValue.trim())) {
@@ -237,13 +260,17 @@ export function writeAtomic(path: string, content: string, mode: number): void {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
-    writeFileSync(tmp, content, { mode });
+    writeFileSync(tmp, content, { mode, flag: "wx" });
     if ((statSync(tmp).mode & 0o777) !== mode) {
       chmodSync(tmp, mode);
     }
     renameSync(tmp, path);
   } catch (e) {
-    rmSync(tmp, { force: true });
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // Never mask the original write or rename error.
+    }
     throw e;
   }
 }

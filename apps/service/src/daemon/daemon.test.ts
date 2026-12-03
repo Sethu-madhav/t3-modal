@@ -8,6 +8,7 @@ import {
   HttpDaemonClient,
   ModalConnectAuthError,
   SandboxEndedError,
+  buildConnectUrl,
 } from "./index.ts";
 
 function sampleDaemonStatus(overrides: Partial<DaemonStatus> = {}): DaemonStatus {
@@ -282,6 +283,131 @@ describe("HttpDaemonClient", () => {
 
     expect(calls).toBe(1);
     expect(refreshes).toBe(0);
+  });
+
+  test("preserves existing query params and base path, clears fragments, and sets _modal_connect_token", async () => {
+    const seenUrls: string[] = [];
+    const baseUrl = startFakeServer((_req, url) => {
+      seenUrls.push(`${url.pathname}${url.search}`);
+      return Response.json(sampleDaemonStatus());
+    });
+
+    const client = new HttpDaemonClient();
+    await client.status({
+      endpoint: { url: `${baseUrl}/prefix?existing=1#frag`, token: "tok-q" },
+      machineSecret: "sec",
+    });
+
+    expect(seenUrls).toEqual(["/prefix/status?existing=1&_modal_connect_token=tok-q"]);
+    expect(
+      buildConnectUrl({ url: "https://host.modal.host/base/?a=1#hash", token: "tok" }, "/sub?b=2&c=3"),
+    ).toBe("https://host.modal.host/base/sub?a=1&b=2&c=3&_modal_connect_token=tok");
+  });
+
+  test("does not classify T3 non-Sandbox-not-found 404 responses as SandboxEndedError", async () => {
+    const baseUrl = startFakeServer(() => new Response("Not Found", { status: 404, headers: { "content-type": "text/plain" } }));
+    const client = new HttpDaemonClient();
+
+    try {
+      await client.t3Environment({ endpoint: { url: baseUrl, token: "ct" } });
+      throw new Error("expected throw");
+    } catch (e) {
+      expect(e).toBeInstanceOf(DaemonError);
+      expect(e).not.toBeInstanceOf(SandboxEndedError);
+      expect((e as DaemonError).status).toBe(404);
+    }
+
+    const endedUrl = startFakeServer(() => new Response("Sandbox not found", { status: 404 }));
+    await expect(client.t3Environment({ endpoint: { url: endedUrl, token: "ct" } })).rejects.toThrow(SandboxEndedError);
+  });
+
+  test("does not classify daemon JSON 404 with another error code as SandboxEndedError", async () => {
+    const baseUrl = startFakeServer(() => Response.json({ error: "missing_resource" }, { status: 404 }));
+    const client = new HttpDaemonClient();
+    try {
+      await client.status({ endpoint: { url: baseUrl, token: "ct" }, machineSecret: "sec" });
+      throw new Error("expected throw");
+    } catch (e) {
+      expect(e).toBeInstanceOf(DaemonError);
+      expect(e).not.toBeInstanceOf(SandboxEndedError);
+    }
+  });
+
+  test("refreshes connect token across a new host URL returned by onTokenExpired", async () => {
+    const oldHost = startFakeServer(() => new Response("Unauthorized", { status: 401 }));
+    let hitNewHost = false;
+    const newHost = startFakeServer((_req, url) => {
+      hitNewHost = url.searchParams.get("_modal_connect_token") === "new-host-tok";
+      return Response.json(sampleDaemonStatus({ sandboxId: "sb-2" }));
+    });
+
+    const client = new HttpDaemonClient();
+    const st = await client.status({
+      endpoint: { url: oldHost, token: "old-host-tok" },
+      machineSecret: "sec",
+      onTokenExpired: async () => ({ url: newHost, token: "new-host-tok" }),
+    });
+    expect(hitNewHost).toBe(true);
+    expect(st.sandboxId).toBe("sb-2");
+  });
+
+  test("rejects JSON array responses where an object is expected", async () => {
+    const baseUrl = startFakeServer(() => Response.json([1, 2, 3]));
+    const client = new HttpDaemonClient();
+    await expect(client.status({ endpoint: { url: baseUrl, token: "ct" }, machineSecret: "sec" })).rejects.toThrow(
+      DaemonError,
+    );
+  });
+
+  test("redacts secrets on invalid endpoint URL, network failure, and response body read failure", async () => {
+    const secret = "machine-sec-leak-1";
+    const tok = "connect-tok-leak-1";
+
+    // Invalid endpoint URL containing secret
+    const badUrlClient = new HttpDaemonClient();
+    try {
+      await badUrlClient.status({ endpoint: { url: `not a url ${tok}`, token: tok }, machineSecret: secret });
+      throw new Error("expected throw");
+    } catch (e) {
+      expect((e as Error).message).not.toContain(tok);
+      expect((e as Error).message).not.toContain(secret);
+    }
+
+    // Network failure echoing token
+    const netFailClient = new HttpDaemonClient({
+      fetch: (async () => {
+        throw new Error(`connect failed for _modal_connect_token=${tok} and ${secret}`);
+      }) as unknown as typeof globalThis.fetch,
+    });
+    try {
+      await netFailClient.status({ endpoint: { url: "http://127.0.0.1:1", token: tok }, machineSecret: secret });
+      throw new Error("expected throw");
+    } catch (e) {
+      expect((e as Error).message).not.toContain(tok);
+      expect((e as Error).message).not.toContain(secret);
+      expect((e as Error).message).toContain("[REDACTED]");
+    }
+
+    // Body read failure echoing token
+    const bodyFailClient = new HttpDaemonClient({
+      fetch: (async () =>
+        ({
+          status: 200,
+          ok: true,
+          headers: new Headers(),
+          text: async () => {
+            throw new Error(`stream aborted with ${tok} and ${secret}`);
+          },
+        }) as unknown as Response) as unknown as typeof globalThis.fetch,
+    });
+    try {
+      await bodyFailClient.status({ endpoint: { url: "http://127.0.0.1:1", token: tok }, machineSecret: secret });
+      throw new Error("expected throw");
+    } catch (e) {
+      expect((e as Error).message).not.toContain(tok);
+      expect((e as Error).message).not.toContain(secret);
+      expect((e as Error).message).toContain("[REDACTED]");
+    }
   });
 
   test("redacts connect token, machine secret and upstream token from error messages", async () => {

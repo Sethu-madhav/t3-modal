@@ -364,4 +364,216 @@ describe("ControllerCloud", () => {
       "Bearer [REDACTED] and _modal_connect_token=[REDACTED]&foo=1",
     );
   });
+
+  test("waitOp retries transient 502, 503, 504, state_locked, invalid_json and network errors until done", async () => {
+    let attempt = 0;
+    const slept: number[] = [];
+    let now = 0;
+    const cloud = new ControllerCloud({
+      baseUrl: "http://127.0.0.1:1",
+      adminToken: "adm",
+      clock: () => now,
+      sleep: async (ms) => {
+        slept.push(ms);
+        now += ms;
+      },
+      fetch: (async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return Response.json({ error: "state_locked", message: "held" }, { status: 503, headers: { "retry-after": "3" } });
+        }
+        if (attempt === 2) {
+          return Response.json({ error: "bad_gateway", message: "proxy" }, { status: 502 });
+        }
+        if (attempt === 3) {
+          return new Response("Gateway Timeout", { status: 504 });
+        }
+        if (attempt === 4) {
+          return new Response("not-json", { status: 200 });
+        }
+        if (attempt === 5) {
+          throw new Error("ECONNRESET");
+        }
+        return Response.json({ id: "op_1", kind: "wake", machineId: "m_1", status: "done", error: null });
+      }) as unknown as typeof globalThis.fetch,
+    });
+
+    const result = await cloud.waitOp("op_1", { intervalMs: 500, timeoutMs: 20_000 });
+    expect(result.status).toBe("done");
+    expect(attempt).toBe(6);
+    expect(slept).toEqual([3_000, 500, 500, 500, 500]);
+  });
+
+  test("waitOp throws OpTimeoutError when transient errors continue past timeoutMs", async () => {
+    let now = 0;
+    const cloud = new ControllerCloud({
+      baseUrl: "http://127.0.0.1:1",
+      adminToken: "adm",
+      clock: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      fetch: (async () => Response.json({ error: "bad_gateway" }, { status: 502 })) as unknown as typeof globalThis.fetch,
+    });
+
+    await expect(cloud.waitOp("op_t", { intervalMs: 400, timeoutMs: 1_000 })).rejects.toThrow(OpTimeoutError);
+  });
+
+  test("waitOp fails fast on permanent 4xx errors without retrying", async () => {
+    for (const [status, code, ErrClass] of [
+      [401, "unauthorized", UnauthorizedError],
+      [404, "not_found", NotFoundError],
+      [400, "invalid", ValidationError],
+      [403, "forbidden", CloudError],
+    ] as const) {
+      let calls = 0;
+      const slept: number[] = [];
+      const cloud = new ControllerCloud({
+        baseUrl: "http://127.0.0.1:1",
+        adminToken: "adm",
+        sleep: async (ms) => {
+          slept.push(ms);
+        },
+        fetch: (async () => {
+          calls += 1;
+          return Response.json({ error: code, message: code }, { status });
+        }) as unknown as typeof globalThis.fetch,
+      });
+
+      await expect(cloud.waitOp("op_perm", { intervalMs: 100, timeoutMs: 5_000 })).rejects.toThrow(ErrClass);
+      expect(calls).toBe(1);
+      expect(slept).toEqual([]);
+    }
+  });
+
+  test("waitOp validates intervalMs and timeoutMs, rejects unknown op status, and caps per-poll timeout", async () => {
+    const cloud = new ControllerCloud({
+      baseUrl: "http://127.0.0.1:1",
+      adminToken: "adm",
+      fetch: (async () =>
+        Response.json({ id: "op_weird", kind: "wake", machineId: "m_1", status: "queued", error: null })) as unknown as typeof globalThis.fetch,
+    });
+
+    await expect(cloud.waitOp("op_1", { intervalMs: 0 })).rejects.toThrow(/intervalMs/i);
+    await expect(cloud.waitOp("op_1", { intervalMs: -10 })).rejects.toThrow(/intervalMs/i);
+    await expect(cloud.waitOp("op_1", { timeoutMs: -1 })).rejects.toThrow(/timeoutMs/i);
+    await expect(cloud.waitOp("op_weird", { intervalMs: 100, timeoutMs: 1_000 })).rejects.toThrow(CloudError);
+
+    // Cap per-poll request timeout to remaining waitOp budget
+    const slowBase = startFakeController(async () => {
+      await Bun.sleep(250);
+      return Response.json({ id: "op_slow", kind: "wake", machineId: "m_1", status: "done", error: null });
+    });
+    const cappedCloud = new ControllerCloud({
+      baseUrl: slowBase,
+      adminToken: "adm",
+      requestTimeoutMs: 60_000,
+    });
+    const t0 = Date.now();
+    await expect(cappedCloud.waitOp("op_slow", { intervalMs: 50, timeoutMs: 60 })).rejects.toThrow(OpTimeoutError);
+    expect(Date.now() - t0).toBeLessThan(220);
+  });
+
+  test("redacts adminToken from OpFailedError.op and from response body read failures", async () => {
+    const adminToken = "adm-secret-for-op-and-body";
+    const opCloud = new ControllerCloud({
+      baseUrl: "http://127.0.0.1:1",
+      adminToken,
+      fetch: (async () =>
+        Response.json({
+          id: "op_bad",
+          kind: "create",
+          machineId: "m_1",
+          status: "failed",
+          error: `boom with ${adminToken}`,
+        })) as unknown as typeof globalThis.fetch,
+    });
+
+    try {
+      await opCloud.waitOp("op_bad", { intervalMs: 50, timeoutMs: 500 });
+      throw new Error("expected throw");
+    } catch (e) {
+      expect(e).toBeInstanceOf(OpFailedError);
+      const err = e as OpFailedError;
+      expect(err.message).not.toContain(adminToken);
+      expect(err.op.error).not.toContain(adminToken);
+      expect(err.op.error).toContain("[REDACTED]");
+    }
+
+    const bodyFailCloud = new ControllerCloud({
+      baseUrl: "http://127.0.0.1:1",
+      adminToken,
+      fetch: (async () =>
+        ({
+          status: 200,
+          ok: true,
+          headers: new Headers(),
+          text: async () => {
+            throw new Error(`read failed ${adminToken}`);
+          },
+        }) as unknown as Response) as unknown as typeof globalThis.fetch,
+    });
+    try {
+      await bodyFailCloud.version();
+      throw new Error("expected throw");
+    } catch (e) {
+      expect((e as Error).message).not.toContain(adminToken);
+      expect((e as Error).message).toContain("[REDACTED]");
+    }
+  });
+
+  test("list cancels response body on 404/405 fallback, validates parsed.machines, and propagates non-404/405 errors", async () => {
+    let cancelled = false;
+    const cancelCloud = new ControllerCloud({
+      baseUrl: "http://127.0.0.1:1",
+      adminToken: "adm",
+      fetch: (async (input: string | URL | Request) => {
+        const u = new URL(String(input));
+        if (u.pathname === "/machines") {
+          return {
+            status: 405,
+            ok: false,
+            headers: new Headers(),
+            body: {
+              cancel: async () => {
+                cancelled = true;
+              },
+            },
+            text: async () => "",
+          } as unknown as Response;
+        }
+        return Response.json(sampleMachine({ id: "m_1" }));
+      }) as unknown as typeof globalThis.fetch,
+    });
+    const res = await cancelCloud.list(["m_1"]);
+    expect(cancelled).toBe(true);
+    expect(res.machines.map((m) => m.id)).toEqual(["m_1"]);
+
+    const badShapeUrl = startFakeController(() => Response.json({ machines: "not-an-array" }));
+    const badShapeCloud = new ControllerCloud({ baseUrl: badShapeUrl, adminToken: "adm" });
+    await expect(badShapeCloud.list()).rejects.toThrow(CloudError);
+
+    const errUrl = startFakeController(() => Response.json({ error: "unauthorized" }, { status: 401 }));
+    const errCloud = new ControllerCloud({ baseUrl: errUrl, adminToken: "adm" });
+    await expect(errCloud.list(["m_1"])).rejects.toThrow(UnauthorizedError);
+  });
+
+  test("StateLockedError defaults retryAfterSecs to 2 when Retry-After header is missing or invalid", async () => {
+    const baseUrl = startFakeController((_req, url) =>
+      url.pathname === "/machines/missing"
+        ? Response.json({ error: "state_locked", message: "held" }, { status: 503 })
+        : Response.json({ error: "state_locked", message: "held" }, { status: 503, headers: { "retry-after": "abc" } }),
+    );
+    const cloud = new ControllerCloud({ baseUrl, adminToken: "adm" });
+
+    for (const id of ["missing", "invalid"]) {
+      try {
+        await cloud.status(id);
+        throw new Error("expected throw");
+      } catch (e) {
+        expect(e).toBeInstanceOf(StateLockedError);
+        expect((e as StateLockedError).retryAfterSecs).toBe(2);
+      }
+    }
+  });
 });

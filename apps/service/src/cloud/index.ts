@@ -257,33 +257,73 @@ export class ControllerCloud implements Cloud {
   async list(knownIds: readonly string[] = []): Promise<ListMachinesResult> {
     const res = await this.rawRequest("GET", "/machines");
     if (res.status === 405 || res.status === 404) {
+      await res.body?.cancel().catch(() => {});
       return this.listByIds(knownIds);
     }
-    const parsed = await this.parseJsonOrThrow<ControllerMachine[] | { machines: ControllerMachine[] }>(res);
-    const machines = Array.isArray(parsed) ? parsed : parsed.machines;
+    const parsed = await this.parseJsonOrThrow<unknown>(res);
+    let machines: ControllerMachine[];
+    if (Array.isArray(parsed)) {
+      machines = parsed as ControllerMachine[];
+    } else if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      Array.isArray((parsed as { machines?: unknown }).machines)
+    ) {
+      machines = (parsed as { machines: ControllerMachine[] }).machines;
+    } else {
+      throw new CloudError(502, "invalid_response", "controller GET /machines returned unexpected JSON shape");
+    }
     const present = new Set(machines.map((m) => m.id));
     const missingIds = [...new Set(knownIds)].filter((id) => !present.has(id));
     return { machines, missingIds };
   }
 
   async op(opId: string): Promise<ControllerOp> {
-    const { body } = await this.requestJson<ControllerOp>("GET", `/ops/${encodeURIComponent(opId)}`);
-    return body;
+    return this.fetchOp(opId, this.requestTimeoutMs);
   }
 
   async waitOp(opId: string, opts: WaitOpOptions = {}): Promise<ControllerOp> {
     const intervalMs = opts.intervalMs ?? DEFAULT_OP_POLL_MS;
     const timeoutMs = opts.timeoutMs ?? DEFAULT_OP_TIMEOUT_MS;
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+      throw new RangeError("intervalMs must be a finite number greater than 0");
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      throw new RangeError("timeoutMs must be a finite number greater than or equal to 0");
+    }
     const startedAt = this.clock();
 
     for (;;) {
-      const current = await this.op(opId);
+      const beforePollElapsed = this.clock() - startedAt;
+      const pollTimeoutMs = Math.min(this.requestTimeoutMs, Math.max(1, timeoutMs - beforePollElapsed));
+      let current: ControllerOp;
+      try {
+        current = await this.fetchOp(opId, pollTimeoutMs);
+      } catch (err) {
+        if (!isTransientPollError(err)) {
+          throw err;
+        }
+        const elapsed = this.clock() - startedAt;
+        if (elapsed >= timeoutMs) {
+          throw new OpTimeoutError(opId, timeoutMs);
+        }
+        const desiredDelay =
+          err instanceof StateLockedError ? Math.max(intervalMs, err.retryAfterSecs * 1000) : intervalMs;
+        await this.sleepFn(Math.min(desiredDelay, timeoutMs - elapsed));
+        continue;
+      }
+
       if (current.status === "done") {
         return current;
       }
       if (current.status === "failed") {
-        const reason = this.redact(current.error ?? `operation ${opId} failed`);
-        throw new OpFailedError(opId, reason, current);
+        const redactedError = current.error === null ? null : this.redact(current.error);
+        const redactedOp: ControllerOp = { ...current, error: redactedError };
+        const reason = redactedError ?? `operation ${opId} failed`;
+        throw new OpFailedError(opId, reason, redactedOp);
+      }
+      if (current.status !== "running") {
+        throw new CloudError(502, "invalid_op_status", `unexpected status ${String(current.status)} for operation ${opId}`);
       }
       const elapsed = this.clock() - startedAt;
       if (elapsed >= timeoutMs) {
@@ -304,6 +344,11 @@ export class ControllerCloud implements Cloud {
     return body;
   }
 
+  private async fetchOp(opId: string, timeoutMs: number): Promise<ControllerOp> {
+    const { body } = await this.requestJson<ControllerOp>("GET", `/ops/${encodeURIComponent(opId)}`, undefined, timeoutMs);
+    return body;
+  }
+
   private async listByIds(knownIds: readonly string[]): Promise<ListMachinesResult> {
     const machines: ControllerMachine[] = [];
     const missingIds: string[] = [];
@@ -321,14 +366,14 @@ export class ControllerCloud implements Cloud {
     return { machines, missingIds };
   }
 
-  private async rawRequest(method: string, path: string, payload?: unknown): Promise<Response> {
+  private async rawRequest(method: string, path: string, payload?: unknown, timeoutMs = this.requestTimeoutMs): Promise<Response> {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.adminToken}`,
     };
     const init: RequestInit = {
       method,
       headers,
-      signal: AbortSignal.timeout(this.requestTimeoutMs),
+      signal: AbortSignal.timeout(timeoutMs),
     };
     if (payload !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -342,14 +387,25 @@ export class ControllerCloud implements Cloud {
     }
   }
 
-  private async requestJson<T>(method: string, path: string, payload?: unknown): Promise<{ status: number; body: T }> {
-    const res = await this.rawRequest(method, path, payload);
+  private async requestJson<T>(
+    method: string,
+    path: string,
+    payload?: unknown,
+    timeoutMs = this.requestTimeoutMs,
+  ): Promise<{ status: number; body: T }> {
+    const res = await this.rawRequest(method, path, payload, timeoutMs);
     const body = await this.parseJsonOrThrow<T>(res);
     return { status: res.status, body };
   }
 
   private async parseJsonOrThrow<T>(res: Response): Promise<T> {
-    const text = await res.text();
+    let text: string;
+    try {
+      text = await res.text();
+    } catch (e) {
+      const detail = this.redact(e instanceof Error ? e.message : String(e));
+      throw new Error(`reading controller response failed: ${detail}`);
+    }
     let parsed: unknown = null;
     if (text !== "") {
       try {
@@ -405,4 +461,14 @@ export class ControllerCloud implements Cloud {
   private redact(text: string): string {
     return redactSecrets(text, [this.adminToken]);
   }
+}
+
+function isTransientPollError(err: unknown): boolean {
+  if (err instanceof StateLockedError || err instanceof BadGatewayError) {
+    return true;
+  }
+  if (err instanceof CloudError) {
+    return err.status === 503 || err.status === 504 || err.code === "invalid_json";
+  }
+  return err instanceof Error;
 }
