@@ -1,7 +1,7 @@
 // apps/daemon/src/main.ts
 import { readFileSync as readFileSync6 } from "node:fs";
 import { availableParallelism, homedir } from "node:os";
-import { join as join3 } from "node:path";
+import { join as join4 } from "node:path";
 
 // apps/daemon/src/heartbeat.ts
 import { randomBytes } from "node:crypto";
@@ -1060,10 +1060,12 @@ function drainRequest(body) {
     return { wakeAfter: false };
   if (typeof body !== "object" || Array.isArray(body))
     return null;
-  const { wakeAfter = false, mode = "disk" } = body;
-  if (typeof wakeAfter !== "boolean" || mode !== "disk")
+  const { wakeAfter = false, mode } = body;
+  if (typeof wakeAfter !== "boolean")
     return null;
-  return { wakeAfter };
+  if (mode !== undefined && mode !== "disk" && mode !== "memory")
+    return null;
+  return mode === undefined ? { wakeAfter } : { wakeAfter, mode };
 }
 function sleepAckSequence(body) {
   if (typeof body !== "object" || body === null || Array.isArray(body))
@@ -1118,10 +1120,69 @@ function send(res, status, body, headers = {}) {
 // apps/daemon/src/sleep.ts
 import { execFile as execFile2 } from "node:child_process";
 import { randomBytes as randomBytes2 } from "node:crypto";
-import { existsSync as existsSync2, mkdirSync as mkdirSync4, readFileSync as readFileSync5, renameSync as renameSync3, rmSync as rmSync4, writeFileSync as writeFileSync5 } from "node:fs";
+import { existsSync as existsSync3, mkdirSync as mkdirSync5, readFileSync as readFileSync5, renameSync as renameSync4, rmSync as rmSync5, writeFileSync as writeFileSync6 } from "node:fs";
 import { dirname as dirname3 } from "node:path";
-import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+
+// apps/daemon/src/backup.ts
+import { chmodSync as chmodSync2, existsSync as existsSync2, mkdirSync as mkdirSync4, readdirSync, renameSync as renameSync3, rmSync as rmSync4, writeFileSync as writeFileSync5 } from "node:fs";
+import { join as join3 } from "node:path";
+import { backup, DatabaseSync as DatabaseSync2 } from "node:sqlite";
+var DB_BACKUP_NAME = "statev2.backup.sqlite";
+var DB_BACKUP_MARKER_NAME = "db-backup.marker";
+var DEFAULT_BACKUP_TIMEOUT_MS = 5000;
+async function backupDatabase(opts) {
+  const backupPath = join3(opts.stateDir, DB_BACKUP_NAME);
+  const markerPath = join3(opts.stateDir, DB_BACKUP_MARKER_NAME);
+  rmSync4(markerPath, { force: true });
+  if (!existsSync2(opts.dbPath)) {
+    clearDatabaseBackup(opts.stateDir);
+    return "missing";
+  }
+  mkdirSync4(opts.stateDir, { recursive: true });
+  const backupTmp = join3(opts.stateDir, `${DB_BACKUP_NAME}.${process.pid}.tmp`);
+  const markerTmp = join3(opts.stateDir, `${DB_BACKUP_MARKER_NAME}.${process.pid}.tmp`);
+  const runBackup = opts.backupFn ?? ((sourceDb, destPath) => backup(sourceDb, destPath));
+  rmSync4(backupTmp, { force: true });
+  const sourceDb = new DatabaseSync2(opts.dbPath, { timeout: opts.timeoutMs ?? DEFAULT_BACKUP_TIMEOUT_MS });
+  try {
+    await runBackup(sourceDb, backupTmp);
+    chmodSync2(backupTmp, 384);
+    renameSync3(backupTmp, backupPath);
+    rmSync4(markerTmp, { force: true });
+    writeFileSync5(markerTmp, `${DB_BACKUP_NAME}
+`, { mode: 384 });
+    renameSync3(markerTmp, markerPath);
+    return "backed_up";
+  } catch (e) {
+    rmSync4(backupTmp, { force: true });
+    rmSync4(markerTmp, { force: true });
+    rmSync4(markerPath, { force: true });
+    throw e;
+  } finally {
+    sourceDb.close();
+  }
+}
+function clearDatabaseBackup(stateDir) {
+  rmSync4(join3(stateDir, DB_BACKUP_MARKER_NAME), { force: true });
+  rmSync4(join3(stateDir, DB_BACKUP_NAME), { force: true });
+  let entries;
+  try {
+    entries = readdirSync(stateDir);
+  } catch {
+    return;
+  }
+  const backupPrefix = `${DB_BACKUP_NAME}.`;
+  const markerPrefix = `${DB_BACKUP_MARKER_NAME}.`;
+  for (const name of entries) {
+    if (name.endsWith(".tmp") && (name.startsWith(backupPrefix) || name.startsWith(markerPrefix))) {
+      rmSync4(join3(stateDir, name), { force: true });
+    }
+  }
+}
+
+// apps/daemon/src/sleep.ts
 var DEFAULT_IDLE_BEFORE_STANDBY_MS = 5 * 60000;
 var DEFAULT_STANDBY_MS = 60 * 60000;
 var DEFAULT_DRAIN_TIMEOUT_MS = 30000;
@@ -1141,9 +1202,9 @@ function defaultSync() {
   });
 }
 function defaultWalCheckpoint(dbPath, log) {
-  if (!existsSync2(dbPath))
+  if (!existsSync3(dbPath))
     return;
-  const db = new DatabaseSync2(dbPath, { timeout: 5000 });
+  const db = new DatabaseSync3(dbPath, { timeout: 5000 });
   try {
     const row = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
     if (row && row.busy !== 0)
@@ -1153,8 +1214,13 @@ function defaultWalCheckpoint(dbPath, log) {
   }
 }
 function createSleeper(opts) {
+  const stateDir = opts.stateDir ?? dirname3(opts.sequencePath);
   const syncDisk = opts.sync ?? defaultSync;
   const checkpointWal = opts.walCheckpoint ?? ((path) => defaultWalCheckpoint(path, opts.log));
+  const backupDb = opts.backupDb ?? (async () => {
+    await backupDatabase({ dbPath: opts.dbPath, stateDir });
+  });
+  const clearBackup = opts.clearBackup ?? (() => clearDatabaseBackup(stateDir));
   const opPollMs = opts.opPollMs ?? DEFAULT_OP_POLL_MS;
   const opTimeoutMs = opts.opTimeoutMs ?? DEFAULT_OP_TIMEOUT_MS;
   const stoppingRecoveryMs = opts.stoppingRecoveryMs ?? DEFAULT_STOPPING_RECOVERY_MS;
@@ -1174,10 +1240,18 @@ function createSleeper(opts) {
   let inFlightIdleTick = Promise.resolve();
   let closed = false;
   const closeController = new AbortController;
-  function readTimers() {
+  function safeClearBackup() {
+    try {
+      clearBackup();
+    } catch (e) {
+      opts.log(`failed to clear database backup: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  function readConfig() {
     let idleBeforeStandbyMs = opts.timers?.idleBeforeStandbyMs ?? DEFAULT_IDLE_BEFORE_STANDBY_MS;
     let standbyMs = opts.timers?.standbyMs ?? DEFAULT_STANDBY_MS;
     let drainTimeoutMs = opts.timers?.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
+    let memorySleep = opts.memorySleep ?? true;
     try {
       const parsed = JSON.parse(readFileSync5(opts.configPath, "utf8"));
       if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
@@ -1191,9 +1265,12 @@ function createSleeper(opts) {
         if (typeof cfg.drainTimeoutSecs === "number" && Number.isFinite(cfg.drainTimeoutSecs) && cfg.drainTimeoutSecs >= 0 && cfg.drainTimeoutSecs <= MAX_DRAIN_TIMEOUT_SECS) {
           drainTimeoutMs = cfg.drainTimeoutSecs * 1000;
         }
+        if (typeof cfg.memorySleep === "boolean") {
+          memorySleep = cfg.memorySleep;
+        }
       }
     } catch {}
-    return { idleBeforeStandbyMs, standbyMs, drainTimeoutMs };
+    return { idleBeforeStandbyMs, standbyMs, drainTimeoutMs, memorySleep };
   }
   function nextSequence() {
     let stored = 0;
@@ -1208,12 +1285,12 @@ function createSleeper(opts) {
     const next = Math.max(stored, lastSequence) + 1;
     lastSequence = next;
     try {
-      mkdirSync4(dirname3(opts.sequencePath), { recursive: true });
+      mkdirSync5(dirname3(opts.sequencePath), { recursive: true });
       const tmp = `${opts.sequencePath}.${process.pid}.tmp`;
-      rmSync4(tmp, { force: true });
-      writeFileSync5(tmp, `${next}
+      rmSync5(tmp, { force: true });
+      writeFileSync6(tmp, `${next}
 `, { mode: 384 });
-      renameSync3(tmp, opts.sequencePath);
+      renameSync4(tmp, opts.sequencePath);
     } catch (e) {
       opts.log(`sleep sequence not saved: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -1230,7 +1307,7 @@ function createSleeper(opts) {
       await delay(ms, undefined, { signal: combined });
     } catch {}
   }
-  async function signedFetch(method, path, payload) {
+  async function signedFetch(method, path, payload, signal) {
     const body = payload === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(payload));
     const timestamp = Math.floor(opts.clock() / 1000);
     const nonce = randomBytes2(16).toString("hex");
@@ -1242,11 +1319,12 @@ function createSleeper(opts) {
     };
     if (payload !== undefined)
       headers["content-type"] = "application/json";
+    const signals = signal ? [AbortSignal.timeout(30000), closeController.signal, signal] : [AbortSignal.timeout(30000), closeController.signal];
     return fetch(new URL(path, opts.controllerUrl), {
       method,
       body: payload === undefined ? undefined : body,
       headers,
-      signal: AbortSignal.any([AbortSignal.timeout(30000), closeController.signal])
+      signal: AbortSignal.any(signals)
     });
   }
   function cancelToActive(reason) {
@@ -1285,11 +1363,15 @@ function createSleeper(opts) {
       }
     }
   }
-  async function recoverToActive(myRun, resetIdle) {
-    try {
-      await opts.releaseAndStart();
-    } catch (e) {
-      opts.log(`failed to restart T3 after sleep recovery: ${e instanceof Error ? e.message : String(e)}`);
+  async function recoverToActive(myRun, resetIdle, mode) {
+    if (mode === "disk") {
+      try {
+        await opts.releaseAndStart();
+      } catch (e) {
+        opts.log(`failed to restart T3 after sleep recovery: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    } else {
+      safeClearBackup();
     }
     if (myRun !== runId || closed)
       return;
@@ -1300,7 +1382,7 @@ function createSleeper(opts) {
     quiesceCancelled = false;
     phase = "active";
   }
-  async function requestSleep(manifest, myRun) {
+  async function requestSleep(manifest, myRun, stopSignal) {
     const path = `/machines/${opts.machineId}/sleep`;
     const payload = {
       sandboxId,
@@ -1314,7 +1396,7 @@ function createSleeper(opts) {
       if (myRun !== runId || closed)
         return null;
       try {
-        const res = await signedFetch("POST", path, payload);
+        const res = await signedFetch("POST", path, payload, stopSignal);
         if (res.status === 202) {
           const data = await res.json().catch(() => null);
           if (typeof data?.opId === "string" && data.opId !== "")
@@ -1327,26 +1409,28 @@ function createSleeper(opts) {
         if (res.status < 500 && res.status !== 429)
           return null;
       } catch (e) {
+        if (myRun !== runId || closed)
+          return null;
         opts.log(`controller sleep request failed: ${e instanceof Error ? e.message : String(e)}`);
       }
       if (attempt < postRetryDelaysMs.length) {
-        await waitMs(postRetryDelaysMs[attempt]);
+        await waitMs(postRetryDelaysMs[attempt], stopSignal);
       }
     }
     return null;
   }
-  async function waitForSleepOp(opId, myRun) {
+  async function waitForSleepOp(opId, myRun, mode, stopSignal) {
     const stoppingSince = opts.monotonic();
     let doneSince = null;
     const path = `/ops/${opId}`;
     while (myRun === runId && !closed) {
       try {
-        const res = await signedFetch("GET", path);
+        const res = await signedFetch("GET", path, undefined, stopSignal);
         if (res.ok) {
           const op = await res.json().catch(() => null);
           if (op?.status === "failed") {
             opts.log(`sleep operation ${opId} failed: ${typeof op.error === "string" ? op.error : "unknown error"}`);
-            await recoverToActive(myRun, true);
+            await recoverToActive(myRun, true, mode);
             return;
           }
           if (op?.status === "done") {
@@ -1357,26 +1441,28 @@ function createSleeper(opts) {
           opts.log(`sleep operation ${opId} poll answered ${res.status}: ${text}`);
         }
       } catch (e) {
-        if (closed)
+        if (myRun !== runId || closed)
           return;
         opts.log(`sleep operation poll failed: ${e instanceof Error ? e.message : String(e)}`);
       }
+      if (myRun !== runId || closed)
+        return;
       if (doneSince !== null && opts.monotonic() - doneSince >= stoppingRecoveryMs) {
         opts.log(`sandbox still running ${stoppingRecoveryMs / 1000} s after sleep ${opId} finished, returning to active`);
-        await recoverToActive(myRun, true);
+        await recoverToActive(myRun, true, mode);
         return;
       }
       if (opts.monotonic() - stoppingSince >= opTimeoutMs) {
         opts.log(`sleep operation ${opId} timed out after ${opTimeoutMs / 1000} s, returning to active`);
-        await recoverToActive(myRun, true);
+        await recoverToActive(myRun, true, mode);
         return;
       }
-      await waitMs(opPollMs);
+      await waitMs(opPollMs, stopSignal);
     }
   }
-  function startDrain(wakeAfter) {
+  function startDrain(wakeAfter, mode) {
     const myRun = ++runId;
-    const timers = readTimers();
+    const cfg = readConfig();
     const now = opts.clock();
     const sequence = nextSequence();
     const ac = new AbortController;
@@ -1386,14 +1472,14 @@ function createSleeper(opts) {
     drainActivitySeq = opts.idle.activitySeq();
     activeDrain = {
       sequence,
-      mode: "disk",
+      mode,
       wakeAfter,
       startedAt: now,
-      deadlineAt: now + timers.drainTimeoutMs,
+      deadlineAt: now + cfg.drainTimeoutMs,
       acked: false
     };
-    opts.log(`draining for disk sleep sequence ${sequence}${wakeAfter ? " with wakeAfter" : ""}`);
-    runDrainAndSleep(myRun, timers.drainTimeoutMs, ac);
+    opts.log(`draining for ${mode} sleep sequence ${sequence}${wakeAfter ? " with wakeAfter" : ""}`);
+    runDrainAndSleep(myRun, cfg.drainTimeoutMs, ac);
   }
   async function runDrainAndSleep(myRun, drainTimeoutMs, ac) {
     if (drainTimeoutMs > 0) {
@@ -1425,43 +1511,54 @@ function createSleeper(opts) {
     syncCancellation();
     if (myRun !== runId || phase !== "draining" || activeDrain === null)
       return;
+    const mode = activeDrain.mode;
     phase = "quiescing";
-    opts.log(`quiescing for disk sleep sequence ${activeDrain.sequence} (acked=${activeDrain.acked})`);
+    opts.log(`quiescing for ${mode} sleep sequence ${activeDrain.sequence} (acked=${activeDrain.acked})`);
     try {
-      await opts.stopAndHold(ac.signal);
-      if (quiesceCancelled || myRun !== runId || closed) {
-        await recoverToActive(myRun, false);
-        return;
-      }
-      checkpointWal(opts.dbPath);
-      if (quiesceCancelled || myRun !== runId || closed) {
-        await recoverToActive(myRun, false);
-        return;
+      if (mode === "disk") {
+        await opts.stopAndHold(ac.signal);
+        if (quiesceCancelled || myRun !== runId || closed) {
+          await recoverToActive(myRun, false, mode);
+          return;
+        }
+        checkpointWal(opts.dbPath);
+        safeClearBackup();
+        if (quiesceCancelled || myRun !== runId || closed) {
+          await recoverToActive(myRun, false, mode);
+          return;
+        }
+      } else {
+        await backupDb();
+        if (quiesceCancelled || myRun !== runId || closed) {
+          await recoverToActive(myRun, false, mode);
+          return;
+        }
       }
       await syncDisk();
       if (quiesceCancelled || myRun !== runId || closed) {
-        await recoverToActive(myRun, false);
+        await recoverToActive(myRun, false, mode);
         return;
       }
     } catch (e) {
       if (!quiesceCancelled && !closed) {
         opts.log(`quiescing failed: ${e instanceof Error ? e.message : String(e)}`);
       }
-      await recoverToActive(myRun, !quiesceCancelled);
+      await recoverToActive(myRun, !quiesceCancelled, mode);
       return;
     }
     const manifest = { ...activeDrain };
+    const stopAc = new AbortController;
     phase = "stopping";
-    cancelController = null;
-    opts.log(`requesting disk sleep sequence ${manifest.sequence} from controller`);
-    const opId = await requestSleep(manifest, myRun);
+    cancelController = stopAc;
+    opts.log(`requesting ${manifest.mode} sleep sequence ${manifest.sequence} from controller`);
+    const opId = await requestSleep(manifest, myRun, stopAc.signal);
     if (myRun !== runId || closed)
       return;
     if (opId === null) {
-      await recoverToActive(myRun, true);
+      await recoverToActive(myRun, true, manifest.mode);
       return;
     }
-    await waitForSleepOp(opId, myRun);
+    await waitForSleepOp(opId, myRun, manifest.mode, stopAc.signal);
   }
   const isT3Paused = () => phase === "quiescing" || phase === "stopping";
   async function tick() {
@@ -1475,24 +1572,25 @@ function createSleeper(opts) {
     const idleStatus = opts.idle.status();
     const seq = opts.idle.activitySeq();
     const idleMs = opts.idle.idleMs();
-    const timers = readTimers();
+    const cfg = readConfig();
+    const defaultMode = cfg.memorySleep ? "memory" : "disk";
     if (phase === "active") {
-      if (maintenanceDepth === 0 && !idleStatus.busy && idleMs >= timers.idleBeforeStandbyMs) {
-        if (timers.standbyMs > 0) {
+      if (maintenanceDepth === 0 && !idleStatus.busy && idleMs >= cfg.idleBeforeStandbyMs) {
+        if (cfg.standbyMs > 0) {
           phase = "standby";
           standbySince = opts.monotonic();
           standbyActivitySeq = seq;
           opts.log("entered standby");
         } else {
-          startDrain(false);
+          startDrain(false, defaultMode);
         }
       }
     } else if (phase === "standby") {
       if (maintenanceDepth > 0 || idleStatus.busy || seq !== standbyActivitySeq) {
         cancelToActive("machine became active");
-      } else if (opts.monotonic() - standbySince >= timers.standbyMs) {
+      } else if (opts.monotonic() - standbySince >= cfg.standbyMs) {
         standbySince = null;
-        startDrain(false);
+        startDrain(false, defaultMode);
       }
     } else if (phase === "draining") {
       if (maintenanceDepth > 0 || idleStatus.busy || seq !== drainActivitySeq) {
@@ -1507,8 +1605,12 @@ function createSleeper(opts) {
       return { ok: false, error: "busy" };
     }
     if (phase === "draining") {
-      if (wakeAfter && activeDrain && !activeDrain.wakeAfter) {
-        activeDrain = { ...activeDrain, wakeAfter: true };
+      if (activeDrain) {
+        const nextWakeAfter = wakeAfter ? true : activeDrain.wakeAfter;
+        const nextMode = req.mode === "disk" ? "disk" : activeDrain.mode;
+        if (nextWakeAfter !== activeDrain.wakeAfter || nextMode !== activeDrain.mode) {
+          activeDrain = { ...activeDrain, wakeAfter: nextWakeAfter, mode: nextMode };
+        }
       }
       return { ok: true };
     }
@@ -1516,7 +1618,8 @@ function createSleeper(opts) {
       return { ok: false, error: "busy" };
     }
     standbySince = null;
-    startDrain(wakeAfter);
+    const mode = req.mode ?? (readConfig().memorySleep ? "memory" : "disk");
+    startDrain(wakeAfter, mode);
     return { ok: true };
   }
   function sleepAck(sequence) {
@@ -1549,6 +1652,7 @@ function createSleeper(opts) {
   }
   function restored(newSandboxId) {
     sandboxId = newSandboxId;
+    safeClearBackup();
     if (phase === "stopping") {
       runId++;
       cancelController?.abort();
@@ -1590,12 +1694,12 @@ if (missing.length > 0) {
 var env = Object.fromEntries(NAMES.map((name) => [name, process.env[name]]));
 var home = homedir();
 var bootId = readFileSync6("/proc/sys/kernel/random/boot_id", "utf8").trim();
-var restoredPath = join3(home, ".t3modal", "restored.json");
+var restoredPath = join4(home, ".t3modal", "restored.json");
 var savedRestore = loadRestored(restoredPath, bootId);
 var sandboxId = savedRestore?.sandboxId ?? env.MODAL_SANDBOX_ID;
 var startedAt = savedRestore?.startedAt ?? Date.now();
-var configPath = join3(home, ".t3modal", "config.json");
-var dbPath = join3(home, ".t3", "userdata", "statev2.sqlite");
+var configPath = join4(home, ".t3modal", "config.json");
+var dbPath = join4(home, ".t3", "userdata", "statev2.sqlite");
 var idle = createIdle({
   clock: Date.now,
   monotonic: () => performance.now(),
@@ -1604,13 +1708,13 @@ var idle = createIdle({
   dbPath,
   readProcStat: () => readFileSync6("/proc/stat", "utf8"),
   cpuCount: availableParallelism(),
-  keepAwakePath: join3(home, ".t3modal", "keep-awake-until"),
+  keepAwakePath: join4(home, ".t3modal", "keep-awake-until"),
   bootId,
   startedAt,
   log
 });
 var restarter = createRestarter({
-  stateDir: join3(home, ".t3modal"),
+  stateDir: join4(home, ".t3modal"),
   pollMs: 100,
   settleMs: 500,
   killAfterMs: KILL_AFTER_MS,
@@ -1626,7 +1730,8 @@ var sleeper = createSleeper({
   clock: Date.now,
   monotonic: () => performance.now(),
   configPath,
-  sequencePath: join3(home, ".t3modal", "sleep-sequence"),
+  stateDir: join4(home, ".t3modal"),
+  sequencePath: join4(home, ".t3modal", "sleep-sequence"),
   dbPath,
   idle,
   stopAndHold: restarter.stopAndHold,
@@ -1636,7 +1741,7 @@ var sleeper = createSleeper({
 var provisioner = createProvisioner({
   home,
   sourceDir: "/opt/t3modal",
-  t3Bin: join3(home, ".local", "bin", "t3"),
+  t3Bin: join4(home, ".local", "bin", "t3"),
   runningBundle: readFileSync6(process.argv[1]),
   installUrl: "https://t3.codes/install.sh",
   restartT3: restarter.restart,

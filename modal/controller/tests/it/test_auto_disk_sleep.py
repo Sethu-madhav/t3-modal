@@ -93,7 +93,7 @@ def test_an_idle_machine_sleeps_itself_to_disk_wakes_with_its_files_and_limits_w
         wait_for("machine became idle on sandbox 1", lambda: not daemon_call(m1, secret, "GET", "/status")[1]["busy"], 180, 5)
 
         mark = secrets.token_hex(8)
-        short_cfg = json.dumps({"idleBeforeStandbySecs": 5, "standbySecs": 5, "drainTimeoutSecs": 2})
+        short_cfg = json.dumps({"idleBeforeStandbySecs": 5, "standbySecs": 5, "drainTimeoutSecs": 2, "memorySleep": False})
         run_in(
             sb1,
             f"printf '%s\\n' '{mark}' > {MARKER} && chown t3:t3 {MARKER}"
@@ -128,12 +128,12 @@ def test_an_idle_machine_sleeps_itself_to_disk_wakes_with_its_files_and_limits_w
         log("wake after automatic disk sleep kept marker file and restarted T3")
 
         # Restore normal idle timers, end keep-awake, then test POST /drain with wakeAfter: true.
-        long_cfg = json.dumps({"idleBeforeStandbySecs": 300, "standbySecs": 3600, "drainTimeoutSecs": 2})
+        long_cfg = json.dumps({"idleBeforeStandbySecs": 300, "standbySecs": 3600, "drainTimeoutSecs": 2, "memorySleep": False})
         run_in(sb2, f"printf '%s\\n' '{long_cfg}' > {CONFIG} && chown t3:t3 {CONFIG} && chmod 600 {CONFIG}")
         assert daemon_call(m2, secret, "POST", "/keep-awake", {"minutes": 0})[0] == 200
         wait_for("machine idle before wakeAfter drain", lambda: not daemon_call(m2, secret, "GET", "/status")[1]["busy"], 120, 3)
 
-        status, drained = daemon_call(m2, secret, "POST", "/drain", {"wakeAfter": True})
+        status, drained = daemon_call(m2, secret, "POST", "/drain", {"mode": "disk", "wakeAfter": True})
         assert status == 200, drained
         assert drained["phase"] == "draining"
         assert drained["drain"]["wakeAfter"] is True
@@ -153,7 +153,7 @@ def test_an_idle_machine_sleeps_itself_to_disk_wakes_with_its_files_and_limits_w
 
         # A second wakeAfter within 10 minutes must sleep to disk and stay stopped.
         wait_for("machine idle before second wakeAfter drain", lambda: not daemon_call(m3, secret, "GET", "/status")[1]["busy"], 120, 3)
-        status, drained2 = daemon_call(m3, secret, "POST", "/drain", {"wakeAfter": True})
+        status, drained2 = daemon_call(m3, secret, "POST", "/drain", {"mode": "disk", "wakeAfter": True})
         assert status == 200, drained2
         m4 = wait_for("second wakeAfter slept sandbox 3", is_stopped, 6 * 60, 3)
         assert m4["lastSleep"] == {"sequence": 3, "acked": False}

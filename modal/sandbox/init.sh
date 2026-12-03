@@ -22,6 +22,8 @@ set -u
 T3_USER=t3
 T3_HOME=/home/t3
 STATE="$T3_HOME/.t3modal"
+T3_DB="$T3_HOME/.t3/userdata/statev2.sqlite"
+DB_BACKUP_MARKER="$STATE/db-backup.marker"
 LOGS=/var/log/t3modal
 DOCKER_PID=/var/run/docker.pid
 LOG_MAX_BYTES=1048576
@@ -92,9 +94,10 @@ set_up_github() {
 
 # clean_boot_state: prepares a fresh boot from a saved disk snapshot (§7.2). A disk sleep snapshots
 # the disk while t3.hold, docker.pid and PID files exist, and logs grow across snapshots. Remove
-# stale hold and PID files and keep the last 1 MiB of each log before starting the loops.
+# stale hold, PID, and temp backup files and keep the last 1 MiB of each log before starting the loops.
 clean_boot_state() {
-  rm -f "$STATE"/*.hold "$STATE"/*.pid "$STATE"/*.pid.tmp "$DOCKER_PID"
+  rm -f "$STATE"/*.hold "$STATE"/*.pid "$STATE"/*.pid.tmp \
+    "$STATE"/statev2.backup.sqlite.*.tmp "$STATE"/db-backup.marker.*.tmp "$DOCKER_PID"
   for f in "$LOGS"/*.log; do
     [ -f "$f" ] || continue
     size=$(wc -c <"$f" | tr -d ' ')
@@ -102,6 +105,61 @@ clean_boot_state() {
       tail -c "$LOG_MAX_BYTES" "$f" >"$f.tmp" && mv -f "$f.tmp" "$f"
     fi
   done
+}
+
+# restore_db_backup: on a fresh boot from an image taken while T3 kept running (a memory sleep or
+# checkpoint, §4.4, §9.7), replaces statev2.sqlite with the SQLite online backup named in
+# db-backup.marker before T3 starts, and deletes stale -wal, -shm, and -journal sidecars.
+restore_db_backup() {
+  if [ ! -e "$DB_BACKUP_MARKER" ] && [ ! -L "$DB_BACKUP_MARKER" ]; then
+    return 0
+  fi
+  if [ -L "$DB_BACKUP_MARKER" ] || [ ! -f "$DB_BACKUP_MARKER" ]; then
+    echo "$(date -u +%FT%TZ) ignoring invalid database backup marker" >>"$LOGS/supervisor.log"
+    rm -f "$DB_BACKUP_MARKER"
+    return 0
+  fi
+  name=$(head -n 1 "$DB_BACKUP_MARKER" | tr -d '\r')
+  extra=$(sed -n '2p' "$DB_BACKUP_MARKER")
+  case "$name" in
+    ""|"."|".."|*[!A-Za-z0-9._-]*)
+      echo "$(date -u +%FT%TZ) ignoring invalid database backup marker" >>"$LOGS/supervisor.log"
+      rm -f "$DB_BACKUP_MARKER"
+      return 0
+      ;;
+  esac
+  if [ -n "$extra" ]; then
+    echo "$(date -u +%FT%TZ) ignoring invalid database backup marker" >>"$LOGS/supervisor.log"
+    rm -f "$DB_BACKUP_MARKER"
+    return 0
+  fi
+  backup="$STATE/$name"
+  if [ -L "$backup" ] || [ ! -f "$backup" ] || [ ! -s "$backup" ]; then
+    echo "$(date -u +%FT%TZ) ignoring missing or invalid database backup $name" >>"$LOGS/supervisor.log"
+    rm -f "$DB_BACKUP_MARKER"
+    return 0
+  fi
+  db_dir=$(dirname "$T3_DB")
+  created_dir=0
+  if [ ! -d "$db_dir" ]; then
+    if ! mkdir -p "$db_dir" 2>/dev/null; then
+      echo "$(date -u +%FT%TZ) database restore from $name failed" >>"$LOGS/supervisor.log"
+      return 0
+    fi
+    created_dir=1
+  fi
+  if [ -d "$T3_DB" ] || ! mv -f "$backup" "$T3_DB" 2>/dev/null; then
+    echo "$(date -u +%FT%TZ) database restore from $name failed" >>"$LOGS/supervisor.log"
+    return 0
+  fi
+  rm -f "$T3_DB-wal" "$T3_DB-shm" "$T3_DB-journal" "$DB_BACKUP_MARKER"
+  if [ "$created_dir" -eq 1 ]; then
+    chown "$T3_USER:$T3_USER" "$T3_HOME/.t3" "$db_dir" 2>/dev/null ||
+      echo "$(date -u +%FT%TZ) chown $db_dir exited with $?" >>"$LOGS/supervisor.log"
+  fi
+  chown "$T3_USER:$T3_USER" "$T3_DB" 2>/dev/null ||
+    echo "$(date -u +%FT%TZ) chown $T3_DB exited with $?" >>"$LOGS/supervisor.log"
+  echo "$(date -u +%FT%TZ) restored database from $name" >>"$LOGS/supervisor.log"
 }
 
 # supervise <name> <how> <command...>: runs the command, as run_as describes, until the sandbox ends.
@@ -138,6 +196,7 @@ supervise() {
 }
 
 clean_boot_state
+restore_db_backup
 set_up_github
 supervise t3 t3 t3 serve --host 0.0.0.0 --port 3773 &
 # The sh picks the daemon file at each start, so a provisioned daemon replaces the image's one at

@@ -4,6 +4,7 @@ import { connect, type AddressInfo } from "node:net";
 import { after, test } from "node:test";
 import { createServer, type Server } from "node:http";
 import { join } from "node:path";
+import { DB_BACKUP_MARKER_NAME, DB_BACKUP_NAME } from "./backup.ts";
 import { createProvisioner } from "./provision.ts";
 import { loadRestored, saveRestored } from "./restored.ts";
 import { createRestarter } from "./restart.ts";
@@ -72,6 +73,7 @@ async function daemon(
   const idleRoutes = opts.onStatus
     ? { ...idle.idle, status: () => { opts.onStatus!(); return idle.idle.status(); } }
     : idle.idle;
+  const sleepStateDir = tempDir();
   const realSleeper = opts.sleeper
     ? null
     : createSleeper({
@@ -82,7 +84,8 @@ async function daemon(
         clock: () => idle.clock.wall,
         monotonic: () => idle.clock.mono,
         configPath: idle.options.configPath,
-        sequencePath: join(tempDir(), "sleep-sequence"),
+        stateDir: sleepStateDir,
+        sequencePath: join(sleepStateDir, "sleep-sequence"),
         dbPath: idle.db.path,
         idle: idle.idle,
         stopAndHold: async () => {},
@@ -125,7 +128,7 @@ async function daemon(
     fetch(base + path, { ...init, headers: secret === undefined ? {} : { authorization: `Bearer ${secret}` } });
   const post = (path: string, body?: string, secret = SECRET) =>
     fetch(base + path, { method: "POST", body, headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" } }) as Promise<Answer>;
-  return { clock, logs, call, post, idle, sleeper: realSleeper, files, restarts, restores, restoredPath, t3Restarts, port: (server.address() as AddressInfo).port };
+  return { clock, logs, call, post, idle, sleeper: realSleeper, sleepStateDir, files, restarts, restores, restoredPath, t3Restarts, port: (server.address() as AddressInfo).port };
 }
 
 /** Sends request bytes as written, for a request target that fetch refuses to build. */
@@ -973,7 +976,32 @@ test("POST /drain starts draining at once, upgrades wakeAfter while draining, an
   assert.equal(ack.status, 200);
 
   const sent = await ctrl.firstSleep;
-  assert.deepEqual(sent, { sandboxId: "sb-1", sequence: 1, acked: true, mode: "disk", wakeAfter: true });
+  assert.deepEqual(sent, { sandboxId: "sb-1", sequence: 1, acked: true, mode: "memory", wakeAfter: true });
+});
+
+test("POST /drain defaults to memory or config memorySleep false, accepts explicit modes, and upgrades memory to disk", async () => {
+  const ctrl = await sleepController();
+  const { post, idle } = await daemon({ controllerUrl: ctrl.url, sleepOverrides: { timers: { drainTimeoutMs: 60_000 } } });
+
+  const d1 = await post("/drain", JSON.stringify({ mode: "memory" }));
+  assert.equal(d1.status, 200);
+  assert.equal(((await d1.json()).drain as { mode: string }).mode, "memory");
+
+  const d2 = await post("/drain", JSON.stringify({ mode: "disk" }));
+  assert.equal(d2.status, 200);
+  assert.equal(((await d2.json()).drain as { mode: string }).mode, "disk");
+
+  assert.equal((await post("/activity")).status, 200);
+  writeFileSync(idle.options.configPath, JSON.stringify({ t3Token: "tok", memorySleep: false }));
+
+  const d3 = await post("/drain");
+  assert.equal(d3.status, 200);
+  assert.equal(((await d3.json()).drain as { mode: string }).mode, "disk");
+
+  const ack = await post("/sleep-ack", JSON.stringify({ sequence: 2 }));
+  assert.equal(ack.status, 200);
+  const sent = await ctrl.firstSleep;
+  assert.equal(sent.mode, "disk");
 });
 
 test("POST /drain returns 409 busy when the machine is busy, quiescing, or stopping", async () => {
@@ -1016,7 +1044,7 @@ test("POST /drain returns 409 busy when the machine is busy, quiescing, or stopp
 test("POST /drain and POST /sleep-ack reject malformed or invalid bodies with 400 and stale acks with 409", async () => {
   const { post } = await daemon({ sleepOverrides: { timers: { drainTimeoutMs: 60_000 } } });
 
-  for (const body of ["[]", JSON.stringify({ wakeAfter: "yes" }), JSON.stringify({ mode: "memory" }), JSON.stringify({ mode: "bogus" })]) {
+  for (const body of ["[]", JSON.stringify({ wakeAfter: "yes" }), JSON.stringify({ mode: null }), JSON.stringify({ mode: "bogus" })]) {
     const r = await post("/drain", body);
     assert.equal(r.status, 400, body);
     assert.deepEqual(await r.json(), { error: "invalid_drain" });
@@ -1082,11 +1110,23 @@ test("POST /provision and POST /restart-t3 cancel draining and return 409 busy d
   releaseSync();
 });
 
-test("POST /restored updates the sleeper sandboxId so a later drain sleeps the restored sandbox", async () => {
+test("POST /restored updates the sleeper sandboxId, clears pre-sleep backup files, and returns active", async () => {
   const ctrl = await sleepController();
-  const { post } = await daemon({ controllerUrl: ctrl.url, sleepOverrides: { timers: { drainTimeoutMs: 60_000 } } });
+  const { post, sleepStateDir } = await daemon({ controllerUrl: ctrl.url, sleepOverrides: { timers: { drainTimeoutMs: 60_000 } } });
 
-  assert.equal((await post("/restored", JSON.stringify({ sandboxId: "sb-restored", startedAt: T0 + 10_000 }))).status, 200);
+  const markerPath = join(sleepStateDir, DB_BACKUP_MARKER_NAME);
+  const backupPath = join(sleepStateDir, DB_BACKUP_NAME);
+  writeFileSync(markerPath, `${DB_BACKUP_NAME}\n`);
+  writeFileSync(backupPath, "copy");
+
+  const r = await post("/restored", JSON.stringify({ sandboxId: "sb-restored", startedAt: T0 + 10_000 }));
+  assert.equal(r.status, 200);
+  const body = await r.json();
+  assert.equal(body.phase, "active");
+  assert.equal(body.sandboxId, "sb-restored");
+  assert.equal(existsSync(markerPath), false);
+  assert.equal(existsSync(backupPath), false);
+
   assert.equal((await post("/drain")).status, 200);
   assert.equal((await post("/sleep-ack", JSON.stringify({ sequence: 1 }))).status, 200);
 

@@ -1,10 +1,11 @@
 /**
- * The daemon's automatic disk sleep state machine (implementation.md §4.4, §6.6, §7.3, §9.3).
+ * The daemon's automatic sleep state machine (implementation.md §4.4, §6.6, §7.3, §9.3).
  *
  * Phases: active -> standby -> draining -> quiescing -> stopping.
- * Use during standby or draining cancels back to active. Use during quiescing restarts T3 and
- * returns to active. Use during stopping is too late. A failed snapshot or stalled stop restarts T3,
- * resets the idle clock, and returns to active.
+ * Automatic sleeps use memory mode by default (or disk mode when config.json sets memorySleep to
+ * false). Memory sleep keeps T3 running while copying statev2.sqlite with SQLite's online backup
+ * and writing db-backup.marker before sync. Disk sleep stops T3 under t3.hold, checkpoints the
+ * WAL, clears any stale backup files, and syncs.
  */
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -12,14 +13,16 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+import { backupDatabase, clearDatabaseBackup } from "./backup.ts";
 import type { IdleStatus } from "./idle.ts";
 import { sign } from "./signing.ts";
 
 export type SleepPhase = "active" | "standby" | "draining" | "quiescing" | "stopping";
+export type SleepMode = "memory" | "disk";
 
 export type DrainManifest = {
   sequence: number;
-  mode: "disk";
+  mode: SleepMode;
   wakeAfter: boolean;
   startedAt: number;
   deadlineAt: number;
@@ -31,6 +34,8 @@ export type SleepTimers = {
   standbyMs: number;
   drainTimeoutMs: number;
 };
+
+type SleepConfig = SleepTimers & { memorySleep: boolean };
 
 export type SleepIdle = {
   tick: () => Promise<void>;
@@ -48,6 +53,7 @@ export type SleepOptions = {
   clock: () => number;
   monotonic: () => number;
   configPath: string;
+  stateDir?: string;
   sequencePath: string;
   dbPath: string;
   idle: SleepIdle;
@@ -55,6 +61,9 @@ export type SleepOptions = {
   releaseAndStart: () => Promise<number>;
   sync?: () => Promise<void>;
   walCheckpoint?: (dbPath: string) => void;
+  backupDb?: () => Promise<void>;
+  clearBackup?: () => void;
+  memorySleep?: boolean;
   timers?: Partial<SleepTimers>;
   opPollMs?: number;
   opTimeoutMs?: number;
@@ -103,8 +112,13 @@ function defaultWalCheckpoint(dbPath: string, log: (line: string) => void): void
 }
 
 export function createSleeper(opts: SleepOptions) {
+  const stateDir = opts.stateDir ?? dirname(opts.sequencePath);
   const syncDisk = opts.sync ?? defaultSync;
   const checkpointWal = opts.walCheckpoint ?? ((path: string) => defaultWalCheckpoint(path, opts.log));
+  const backupDb = opts.backupDb ?? (async () => {
+    await backupDatabase({ dbPath: opts.dbPath, stateDir });
+  });
+  const clearBackup = opts.clearBackup ?? (() => clearDatabaseBackup(stateDir));
   const opPollMs = opts.opPollMs ?? DEFAULT_OP_POLL_MS;
   const opTimeoutMs = opts.opTimeoutMs ?? DEFAULT_OP_TIMEOUT_MS;
   const stoppingRecoveryMs = opts.stoppingRecoveryMs ?? DEFAULT_STOPPING_RECOVERY_MS;
@@ -126,11 +140,20 @@ export function createSleeper(opts: SleepOptions) {
   let closed = false;
   const closeController = new AbortController();
 
-  /** Reads optional timer overrides from config.json, falling back to defaults for any invalid field. */
-  function readTimers(): SleepTimers {
+  function safeClearBackup(): void {
+    try {
+      clearBackup();
+    } catch (e) {
+      opts.log(`failed to clear database backup: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  /** Reads optional timer and mode overrides from config.json, falling back to defaults for any invalid field. */
+  function readConfig(): SleepConfig {
     let idleBeforeStandbyMs = opts.timers?.idleBeforeStandbyMs ?? DEFAULT_IDLE_BEFORE_STANDBY_MS;
     let standbyMs = opts.timers?.standbyMs ?? DEFAULT_STANDBY_MS;
     let drainTimeoutMs = opts.timers?.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
+    let memorySleep = opts.memorySleep ?? true;
     try {
       const parsed: unknown = JSON.parse(readFileSync(opts.configPath, "utf8"));
       if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
@@ -149,11 +172,14 @@ export function createSleeper(opts: SleepOptions) {
         ) {
           drainTimeoutMs = cfg.drainTimeoutSecs * 1000;
         }
+        if (typeof cfg.memorySleep === "boolean") {
+          memorySleep = cfg.memorySleep;
+        }
       }
     } catch {
       // Missing or unreadable config uses defaults.
     }
-    return { idleBeforeStandbyMs, standbyMs, drainTimeoutMs };
+    return { idleBeforeStandbyMs, standbyMs, drainTimeoutMs, memorySleep };
   }
 
   /** Allocates and atomically persists the next monotonic sleep sequence number. */
@@ -194,7 +220,7 @@ export function createSleeper(opts: SleepOptions) {
     }
   }
 
-  async function signedFetch(method: "GET" | "POST", path: string, payload?: object): Promise<Response> {
+  async function signedFetch(method: "GET" | "POST", path: string, payload?: object, signal?: AbortSignal): Promise<Response> {
     const body = payload === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(payload));
     const timestamp = Math.floor(opts.clock() / 1000);
     const nonce = randomBytes(16).toString("hex");
@@ -205,11 +231,12 @@ export function createSleeper(opts: SleepOptions) {
       "x-t3modal-signature": sign(opts.secret, { method, path, timestamp, nonce, body }),
     };
     if (payload !== undefined) headers["content-type"] = "application/json";
+    const signals = signal ? [AbortSignal.timeout(30_000), closeController.signal, signal] : [AbortSignal.timeout(30_000), closeController.signal];
     return fetch(new URL(path, opts.controllerUrl), {
       method,
       body: payload === undefined ? undefined : body,
       headers,
-      signal: AbortSignal.any([AbortSignal.timeout(30_000), closeController.signal]),
+      signal: AbortSignal.any(signals),
     });
   }
 
@@ -253,11 +280,15 @@ export function createSleeper(opts: SleepOptions) {
     }
   }
 
-  async function recoverToActive(myRun: number, resetIdle: boolean): Promise<void> {
-    try {
-      await opts.releaseAndStart();
-    } catch (e) {
-      opts.log(`failed to restart T3 after sleep recovery: ${e instanceof Error ? e.message : String(e)}`);
+  async function recoverToActive(myRun: number, resetIdle: boolean, mode: SleepMode): Promise<void> {
+    if (mode === "disk") {
+      try {
+        await opts.releaseAndStart();
+      } catch (e) {
+        opts.log(`failed to restart T3 after sleep recovery: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    } else {
+      safeClearBackup();
     }
     if (myRun !== runId || closed) return;
     if (resetIdle) opts.idle.resetIdle();
@@ -267,7 +298,7 @@ export function createSleeper(opts: SleepOptions) {
     phase = "active";
   }
 
-  async function requestSleep(manifest: DrainManifest, myRun: number): Promise<string | null> {
+  async function requestSleep(manifest: DrainManifest, myRun: number, stopSignal: AbortSignal): Promise<string | null> {
     const path = `/machines/${opts.machineId}/sleep`;
     const payload = {
       sandboxId,
@@ -280,7 +311,7 @@ export function createSleeper(opts: SleepOptions) {
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (myRun !== runId || closed) return null;
       try {
-        const res = await signedFetch("POST", path, payload);
+        const res = await signedFetch("POST", path, payload, stopSignal);
         if (res.status === 202) {
           const data = (await res.json().catch(() => null)) as { opId?: unknown } | null;
           if (typeof data?.opId === "string" && data.opId !== "") return data.opId;
@@ -291,27 +322,28 @@ export function createSleeper(opts: SleepOptions) {
         opts.log(`controller sleep answered ${res.status}: ${text}`);
         if (res.status < 500 && res.status !== 429) return null;
       } catch (e) {
+        if (myRun !== runId || closed) return null;
         opts.log(`controller sleep request failed: ${e instanceof Error ? e.message : String(e)}`);
       }
       if (attempt < postRetryDelaysMs.length) {
-        await waitMs(postRetryDelaysMs[attempt]!);
+        await waitMs(postRetryDelaysMs[attempt]!, stopSignal);
       }
     }
     return null;
   }
 
-  async function waitForSleepOp(opId: string, myRun: number): Promise<void> {
+  async function waitForSleepOp(opId: string, myRun: number, mode: SleepMode, stopSignal: AbortSignal): Promise<void> {
     const stoppingSince = opts.monotonic();
     let doneSince: number | null = null;
     const path = `/ops/${opId}`;
     while (myRun === runId && !closed) {
       try {
-        const res = await signedFetch("GET", path);
+        const res = await signedFetch("GET", path, undefined, stopSignal);
         if (res.ok) {
           const op = (await res.json().catch(() => null)) as { status?: unknown; error?: unknown } | null;
           if (op?.status === "failed") {
             opts.log(`sleep operation ${opId} failed: ${typeof op.error === "string" ? op.error : "unknown error"}`);
-            await recoverToActive(myRun, true);
+            await recoverToActive(myRun, true, mode);
             return;
           }
           if (op?.status === "done") {
@@ -322,26 +354,27 @@ export function createSleeper(opts: SleepOptions) {
           opts.log(`sleep operation ${opId} poll answered ${res.status}: ${text}`);
         }
       } catch (e) {
-        if (closed) return;
+        if (myRun !== runId || closed) return;
         opts.log(`sleep operation poll failed: ${e instanceof Error ? e.message : String(e)}`);
       }
+      if (myRun !== runId || closed) return;
       if (doneSince !== null && opts.monotonic() - doneSince >= stoppingRecoveryMs) {
         opts.log(`sandbox still running ${stoppingRecoveryMs / 1000} s after sleep ${opId} finished, returning to active`);
-        await recoverToActive(myRun, true);
+        await recoverToActive(myRun, true, mode);
         return;
       }
       if (opts.monotonic() - stoppingSince >= opTimeoutMs) {
         opts.log(`sleep operation ${opId} timed out after ${opTimeoutMs / 1000} s, returning to active`);
-        await recoverToActive(myRun, true);
+        await recoverToActive(myRun, true, mode);
         return;
       }
-      await waitMs(opPollMs);
+      await waitMs(opPollMs, stopSignal);
     }
   }
 
-  function startDrain(wakeAfter: boolean): void {
+  function startDrain(wakeAfter: boolean, mode: SleepMode): void {
     const myRun = ++runId;
-    const timers = readTimers();
+    const cfg = readConfig();
     const now = opts.clock();
     const sequence = nextSequence();
     const ac = new AbortController();
@@ -351,14 +384,14 @@ export function createSleeper(opts: SleepOptions) {
     drainActivitySeq = opts.idle.activitySeq();
     activeDrain = {
       sequence,
-      mode: "disk",
+      mode,
       wakeAfter,
       startedAt: now,
-      deadlineAt: now + timers.drainTimeoutMs,
+      deadlineAt: now + cfg.drainTimeoutMs,
       acked: false,
     };
-    opts.log(`draining for disk sleep sequence ${sequence}${wakeAfter ? " with wakeAfter" : ""}`);
-    void runDrainAndSleep(myRun, timers.drainTimeoutMs, ac);
+    opts.log(`draining for ${mode} sleep sequence ${sequence}${wakeAfter ? " with wakeAfter" : ""}`);
+    void runDrainAndSleep(myRun, cfg.drainTimeoutMs, ac);
   }
 
   async function runDrainAndSleep(myRun: number, drainTimeoutMs: number, ac: AbortController): Promise<void> {
@@ -389,45 +422,57 @@ export function createSleeper(opts: SleepOptions) {
     syncCancellation();
     if (myRun !== runId || phase !== "draining" || activeDrain === null) return;
 
-    // 2. Quiesce: create t3.hold, stop T3 by PID, checkpoint WAL, and sync.
+    // 2. Quiesce. Disk sleep stops T3, checkpoints WAL, clears stale backups, and syncs.
+    // Memory sleep keeps T3 running, runs SQLite online backup + marker, and syncs.
+    const mode = activeDrain.mode;
     phase = "quiescing";
-    opts.log(`quiescing for disk sleep sequence ${activeDrain.sequence} (acked=${activeDrain.acked})`);
+    opts.log(`quiescing for ${mode} sleep sequence ${activeDrain.sequence} (acked=${activeDrain.acked})`);
     try {
-      await opts.stopAndHold(ac.signal);
-      if (quiesceCancelled || myRun !== runId || closed) {
-        await recoverToActive(myRun, false);
-        return;
-      }
-      checkpointWal(opts.dbPath);
-      if (quiesceCancelled || myRun !== runId || closed) {
-        await recoverToActive(myRun, false);
-        return;
+      if (mode === "disk") {
+        await opts.stopAndHold(ac.signal);
+        if (quiesceCancelled || myRun !== runId || closed) {
+          await recoverToActive(myRun, false, mode);
+          return;
+        }
+        checkpointWal(opts.dbPath);
+        safeClearBackup();
+        if (quiesceCancelled || myRun !== runId || closed) {
+          await recoverToActive(myRun, false, mode);
+          return;
+        }
+      } else {
+        await backupDb();
+        if (quiesceCancelled || myRun !== runId || closed) {
+          await recoverToActive(myRun, false, mode);
+          return;
+        }
       }
       await syncDisk();
       if (quiesceCancelled || myRun !== runId || closed) {
-        await recoverToActive(myRun, false);
+        await recoverToActive(myRun, false, mode);
         return;
       }
     } catch (e) {
       if (!quiesceCancelled && !closed) {
         opts.log(`quiescing failed: ${e instanceof Error ? e.message : String(e)}`);
       }
-      await recoverToActive(myRun, !quiesceCancelled);
+      await recoverToActive(myRun, !quiesceCancelled, mode);
       return;
     }
 
-    // 3. Stopping: point of no return. Ask the controller for a disk sleep and poll the op.
+    // 3. Stopping: point of no return. Ask the controller for a sleep and poll the op.
     const manifest = { ...activeDrain };
+    const stopAc = new AbortController();
     phase = "stopping";
-    cancelController = null;
-    opts.log(`requesting disk sleep sequence ${manifest.sequence} from controller`);
-    const opId = await requestSleep(manifest, myRun);
+    cancelController = stopAc;
+    opts.log(`requesting ${manifest.mode} sleep sequence ${manifest.sequence} from controller`);
+    const opId = await requestSleep(manifest, myRun, stopAc.signal);
     if (myRun !== runId || closed) return;
     if (opId === null) {
-      await recoverToActive(myRun, true);
+      await recoverToActive(myRun, true, manifest.mode);
       return;
     }
-    await waitForSleepOp(opId, myRun);
+    await waitForSleepOp(opId, myRun, manifest.mode, stopAc.signal);
   }
 
   const isT3Paused = (): boolean => phase === "quiescing" || phase === "stopping";
@@ -442,24 +487,25 @@ export function createSleeper(opts: SleepOptions) {
     const idleStatus = opts.idle.status();
     const seq = opts.idle.activitySeq();
     const idleMs = opts.idle.idleMs();
-    const timers = readTimers();
+    const cfg = readConfig();
+    const defaultMode: SleepMode = cfg.memorySleep ? "memory" : "disk";
     if (phase === "active") {
-      if (maintenanceDepth === 0 && !idleStatus.busy && idleMs >= timers.idleBeforeStandbyMs) {
-        if (timers.standbyMs > 0) {
+      if (maintenanceDepth === 0 && !idleStatus.busy && idleMs >= cfg.idleBeforeStandbyMs) {
+        if (cfg.standbyMs > 0) {
           phase = "standby";
           standbySince = opts.monotonic();
           standbyActivitySeq = seq;
           opts.log("entered standby");
         } else {
-          startDrain(false);
+          startDrain(false, defaultMode);
         }
       }
     } else if (phase === "standby") {
       if (maintenanceDepth > 0 || idleStatus.busy || seq !== standbyActivitySeq) {
         cancelToActive("machine became active");
-      } else if (opts.monotonic() - standbySince! >= timers.standbyMs) {
+      } else if (opts.monotonic() - standbySince! >= cfg.standbyMs) {
         standbySince = null;
-        startDrain(false);
+        startDrain(false, defaultMode);
       }
     } else if (phase === "draining") {
       if (maintenanceDepth > 0 || idleStatus.busy || seq !== drainActivitySeq) {
@@ -468,15 +514,19 @@ export function createSleeper(opts: SleepOptions) {
     }
   }
 
-  function drain(req: { wakeAfter?: boolean } = {}): { ok: true } | { ok: false; error: "busy" } {
+  function drain(req: { wakeAfter?: boolean; mode?: SleepMode } = {}): { ok: true } | { ok: false; error: "busy" } {
     const wakeAfter = req.wakeAfter === true;
     syncCancellation();
     if (maintenanceDepth > 0 || phase === "quiescing" || phase === "stopping") {
       return { ok: false, error: "busy" };
     }
     if (phase === "draining") {
-      if (wakeAfter && activeDrain && !activeDrain.wakeAfter) {
-        activeDrain = { ...activeDrain, wakeAfter: true };
+      if (activeDrain) {
+        const nextWakeAfter = wakeAfter ? true : activeDrain.wakeAfter;
+        const nextMode: SleepMode = req.mode === "disk" ? "disk" : activeDrain.mode;
+        if (nextWakeAfter !== activeDrain.wakeAfter || nextMode !== activeDrain.mode) {
+          activeDrain = { ...activeDrain, wakeAfter: nextWakeAfter, mode: nextMode };
+        }
       }
       return { ok: true };
     }
@@ -484,7 +534,8 @@ export function createSleeper(opts: SleepOptions) {
       return { ok: false, error: "busy" };
     }
     standbySince = null;
-    startDrain(wakeAfter);
+    const mode: SleepMode = req.mode ?? (readConfig().memorySleep ? "memory" : "disk");
+    startDrain(wakeAfter, mode);
     return { ok: true };
   }
 
@@ -519,6 +570,7 @@ export function createSleeper(opts: SleepOptions) {
 
   function restored(newSandboxId: string): void {
     sandboxId = newSandboxId;
+    safeClearBackup();
     if (phase === "stopping") {
       runId++;
       cancelController?.abort();
