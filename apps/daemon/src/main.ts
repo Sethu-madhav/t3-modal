@@ -64,10 +64,15 @@ const server = createDaemon({
     log("exiting, so init.sh starts the daemon provisioning installed");
     process.exit(0);
   },
+  // Tells the controller at once, since it refuses the old sandbox's heartbeats and sleeps.
+  onRestored: (sandboxId) => {
+    heartbeat.moveTo(sandboxId);
+    void heartbeat.beat();
+  },
 });
 server.listen(PORT, "0.0.0.0", () => log(`listening on ${PORT}`));
 
-createHeartbeat({
+const heartbeat = createHeartbeat({
   controllerUrl: env.T3MODAL_CONTROLLER_URL,
   machineId: env.T3MODAL_MACHINE_ID,
   sandboxId: env.MODAL_SANDBOX_ID,
@@ -75,7 +80,8 @@ createHeartbeat({
   clock: Date.now,
   log,
   schedule: idle.schedule,
-}).start();
+});
+heartbeat.start();
 
 // One tick at a time, so a slow T3 check never overlaps the next tick.
 async function loop(): Promise<void> {

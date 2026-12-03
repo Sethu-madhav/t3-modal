@@ -73,6 +73,16 @@ test("a heartbeat carries the idle tracker's due work and keep-awake", async () 
   assert.deepEqual(JSON.parse(c.seen[0].body.toString()), { sandboxId: "sb-1", nextDueAt: T0 + 60 * 60_000, keepAwakeUntil: T0 + 5_000 + 30 * 60_000 });
 });
 
+test("after a memory restore, each heartbeat names the new sandbox", async () => {
+  const c = await controller([200, 200]);
+  const hb = heartbeat(c.url);
+
+  hb.moveTo("sb-2");
+  await hb.beat();
+
+  assert.equal(JSON.parse(c.seen[0].body.toString()).sandboxId, "sb-2");
+});
+
 test("each heartbeat uses a new nonce", async () => {
   const c = await controller([200, 200]);
   const hb = heartbeat(c.url);

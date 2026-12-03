@@ -30,6 +30,8 @@ export type DaemonOptions = {
   provisioner: ProvisionRoutes;
   /** Ends this process, so init.sh starts it again from the bundle provisioning installed. */
   restartSelf: () => void;
+  /** A memory restore moved the machine to a new sandbox, with a new start time (§4.4). */
+  onRestored?: (sandboxId: string, startedAt: number) => void;
 };
 
 /** After MAX_FAILURES failed requests within FAILURE_WINDOW_MS, every request gets 429 for LOCKOUT_MS. */
@@ -94,8 +96,30 @@ export function createDaemon(opts: DaemonOptions): Server {
       });
     }
     if (req.method === "POST" && path === "/provision") return provisionRoute(req, res);
+    if (req.method === "POST" && path === "/restored") return void restored(req, res, opts, status);
     return send(res, 404, { error: "not_found" });
   });
+}
+
+/** Modal's sandbox ids, such as sb-a1B2c3, with room to grow. */
+const SANDBOX_ID = /^sb-[0-9A-Za-z]{1,61}$/;
+
+/**
+ * POST /restored {sandboxId, startedAt}: the controller restored this machine from a memory
+ * snapshot into a new sandbox (§4.4). The process kept the old sandbox's id and start time, so the
+ * controller would refuse every heartbeat and sleep without the new id.
+ */
+async function restored(req: IncomingMessage, res: ServerResponse, opts: DaemonOptions, status: () => object): Promise<void> {
+  const body = await readJson(req);
+  if (body === undefined) return send(res, 400, { error: "bad_request" }, { connection: "close" });
+  const { sandboxId, startedAt } = (typeof body === "object" && body !== null ? body : {}) as { sandboxId?: unknown; startedAt?: unknown };
+  if (typeof sandboxId !== "string" || !SANDBOX_ID.test(sandboxId) || !Number.isSafeInteger(startedAt) || (startedAt as number) <= 0) {
+    return send(res, 400, { error: "invalid_restore" });
+  }
+  opts.sandboxId = sandboxId;
+  opts.startedAt = startedAt as number;
+  opts.onRestored?.(sandboxId, startedAt as number);
+  send(res, 200, status());
 }
 
 /**

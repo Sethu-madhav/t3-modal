@@ -18,8 +18,9 @@ function sign(secret, req) {
 // apps/daemon/src/heartbeat.ts
 function createHeartbeat(opts) {
   const path = `/machines/${opts.machineId}/heartbeat`;
+  let sandboxId = opts.sandboxId;
   async function beat() {
-    const body = Buffer.from(JSON.stringify({ sandboxId: opts.sandboxId, ...opts.schedule() }));
+    const body = Buffer.from(JSON.stringify({ sandboxId, ...opts.schedule() }));
     const timestamp = Math.floor(opts.clock() / 1000);
     const nonce = randomBytes(16).toString("hex");
     let res;
@@ -50,7 +51,10 @@ function createHeartbeat(opts) {
     const timer = setInterval(() => void beat(), intervalMs);
     return () => clearInterval(timer);
   }
-  return { beat, start };
+  function moveTo(newSandboxId) {
+    sandboxId = newSandboxId;
+  }
+  return { beat, start, moveTo };
 }
 
 // apps/daemon/src/idle.ts
@@ -611,8 +615,24 @@ function createDaemon(opts) {
     }
     if (req.method === "POST" && path === "/provision")
       return provisionRoute(req, res);
+    if (req.method === "POST" && path === "/restored")
+      return void restored(req, res, opts, status);
     return send(res, 404, { error: "not_found" });
   });
+}
+var SANDBOX_ID = /^sb-[0-9A-Za-z]{1,61}$/;
+async function restored(req, res, opts, status) {
+  const body = await readJson(req);
+  if (body === undefined)
+    return send(res, 400, { error: "bad_request" }, { connection: "close" });
+  const { sandboxId, startedAt } = typeof body === "object" && body !== null ? body : {};
+  if (typeof sandboxId !== "string" || !SANDBOX_ID.test(sandboxId) || !Number.isSafeInteger(startedAt) || startedAt <= 0) {
+    return send(res, 400, { error: "invalid_restore" });
+  }
+  opts.sandboxId = sandboxId;
+  opts.startedAt = startedAt;
+  opts.onRestored?.(sandboxId, startedAt);
+  send(res, 200, status());
 }
 function provisionHandler(opts) {
   let provisioning = Promise.resolve();
@@ -754,10 +774,14 @@ var server = createDaemon({
   restartSelf: () => {
     log("exiting, so init.sh starts the daemon provisioning installed");
     process.exit(0);
+  },
+  onRestored: (sandboxId) => {
+    heartbeat.moveTo(sandboxId);
+    heartbeat.beat();
   }
 });
 server.listen(PORT, "0.0.0.0", () => log(`listening on ${PORT}`));
-createHeartbeat({
+var heartbeat = createHeartbeat({
   controllerUrl: env.T3MODAL_CONTROLLER_URL,
   machineId: env.T3MODAL_MACHINE_ID,
   sandboxId: env.MODAL_SANDBOX_ID,
@@ -765,7 +789,8 @@ createHeartbeat({
   clock: Date.now,
   log,
   schedule: idle.schedule
-}).start();
+});
+heartbeat.start();
 async function loop() {
   await idle.tick().catch((e) => log(`tick failed: ${e instanceof Error ? e.message : String(e)}`));
   setTimeout(loop, TICK_MS);

@@ -79,7 +79,7 @@ def signed_path(scope: dict[str, Any]) -> str:
 
 def machine_view(m) -> dict[str, Any]:
     doc = m.to_json()
-    keys = ("id", "name", "size", "power", "sandboxId", "endpoints", "images", "failedImages", "restoredFromPrevious", "stoppedAt", "error", "lastHeartbeatAt", "nextDueAt", "keepAwakeUntil")
+    keys = ("id", "name", "size", "power", "sandboxId", "endpoints", "images", "failedImages", "restoredFromPrevious", "stoppedAt", "error", "lastHeartbeatAt", "nextDueAt", "keepAwakeUntil", "memoryFallbacks")
     return {k: doc[k] for k in keys}
 
 
@@ -262,10 +262,10 @@ def create_api(
     def sleep(machine_id: str, body: Sleep, request: Request):
         if request.state.caller.machine_id != machine_id:
             raise Forbidden()
-        if body.mode != "disk":  # memory sleeps come with #14
-            return JSONResponse({"error": "invalid_mode", "message": 'mode must be "disk"'}, status_code=400)
+        if body.mode not in ("disk", "memory"):
+            return JSONResponse({"error": "invalid_mode", "message": 'mode must be "disk" or "memory"'}, status_code=400)
         try:
-            op_id = controller.begin_sleep(machine_id, sandbox_id=body.sandboxId)
+            op_id = controller.begin_sleep(machine_id, sandbox_id=body.sandboxId, mode=body.mode)
         except Busy as e:
             return JSONResponse({"error": "busy", "message": str(e)}, status_code=409)
         except StaleSandbox as e:

@@ -19,9 +19,10 @@ export type HeartbeatOptions = {
 
 export function createHeartbeat(opts: HeartbeatOptions) {
   const path = `/machines/${opts.machineId}/heartbeat`;
+  let sandboxId = opts.sandboxId;
 
   async function beat(): Promise<void> {
-    const body = Buffer.from(JSON.stringify({ sandboxId: opts.sandboxId, ...opts.schedule() }));
+    const body = Buffer.from(JSON.stringify({ sandboxId, ...opts.schedule() }));
     const timestamp = Math.floor(opts.clock() / 1000);
     const nonce = randomBytes(16).toString("hex");
     let res: Response;
@@ -54,5 +55,10 @@ export function createHeartbeat(opts: HeartbeatOptions) {
     return () => clearInterval(timer);
   }
 
-  return { beat, start };
+  /** A memory restore moved the machine to a new sandbox, which later heartbeats name (§4.4). */
+  function moveTo(newSandboxId: string): void {
+    sandboxId = newSandboxId;
+  }
+
+  return { beat, start, moveTo };
 }

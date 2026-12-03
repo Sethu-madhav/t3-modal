@@ -39,7 +39,9 @@ async function daemon(opts: { runsInstalled?: boolean; provisioner?: ProvisionRo
       log: (line) => logs.push(line),
     });
   const restarts = { count: 0 };
+  const restores: [string, number][] = [];
   const server: Server = createDaemon({
+    onRestored: (sandboxId, startedAt) => restores.push([sandboxId, startedAt]),
     secret: SECRET,
     machineId: "m_1",
     sandboxId: "sb-1",
@@ -60,7 +62,7 @@ async function daemon(opts: { runsInstalled?: boolean; provisioner?: ProvisionRo
     fetch(base + path, { ...init, headers: secret === undefined ? {} : { authorization: `Bearer ${secret}` } });
   const post = (path: string, body?: string, secret = SECRET) =>
     fetch(base + path, { method: "POST", body, headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" } }) as Promise<Answer>;
-  return { clock, logs, call, post, idle, files, restarts, port: (server.address() as AddressInfo).port };
+  return { clock, logs, call, post, idle, files, restarts, restores, port: (server.address() as AddressInfo).port };
 }
 
 /** Sends request bytes as written, for a request target that fetch refuses to build. */
@@ -215,6 +217,64 @@ test("a body of exactly 64 KB is read, and one byte more isn't", async () => {
   assert.equal((await post("/keep-awake", body(64 * 1024 + 1))).status, 400);
 });
 
+test("POST /restored takes the sandbox id and start time of a memory restore, and /status reports them", async () => {
+  const { post, call, restores } = await daemon();
+
+  const r = await post("/restored", JSON.stringify({ sandboxId: "sb-2", startedAt: T0 + 60_000 }));
+
+  assert.equal(r.status, 200);
+  assert.deepEqual(restores, [["sb-2", T0 + 60_000]]);
+  const status = (await (await call("/status", SECRET)).json()) as Record<string, unknown>;
+  assert.deepEqual([status.sandboxId, status.startedAt], ["sb-2", T0 + 60_000]);
+});
+
+for (const [label, body] of [
+  ["no sandbox id", JSON.stringify({ startedAt: T0 })],
+  ["an empty sandbox id", JSON.stringify({ sandboxId: "", startedAt: T0 })],
+  ["a sandbox id that isn't text", JSON.stringify({ sandboxId: 2, startedAt: T0 })],
+  ["a sandbox id that isn't Modal's", JSON.stringify({ sandboxId: "sb-2\nx", startedAt: T0 })],
+  ["a sandbox id without the sb- prefix", JSON.stringify({ sandboxId: "im-2", startedAt: T0 })],
+  ["a sandbox id with nothing after sb-", JSON.stringify({ sandboxId: "sb-", startedAt: T0 })],
+  ["a sandbox id with a second hyphen", JSON.stringify({ sandboxId: "sb-2-3", startedAt: T0 })],
+  ["a sandbox id over 64 characters", JSON.stringify({ sandboxId: "sb-" + "a".repeat(62), startedAt: T0 })],
+  ["no start time", JSON.stringify({ sandboxId: "sb-2" })],
+  ["a fractional start time", JSON.stringify({ sandboxId: "sb-2", startedAt: T0 + 0.5 })],
+  ["a start time of 0", JSON.stringify({ sandboxId: "sb-2", startedAt: 0 })],
+  ["a negative start time", JSON.stringify({ sandboxId: "sb-2", startedAt: -1 })],
+  ["a start time past MAX_SAFE_INTEGER", JSON.stringify({ sandboxId: "sb-2", startedAt: Number.MAX_SAFE_INTEGER + 1 })],
+  ["a start time as text", JSON.stringify({ sandboxId: "sb-2", startedAt: String(T0) })],
+  ["a body that isn't an object", JSON.stringify(["sb-2", T0])],
+  ["no body", undefined],
+] as const) {
+  test(`POST /restored with ${label} gets 400 and changes nothing`, async () => {
+    const { post, call, restores } = await daemon();
+
+    const r = await post("/restored", body);
+
+    assert.equal(r.status, 400);
+    assert.deepEqual(await r.json(), { error: "invalid_restore" });
+    assert.deepEqual(restores, []);
+    assert.equal(((await (await call("/status", SECRET)).json()) as Record<string, unknown>).sandboxId, "sb-1");
+  });
+}
+
+test("POST /restored with a body that isn't JSON gets 400 bad_request and changes nothing", async () => {
+  const { post, call, restores } = await daemon();
+
+  const r = await post("/restored", "{sandboxId");
+
+  assert.equal(r.status, 400);
+  assert.deepEqual(await r.json(), { error: "bad_request" });
+  assert.deepEqual(restores, []);
+  assert.equal(((await (await call("/status", SECRET)).json()) as Record<string, unknown>).sandboxId, "sb-1");
+});
+
+test("POST /restored takes a sandbox id of 64 characters", async () => {
+  const { post } = await daemon();
+
+  assert.equal((await post("/restored", JSON.stringify({ sandboxId: "sb-" + "a".repeat(61), startedAt: 1 }))).status, 200);
+});
+
 test("POST /activity and /keep-awake need the secret", async () => {
   const { post } = await daemon();
 
@@ -222,6 +282,7 @@ test("POST /activity and /keep-awake need the secret", async () => {
   const r = await post("/keep-awake", JSON.stringify({ minutes: 5 }), "wrong");
   assert.equal(r.status, 401);
   assert.equal((await (await post("/activity")).json()).keepAwakeSecs, 0);
+  assert.equal((await post("/restored", JSON.stringify({ sandboxId: "sb-2", startedAt: T0 }), "wrong")).status, 401);
 });
 
 for (const [label, secret] of [

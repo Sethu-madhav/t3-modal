@@ -8,6 +8,7 @@ real-Modal test suite never touches the real controller, its state or its admin 
 """
 
 import http.client
+import json
 import os
 import re
 import time
@@ -28,7 +29,7 @@ SNAPSHOT_TIMEOUT_S = 600
 # CONTROLLER_REVISION: bump it by 1 on every change to what the controller deploys, so setup
 # redeploys (§6.1). That covers modal/controller, modal/sandbox/daemon.mjs, modal/sandbox/init.sh
 # and the machine image's build, because the image copies modal/sandbox in at deploy.
-REVISION = "18"
+REVISION = "19"
 CLAUDE_CODE_VERSION = "2.1.329"  # pinned per release (§7.1)
 NODE_VERSION = "22.23.5"  # pinned per release (§7.1), as NodeSource's nodejs package NODE_VERSION-1nodesource1
 STATE_ROOT = "/state"
@@ -146,6 +147,46 @@ class ModalCloud:
                 pass
             time.sleep(1)
         return False
+
+    def restore(self, snapshot_id: str, *, args: dict) -> str:
+        from t3modal_controller.controller import SANDBOX_TAG
+
+        try:
+            sb = modal.Sandbox._experimental_from_snapshot(modal.SandboxSnapshot.from_id(snapshot_id), name=args["name"])
+        except modal.exception.AlreadyExistsError:
+            # An earlier run of this wake restored it, as for a create.
+            sb = modal.Sandbox.from_name(APP_NAME, args["name"])
+        # The restore takes a name but no tags. Cost stats and Cleanup find sandboxes by tag (§4.4, §6.4).
+        tags = sb.get_tags()
+        if tags.get(SANDBOX_TAG) != args["tags"][SANDBOX_TAG]:
+            sb.set_tags({**tags, **args["tags"]})
+        return sb.object_id
+
+    def tell_restored(self, sandbox_id: str, daemon, machine_secret: str, *, started_at: int) -> bool:
+        from t3modal_controller.controller import RESTORED_LIMIT_S
+
+        sb = modal.Sandbox.from_id(sandbox_id)
+        url = f"{daemon.url}/restored?" + urllib.parse.urlencode({"_modal_connect_token": daemon.token})
+        body = json.dumps({"sandboxId": sandbox_id, "startedAt": started_at}).encode()
+        headers = {"Authorization": f"Bearer {machine_secret}", "Content-Type": "application/json"}
+        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        # Phase 0 saw T3 answer 0.9 to 1.7 s after a restore, so the daemon has plenty of time.
+        deadline = time.monotonic() + RESTORED_LIMIT_S
+        while time.monotonic() < deadline:
+            if sb.poll() is not None:
+                return False
+            try:
+                with urllib.request.urlopen(request, timeout=5) as reply:
+                    if reply.status == 200:
+                        return True
+            except (OSError, http.client.HTTPException):  # refused, timed out, an error status or a broken reply
+                pass
+            time.sleep(1)
+        return False
+
+    def memory_snapshot(self, sandbox_id: str) -> str:
+        # Modal waits up to 55 s for it, with no way to set a longer limit. Phase 0 measured 3.4 s.
+        return modal.Sandbox.from_id(sandbox_id)._experimental_snapshot().object_id
 
     def snapshot(self, sandbox_id: str) -> str:
         # Phase 0 measured 199 s for 200,000 small files, so the 55 s default is too short (§4.1).

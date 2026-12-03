@@ -220,10 +220,11 @@ def test_a_sleep_after_a_fallback_keeps_the_image_that_booted_and_clears_the_fla
     assert cloud.deleted_images == []
 
 
-def test_a_sleep_in_any_mode_but_disk_is_refused_and_the_machine_keeps_running(client, cloud):
+@pytest.mark.parametrize("mode", ["hibernate", "Memory", ""])
+def test_a_sleep_in_any_mode_but_disk_or_memory_is_refused_and_the_machine_keeps_running(client, cloud, mode):
     machine_id, secret, sandbox_id, _ = a_running_machine(client)
 
-    r = sleep(client, machine_id, secret, sandbox_id, mode="memory")
+    r = sleep(client, machine_id, secret, sandbox_id, mode=mode)
 
     assert r.status_code == 400
     assert r.json()["error"] == "invalid_mode"

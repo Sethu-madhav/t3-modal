@@ -12,6 +12,7 @@ KEPT_IMAGES = 2  # a wake can fall back to the older one (§4.1)
 DUE_WAKE_LEAD_MS = 2 * 60_000  # the timer wakes a machine this long before its work is due (§6.4)
 DUE_WAKE_GIVE_UP_MS = 60 * 60_000  # a due wake that keeps failing is tried until the work is this overdue (§6.4)
 DUE_WAKE_GAP_MS = 15 * 60_000  # the timer wakes a machine for due work at most this often (§15.2)
+MEMORY_CHAIN_MS = 6 * 24 * 3600_000  # Modal keeps a chain's memory snapshots 7 days from its first, so stop at 6 (§4.4)
 DEAD_MARK_MS = 20 * 60_000  # a stopping or checkpointing mark this old means its worker died (§6.2)
 
 Power = Literal["starting", "running", "stopping", "stopped"]  # stopping while a sleep's snapshot runs
@@ -104,6 +105,11 @@ class Machine:
     wake_log: list[int] = field(default_factory=list)  # ms since epoch of the timer's recent due wakes, newest first
     cost_by_day: dict[str, float] = field(default_factory=dict)  # UTC day "YYYY-MM-DD" -> dollars, from per-tag stats (§6.4)
     stats_until: int | None = None  # ms since epoch, the end of the last stats that reached cost_by_day
+    pending_size: str | None = None  # applied at the next wake (§9.5)
+    memory_snapshot_id: str | None = None  # the last memory sleep's snapshot, which a wake can restore (§4.4)
+    memory_chain_started_at: int | None = None  # ms since epoch of the first memory snapshot since the last fresh boot
+    boot_credentials: dict[str, int] | None = None  # each credential kind's set time at the last fresh boot
+    memory_fallbacks: int = 0  # memory snapshots and restores that failed in a row, for the laptop's notification at 3
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -132,6 +138,11 @@ class Machine:
             "wakeLog": list(self.wake_log),
             "costByDay": dict(self.cost_by_day),
             "statsUntil": self.stats_until,
+            "pendingSize": self.pending_size,
+            "memorySnapshotId": self.memory_snapshot_id,
+            "memoryChainStartedAt": self.memory_chain_started_at,
+            "bootCredentials": None if self.boot_credentials is None else dict(self.boot_credentials),
+            "memoryFallbacks": self.memory_fallbacks,
         }
 
     @classmethod
@@ -161,6 +172,11 @@ class Machine:
             wake_log=list(doc.get("wakeLog", [])),
             cost_by_day=dict(doc.get("costByDay", {})),
             stats_until=doc.get("statsUntil"),
+            pending_size=doc.get("pendingSize"),
+            memory_snapshot_id=doc.get("memorySnapshotId"),
+            memory_chain_started_at=doc.get("memoryChainStartedAt"),
+            boot_credentials=None if doc.get("bootCredentials") is None else dict(doc["bootCredentials"]),
+            memory_fallbacks=doc.get("memoryFallbacks", 0),
         )
 
 
@@ -176,9 +192,13 @@ def started(
     resources: Resources,
     now_ms: int,
     failed: tuple[Image, ...] = (),
+    restored: bool = False,
+    credentials: dict[str, int] | None = None,
 ) -> Machine:
     """failed holds the newer images this wake couldn't boot. They move to failed_images, so a later
-    sleep can't prune the image that did boot in their favour."""
+    sleep can't prune the image that did boot in their favour. restored marks a memory restore, which
+    continues the memory chain. A fresh boot ends it and records credentials, the set time of each
+    credential Secret it got."""
     if m.power != "starting":
         raise IllegalTransition(f"machine {m.id} is {m.power}, not starting")
     run = {
@@ -200,6 +220,10 @@ def started(
         failed_images=[*m.failed_images, *failed],
         restored_from_previous=m.restored_from_previous or bool(failed),
         start_op_id=None,
+        memory_snapshot_id=None,  # a restore uses it up, and a fresh boot makes it stale
+        memory_chain_started_at=m.memory_chain_started_at if restored else None,
+        boot_credentials=m.boot_credentials if restored else credentials,
+        memory_fallbacks=0 if restored else m.memory_fallbacks,
     )
 
 
@@ -258,7 +282,88 @@ def slept(m: Machine, *, image: Image, now_ms: int) -> Machine:
         runs=closed_runs(m.runs, now_ms=now_ms),
         images=[image, *m.images][:KEPT_IMAGES],
         restored_from_previous=False,
+        memory_snapshot_id=None,
+        memory_chain_started_at=None,
     )
+
+
+def in_memory_chain(m: Machine, *, now_ms: int) -> bool:
+    """Whether a memory snapshot taken now, or one already taken, is younger than MEMORY_CHAIN_MS
+    counted from its chain's first snapshot. A machine with no chain starts one."""
+    return m.memory_chain_started_at is None or now_ms - m.memory_chain_started_at < MEMORY_CHAIN_MS
+
+
+def can_sleep_in_memory(m: Machine, *, now_ms: int) -> bool:
+    """A memory sleep asked for now goes ahead. Otherwise the sleep is a disk sleep (§4.4). A restore
+    keeps the size, so a pending resize needs a fresh boot."""
+    return m.pending_size is None and in_memory_chain(m, now_ms=now_ms)
+
+
+def can_restore(m: Machine, *, now_ms: int, credentials: dict[str, int]) -> bool:
+    """A wake now restores the machine's memory snapshot. Otherwise it is a fresh boot (§4.4). A
+    restore keeps the environment of the last fresh boot and gets no Secrets, so credentials, each
+    credential Secret's set time now, must match the ones that boot got."""
+    return (
+        m.memory_snapshot_id is not None
+        and m.pending_size is None
+        and in_memory_chain(m, now_ms=now_ms)
+        and m.boot_credentials == credentials
+    )
+
+
+def disk_saved(m: Machine, *, image: Image) -> Machine:
+    """A memory sleep saved the disk. The machine stays stopping while its memory snapshot runs,
+    since the sandbox still runs until that snapshot ends it (§4.4)."""
+    if m.power != "stopping":
+        raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
+    return replace(m, images=[image, *m.images][:KEPT_IMAGES])
+
+
+def memory_slept(m: Machine, *, snapshot_id: str, now_ms: int) -> Machine:
+    """The memory snapshot ended the sandbox. The disk image is already recorded."""
+    if m.power != "stopping":
+        raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
+    return replace(
+        m,
+        power="stopped",
+        sandbox_id=None,
+        endpoints=None,
+        stopped_at=now_ms,
+        stopping_since=None,
+        runs=closed_runs(m.runs, now_ms=now_ms),
+        restored_from_previous=False,
+        memory_snapshot_id=snapshot_id,
+        memory_chain_started_at=now_ms if m.memory_chain_started_at is None else m.memory_chain_started_at,
+        memory_fallbacks=0,
+    )
+
+
+def memory_sleep_failed(m: Machine, *, now_ms: int) -> Machine:
+    """The memory snapshot failed after the disk image was recorded, so the sleep ends as a disk
+    sleep and the next wake is a fresh boot (§4.4)."""
+    if m.power != "stopping":
+        raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
+    return replace(
+        m,
+        power="stopped",
+        sandbox_id=None,
+        endpoints=None,
+        stopped_at=now_ms,
+        stopping_since=None,
+        runs=closed_runs(m.runs, now_ms=now_ms),
+        restored_from_previous=False,
+        memory_snapshot_id=None,
+        memory_chain_started_at=None,
+        memory_fallbacks=m.memory_fallbacks + 1,
+    )
+
+
+def restore_failed(m: Machine, *, op_id: str) -> Machine:
+    """The wake op_id couldn't restore the memory snapshot and goes on to a fresh boot. The snapshot
+    is never tried again, even if that boot fails too (§4.4)."""
+    if m.power != "starting" or m.start_op_id != op_id:
+        raise IllegalTransition(f"machine {m.id} is {m.power} with operation {m.start_op_id}, not starting with {op_id}")
+    return replace(m, memory_snapshot_id=None, memory_fallbacks=m.memory_fallbacks + 1)
 
 
 def sleep_failed(m: Machine) -> Machine:
