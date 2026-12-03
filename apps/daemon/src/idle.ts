@@ -116,9 +116,82 @@ type ShellThread = {
   lineage?: { relationshipToParent?: string | null } | null;
   creationSource?: string;
   pendingBackgroundTasks?: BackgroundTask[];
+  activeProviderThreadId?: string | null;
+  delegatedFrom?: unknown;
+  pendingRuntimeRequest?: { id: string; kind?: string; blocking?: boolean; userOnly?: boolean } | null;
 };
 
 type BackgroundTask = { taskId: string; kind?: string; childThreadId?: string | null; awaited?: boolean };
+
+/** Work a thread holds up: a task from a list, or a row from T3's database. */
+type Work = { kind?: string | null; childThreadId?: string | null };
+
+/** Request kinds T3 settles itself, so nobody is waited on. WORK_BESIDE_PROMPT lists them too. */
+const SELF_SETTLED = ["auth_refresh", "dynamic_tool_call"];
+
+/**
+ * Whether the thread's run stopped at a prompt only a person answers: an approval, or a question it
+ * can't go on past. T3 marks the other questions `blocking: false`, because the run works past
+ * them. Nobody should pay while a person is away, so such a run doesn't hold the machine.
+ */
+function waitsOnPerson(thread: ShellThread): boolean {
+  const request = thread.pendingRuntimeRequest;
+  if (request == null || request.blocking === false) return false;
+  if (SELF_SETTLED.includes(request.kind ?? "")) return false;
+  // A secret or a link card. The shell can't tell them apart, and a link card's agent works on.
+  if (request.userOnly === true) return false;
+  // A delegated child's question goes to the agent that delegated it, here or on another machine.
+  const delegated = thread.lineage?.relationshipToParent === "subagent" || thread.delegatedFrom != null;
+  return !(delegated && request.kind === "user_input");
+}
+
+/**
+ * Work beside a prompt, per waiting thread: a command, a tool or a subagent still running in any run
+ * but a rolled-back one, less the tool the prompt holds up and less a persistent tool, which never
+ * ends. Then the tasks in the provider thread's roster, as Claude's background commands. And a row
+ * for a prompt that isn't in the thread's active run, because it stops nothing there. A prompt
+ * holds up the tool its node hangs under, or the tool in its provider turn with the same native
+ * id. A subagent always counts, since the prompt may be its own while its parent works on. T3's
+ * shell lists none of this while a run is active, so it comes from T3's database. The text has
+ * no substitutions, so the real-Modal test runs it as written against T3's real database.
+ */
+const WORK_BESIDE_PROMPT = `WITH waiting(thread_id, provider_thread_id, run_id, request_id) AS (
+    SELECT json_extract(value, '$.id'), json_extract(value, '$.activeProviderThreadId'),
+      json_extract(value, '$.activeRunId'), json_extract(value, '$.requestId')
+    FROM json_each(?)
+  )
+  SELECT waiting.thread_id AS threadId, item.type AS kind,
+    json_extract(item.payload_json, '$.childThreadId') AS childThreadId
+  FROM waiting
+  JOIN orchestration_v2_projection_turn_items AS item ON item.thread_id = waiting.thread_id
+  LEFT JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
+  WHERE item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+    AND item.status IN ('pending', 'running', 'waiting')
+    AND run.status IS NOT 'rolled_back'
+    AND json_extract(item.payload_json, '$.input.persistent') IS NOT 1
+    AND (item.type = 'subagent' OR NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_runtime_requests AS request
+      JOIN orchestration_v2_projection_nodes AS gate ON gate.node_id = request.node_id
+      WHERE request.thread_id = waiting.thread_id AND request.status = 'pending'
+        AND request.kind NOT IN ('auth_refresh', 'dynamic_tool_call')
+        AND (gate.parent_node_id = item.node_id
+          OR request.provider_turn_id = item.provider_turn_id
+            AND json_extract(request.payload_json, '$.nativeRequestRef.nativeId')
+              = json_extract(item.payload_json, '$.nativeItemRef.nativeId'))
+    ))
+  UNION ALL
+  SELECT waiting.thread_id, json_extract(task.value, '$.kind'), json_extract(task.value, '$.childThreadId')
+  FROM waiting
+  JOIN orchestration_v2_projection_provider_threads AS roster
+    ON roster.thread_id = waiting.thread_id
+    AND roster.provider_thread_id = COALESCE(waiting.provider_thread_id, roster.provider_thread_id)
+  JOIN json_each(roster.payload_json, '$.pendingBackgroundTasks') AS task
+  UNION ALL
+  SELECT waiting.thread_id, 'run', NULL
+  FROM waiting
+  LEFT JOIN orchestration_v2_projection_runtime_requests AS request ON request.runtime_request_id = waiting.request_id
+  LEFT JOIN orchestration_v2_projection_nodes AS gate ON gate.node_id = request.node_id
+  WHERE gate.run_id IS NOT waiting.run_id`;
 
 /** Logs each failure once, until its message changes or the thing works again. */
 function failures(log: (line: string) => void) {
@@ -212,13 +285,51 @@ export function createIdle(opts: IdleOptions) {
     // background agent shows no runs of its own, so it holds the machine through its parent.
     const shell = threads as ShellThread[];
     const here = new Set(shell.filter((t) => t.creationSource !== "provider").map((t) => t.id));
-    const ownWork = (task: BackgroundTask) => !(task.kind === "subagent" && here.has(task.childThreadId ?? ""));
+    const ownWork = (work: Work) => !(work.kind === "subagent" && here.has(work.childThreadId ?? ""));
     // T3 lists a watched pull request as a task. It holds the machine only while T3 awaits its checks.
     const holds = (task: BackgroundTask) => ownWork(task) && !(task.taskId.startsWith("pull-request-watch:") && task.awaited !== true);
+    // A pending request alone is no run. One left after a restart has none.
     const running = (t: ShellThread) => t.activeRunId != null || t.activityRunStatus != null || LIVE_STATUSES.has(t.status ?? "");
-    const live = shell.filter((t) => (t.pendingBackgroundTasks ?? []).some(holds) || running(t));
+    const waiting = shell.filter((t) => running(t) && waitsOnPerson(t));
+    const besidePrompt = workingBesidePrompt(waiting, ownWork);
+    const live = shell.filter(
+      (t) => (t.pendingBackgroundTasks ?? []).some(holds) || (running(t) && (!waiting.includes(t) || besidePrompt.has(t.id))),
+    );
     const subagents = live.filter((t) => t.lineage?.relationshipToParent === "subagent").length;
-    return { threads: live.length - subagents, subagents, waiting: 0 };
+    return { threads: live.length - subagents, subagents, waiting: waiting.length };
+  }
+
+  const workCheck = failures(opts.log);
+  /**
+   * The ids of the waiting threads whose run works on beside the prompt. If T3's database can't
+   * say, all of them, so no run is cut off.
+   */
+  function workingBesidePrompt(waiting: ShellThread[], ownWork: (work: Work) => boolean): Set<string> {
+    if (waiting.length === 0) return new Set();
+    try {
+      const db = new DatabaseSync(opts.dbPath, { readOnly: true, timeout: DB_BUSY_MS });
+      try {
+        const rows = db
+          .prepare(WORK_BESIDE_PROMPT)
+          .all(
+            JSON.stringify(
+              waiting.map((t) => ({
+                id: t.id,
+                activeProviderThreadId: t.activeProviderThreadId ?? null,
+                activeRunId: t.activeRunId ?? null,
+                requestId: t.pendingRuntimeRequest?.id ?? null,
+              })),
+            ),
+          ) as (Work & { threadId: string })[];
+        workCheck.worked();
+        return new Set(rows.filter(ownWork).map((r) => r.threadId));
+      } finally {
+        db.close();
+      }
+    } catch (e) {
+      workCheck.failed(`background work unavailable: ${e instanceof Error ? e.message : String(e)}`);
+      return new Set(waiting.map((t) => t.id));
+    }
   }
 
   const agentCheck = failures(opts.log);

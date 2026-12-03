@@ -83,6 +83,55 @@ var PERSON_EVENTS = [
   "thread.interaction-mode-updated",
   "thread.model-selection-updated"
 ];
+var SELF_SETTLED = ["auth_refresh", "dynamic_tool_call"];
+function waitsOnPerson(thread) {
+  const request = thread.pendingRuntimeRequest;
+  if (request == null || request.blocking === false)
+    return false;
+  if (SELF_SETTLED.includes(request.kind ?? ""))
+    return false;
+  if (request.userOnly === true)
+    return false;
+  const delegated = thread.lineage?.relationshipToParent === "subagent" || thread.delegatedFrom != null;
+  return !(delegated && request.kind === "user_input");
+}
+var WORK_BESIDE_PROMPT = `WITH waiting(thread_id, provider_thread_id, run_id, request_id) AS (
+    SELECT json_extract(value, '$.id'), json_extract(value, '$.activeProviderThreadId'),
+      json_extract(value, '$.activeRunId'), json_extract(value, '$.requestId')
+    FROM json_each(?)
+  )
+  SELECT waiting.thread_id AS threadId, item.type AS kind,
+    json_extract(item.payload_json, '$.childThreadId') AS childThreadId
+  FROM waiting
+  JOIN orchestration_v2_projection_turn_items AS item ON item.thread_id = waiting.thread_id
+  LEFT JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
+  WHERE item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+    AND item.status IN ('pending', 'running', 'waiting')
+    AND run.status IS NOT 'rolled_back'
+    AND json_extract(item.payload_json, '$.input.persistent') IS NOT 1
+    AND (item.type = 'subagent' OR NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_runtime_requests AS request
+      JOIN orchestration_v2_projection_nodes AS gate ON gate.node_id = request.node_id
+      WHERE request.thread_id = waiting.thread_id AND request.status = 'pending'
+        AND request.kind NOT IN ('auth_refresh', 'dynamic_tool_call')
+        AND (gate.parent_node_id = item.node_id
+          OR request.provider_turn_id = item.provider_turn_id
+            AND json_extract(request.payload_json, '$.nativeRequestRef.nativeId')
+              = json_extract(item.payload_json, '$.nativeItemRef.nativeId'))
+    ))
+  UNION ALL
+  SELECT waiting.thread_id, json_extract(task.value, '$.kind'), json_extract(task.value, '$.childThreadId')
+  FROM waiting
+  JOIN orchestration_v2_projection_provider_threads AS roster
+    ON roster.thread_id = waiting.thread_id
+    AND roster.provider_thread_id = COALESCE(waiting.provider_thread_id, roster.provider_thread_id)
+  JOIN json_each(roster.payload_json, '$.pendingBackgroundTasks') AS task
+  UNION ALL
+  SELECT waiting.thread_id, 'run', NULL
+  FROM waiting
+  LEFT JOIN orchestration_v2_projection_runtime_requests AS request ON request.runtime_request_id = waiting.request_id
+  LEFT JOIN orchestration_v2_projection_nodes AS gate ON gate.node_id = request.node_id
+  WHERE gate.run_id IS NOT waiting.run_id`;
 function failures(log) {
   let last = null;
   return {
@@ -159,12 +208,37 @@ function createIdle(opts) {
       throw new Error("shell snapshot: no threads list");
     const shell = threads;
     const here = new Set(shell.filter((t) => t.creationSource !== "provider").map((t) => t.id));
-    const ownWork = (task) => !(task.kind === "subagent" && here.has(task.childThreadId ?? ""));
+    const ownWork = (work) => !(work.kind === "subagent" && here.has(work.childThreadId ?? ""));
     const holds = (task) => ownWork(task) && !(task.taskId.startsWith("pull-request-watch:") && task.awaited !== true);
     const running = (t) => t.activeRunId != null || t.activityRunStatus != null || LIVE_STATUSES.has(t.status ?? "");
-    const live = shell.filter((t) => (t.pendingBackgroundTasks ?? []).some(holds) || running(t));
+    const waiting = shell.filter((t) => running(t) && waitsOnPerson(t));
+    const besidePrompt = workingBesidePrompt(waiting, ownWork);
+    const live = shell.filter((t) => (t.pendingBackgroundTasks ?? []).some(holds) || running(t) && (!waiting.includes(t) || besidePrompt.has(t.id)));
     const subagents = live.filter((t) => t.lineage?.relationshipToParent === "subagent").length;
-    return { threads: live.length - subagents, subagents, waiting: 0 };
+    return { threads: live.length - subagents, subagents, waiting: waiting.length };
+  }
+  const workCheck = failures(opts.log);
+  function workingBesidePrompt(waiting, ownWork) {
+    if (waiting.length === 0)
+      return new Set;
+    try {
+      const db = new DatabaseSync(opts.dbPath, { readOnly: true, timeout: DB_BUSY_MS });
+      try {
+        const rows = db.prepare(WORK_BESIDE_PROMPT).all(JSON.stringify(waiting.map((t) => ({
+          id: t.id,
+          activeProviderThreadId: t.activeProviderThreadId ?? null,
+          activeRunId: t.activeRunId ?? null,
+          requestId: t.pendingRuntimeRequest?.id ?? null
+        }))));
+        workCheck.worked();
+        return new Set(rows.filter(ownWork).map((r) => r.threadId));
+      } finally {
+        db.close();
+      }
+    } catch (e) {
+      workCheck.failed(`background work unavailable: ${e instanceof Error ? e.message : String(e)}`);
+      return new Set(waiting.map((t) => t.id));
+    }
   }
   const agentCheck = failures(opts.log);
   const stateCheck = failures(opts.log);

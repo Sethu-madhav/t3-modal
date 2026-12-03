@@ -61,6 +61,17 @@ export function runningThread(id: string, extra: ShellThread = {}): ShellThread 
   return { id, status: "running", activeRunId: `run-${id}`, activityRunStatus: "running", creationSource: "user", lineage: { relationshipToParent: null }, ...extra };
 }
 
+/** A thread whose active run shows a pending request, such as an approval, in T3's shell. */
+export function waitingThread(id: string, request: ShellThread, extra: ShellThread = {}): ShellThread {
+  return runningThread(id, {
+    status: "waiting",
+    activityRunStatus: "waiting",
+    activeProviderThreadId: `pt-${id}`,
+    pendingRuntimeRequest: { createdAt: "2026-12-02T00:00:00.000Z", ...request },
+    ...extra,
+  });
+}
+
 /** A thread with nothing in progress. */
 export function idleThread(id: string, extra: ShellThread = {}): ShellThread {
   return { id, status: "idle", activeRunId: null, activityRunStatus: null, creationSource: "user", lineage: { relationshipToParent: null }, ...extra };
@@ -70,7 +81,7 @@ export function idleThread(id: string, extra: ShellThread = {}): ShellThread {
 const LOCK = "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE lock_holder (x)";
 
 /** A T3 database in WAL mode, as T3 keeps it, with the tables the idle tracker reads. */
-export function fakeDatabase(dir: string, tables: { scheduled?: boolean; webhooks?: boolean; threads?: boolean } = {}) {
+export function fakeDatabase(dir: string, tables: { scheduled?: boolean; webhooks?: boolean; threads?: boolean; work?: boolean } = {}) {
   const path = join(dir, "statev2.sqlite");
   let db = new DatabaseSync(path);
   db.exec("PRAGMA journal_mode = WAL");
@@ -89,6 +100,19 @@ export function fakeDatabase(dir: string, tables: { scheduled?: boolean; webhook
   if (tables.threads !== false) {
     db.exec(`CREATE TABLE orchestration_v2_projection_threads (
       thread_id TEXT PRIMARY KEY, deleted_at TEXT, payload_json TEXT NOT NULL)`);
+  }
+  if (tables.work !== false) {
+    db.exec(`CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL)`);
+    db.exec(`CREATE TABLE orchestration_v2_projection_nodes (
+      node_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, parent_node_id TEXT)`);
+    db.exec(`CREATE TABLE orchestration_v2_projection_runtime_requests (
+      runtime_request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, node_id TEXT NOT NULL, provider_turn_id TEXT,
+      kind TEXT NOT NULL, status TEXT NOT NULL, payload_json TEXT NOT NULL)`);
+    db.exec(`CREATE TABLE orchestration_v2_projection_turn_items (
+      turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, node_id TEXT, provider_turn_id TEXT,
+      type TEXT NOT NULL, status TEXT NOT NULL, payload_json TEXT NOT NULL)`);
+    db.exec(`CREATE TABLE orchestration_v2_projection_provider_threads (
+      provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT NOT NULL)`);
   }
   let n = 0;
   const handle = {
@@ -114,6 +138,64 @@ export function fakeDatabase(dir: string, tables: { scheduled?: boolean; webhook
     },
     thread(id: string, payload: unknown, deletedAt: string | null = null) {
       db.prepare("INSERT INTO orchestration_v2_projection_threads (thread_id, deleted_at, payload_json) VALUES (?, ?, ?)").run(id, deletedAt, JSON.stringify(payload));
+    },
+    run(runId: string, threadId: string, status = "running") {
+      db.prepare("INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, status) VALUES (?, ?, ?)").run(runId, threadId, status);
+    },
+    node(nodeId: string, threadId: string, runId: string | null, parentNodeId: string | null = null) {
+      db.prepare("INSERT INTO orchestration_v2_projection_nodes (node_id, thread_id, run_id, parent_node_id) VALUES (?, ?, ?, ?)").run(
+        nodeId,
+        threadId,
+        runId,
+        parentNodeId,
+      );
+    },
+    /** A runtime request, such as an approval, under the node `nodeId`. */
+    request(id: string, threadId: string, nodeId: string, opts: { kind?: string; status?: string; providerTurnId?: string; nativeId?: string } = {}) {
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, node_id, provider_turn_id, kind, status, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        id,
+        threadId,
+        nodeId,
+        opts.providerTurnId ?? null,
+        opts.kind ?? "command",
+        opts.status ?? "pending",
+        JSON.stringify({ nativeRequestRef: opts.nativeId === undefined ? null : { nativeId: opts.nativeId } }),
+      );
+    },
+    /** A turn item, such as a command, in a thread. */
+    item(
+      id: string,
+      threadId: string,
+      opts: { type?: string; status?: string; runId?: string; nodeId?: string; providerTurnId?: string; nativeId?: string; persistent?: boolean; childThreadId?: string } = {},
+    ) {
+      const payload = {
+        nativeItemRef: opts.nativeId === undefined ? null : { nativeId: opts.nativeId },
+        input: opts.persistent === undefined ? {} : { persistent: opts.persistent },
+        ...(opts.childThreadId === undefined ? {} : { childThreadId: opts.childThreadId }),
+      };
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, provider_turn_id, type, status, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(id, threadId, opts.runId ?? null, opts.nodeId ?? null, opts.providerTurnId ?? null, opts.type ?? "command_execution", opts.status ?? "running", JSON.stringify(payload));
+    },
+    /** A provider thread whose roster lists background tasks, as Claude's background commands. */
+    roster(providerThreadId: string, threadId: string, tasks: { taskId: string; kind?: string; childThreadId?: string }[]) {
+      db.prepare("INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id, thread_id, payload_json) VALUES (?, ?, ?)").run(
+        providerThreadId,
+        threadId,
+        JSON.stringify({ pendingBackgroundTasks: tasks }),
+      );
+    },
+    /**
+     * A run of thread `id` stopped at a pending request under the node gate-<id>. Returns the shell's
+     * view of the thread.
+     */
+    approval(id: string, opts: { kind?: string; gates?: string; extra?: ShellThread } = {}) {
+      handle.run(`run-${id}`, id);
+      handle.node(`gate-${id}`, id, `run-${id}`, opts.gates ?? null);
+      handle.request(`req-${id}`, id, `gate-${id}`, { kind: opts.kind });
+      return waitingThread(id, { id: `req-${id}`, kind: opts.kind ?? "command" }, opts.extra);
     },
     /** A thread row whose payload isn't JSON, so json_extract on it fails. */
     brokenThread(id: string) {

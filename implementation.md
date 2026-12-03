@@ -532,7 +532,19 @@ After 20 failed authentication attempts in a minute, the daemon refuses all requ
 #### Busy and idle
 
 The daemon checks the machine every 5 s, one check at a time. A machine is busy when something holds it awake. Each cause has its own field in `GET /status`:
-- **Agents.** T3's `GET /api/orchestration/shell` lists the threads. A thread with a run in flight counts, and so does a thread with a pending background task. A watched pull request counts only while T3 awaits its checks. `workingThreads` and `workingSubagents` count them. The check sends the read-only T3 token from `~/.t3modal/config.json`. An answer without a `threads` list counts as a failed check.
+- **Agents.** T3's `GET /api/orchestration/shell` lists the threads. A thread with a run in flight counts unless the run waits on a person, as below. So does a thread with a pending background task. A watched pull request counts only while T3 awaits its checks. `workingThreads` and `workingSubagents` count them. The check sends the read-only T3 token from `~/.t3modal/config.json`. An answer without a `threads` list counts as a failed check.
+- **Waiting on a person.** A run stopped at a prompt only a person answers doesn't hold the machine, so nobody pays while the person is away. `waitingThreads` counts these runs. Such a prompt is an approval or a blocking question. These don't count as one:
+  - a question T3 marks `blocking: false`, because the run works past it
+  - the `auth_refresh` and `dynamic_tool_call` kinds, which T3 settles itself
+  - a `userOnly` secret or link card. T3's main branch doesn't send this field yet, as of 315b06c5ec, so until it does, those cards count as waiting.
+  - a question from a subagent or a delegated thread, which goes to the agent that delegated it
+
+  A waiting run still holds the machine while something works beside the prompt. T3's shell lists none of that while a run is active, so the daemon reads it from T3's database, read-only and only when a run is waiting. That work is:
+  - a command, dynamic tool or subagent still running in any run except a rolled-back one, less a persistent tool and less the tool the prompt holds up
+  - a task in the provider thread's roster, such as Claude's background commands
+  - an active run, when the prompt belongs to another run or to none
+
+  A prompt holds up the tool its node hangs under, or the tool in its provider turn with the same native id. A subagent always counts. If the read fails, every waiting run counts as working, and the failure is logged once.
 - **Can't tell.** After T3 has answered once, a failed check counts as busy for at most 30 minutes, so a broken T3 can't keep the machine billing. `agentsUnknown` shows it. A failed check before T3's first answer, or with no token yet, isn't "can't tell", because no agent can be mid-turn.
 - **CPU load.** `/proc/stat` gives the cores in use, averaged over about 30 s. More than 0.5 cores holds the machine for at most 30 minutes after the last use by an agent, a person or a keep-awake. `cpuBusy` shows it.
 - **Keep-awake.** `POST /keep-awake {minutes}` holds the machine for 1 to 1440 minutes. `null` holds it until the sandbox ends, and 0 ends it. Anything else gets 400 `{"error":"invalid_minutes"}`. A body over 64 KB gets 400 as soon as it passes the limit, and the connection closes. The time is on the machine's wall clock. It is kept in `~/.t3modal/keep-awake-until` with the boot id, so it outlives a daemon restart, and a new boot voids it. `keepAwakeSecs` and `keepAwakeForever` show it.
@@ -542,7 +554,7 @@ A person's event in T3's database, such as `thread.created` or `thread.visited`,
 
 The daemon measures idle time with the monotonic clock and reports it as `idleSecs`. A wall-clock read more than 30 s after the last one means a memory restore. It ends any keep-awake, counts as use, and starts the CPU average over. Every check, `GET /status`, `POST /activity`, `POST /keep-awake` and each heartbeat looks for it first, so none acts on state from before the freeze. A keep-awake in force when a check starts counts for that check. A check that fails is logged once until its message changes or it works again.
 
-`GET /status` returns `{machineId, sandboxId, phase, startedAt}` and the fields above, along with `waitingThreads`. `phase` stays `active` until the sleep work adds the others. `POST /activity` and `POST /keep-awake` answer 200 with the same body.
+`GET /status` returns `{machineId, sandboxId, phase, startedAt}` and the fields above. `phase` stays `active` until the sleep work adds the others. `POST /activity` and `POST /keep-awake` answer 200 with the same body.
 
 The daemon sends a signed heartbeat (§6.7) at start and every 60 s after. It carries `nextDueAt` and `keepAwakeUntil`, both ms since epoch. A keep-awake until the sandbox ends goes as `startedAt` plus 24 hours, because JSON has no infinity. It names its sandbox with `MODAL_SANDBOX_ID`. A heartbeat that fails or gets 409 is logged, and the next one tries again. A memory restore starts a new sandbox but keeps the daemon's old environment, so the memory sleep work must give the daemon its new sandbox id.
 
