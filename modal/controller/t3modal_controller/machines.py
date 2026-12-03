@@ -1,5 +1,6 @@
 """A machine's state file and the transitions the controller makes to it (implementation.md §6.2, §9)."""
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
@@ -47,6 +48,11 @@ class BudgetExceeded(Exception):
         super().__init__(f"spending of ${spent_usd:.2f} this month has reached the ${monthly_usd:.2f} monthly budget")
         self.spent_usd = spent_usd
         self.monthly_usd = monthly_usd
+
+
+# Passed to waking as blocked, it is raised only when the wake would boot a sandbox. The caller then
+# reads spending, which it can't read under the lease, and tries again (§6.5).
+WOULD_BOOT = BudgetExceeded(spent_usd=math.nan, monthly_usd=math.nan)
 
 
 @dataclass(frozen=True)

@@ -2,11 +2,14 @@
 month's spending reaches it (implementation.md §6.5)."""
 
 import json
+import math
 
 import pytest
+from t3modal_controller.store import StateStore
 
-from test_api import AUTH, NOW_MS, create, signed_headers
-from test_power import wake
+from test_api import AUTH, NOW_MS, FakeVolume, create, signed_headers
+from test_lease import FakeClock, FakeDict, a_lease
+from test_power import sleep, wake
 from test_timer import MINUTE, Controllers
 
 HOUR = 60 * MINUTE
@@ -61,9 +64,35 @@ def test_put_budget_sets_the_monthly_amount(tmp_path):
 
     assert budget(c)["monthlyUsd"] == 7.5
     assert set_budget(c, 0)["monthlyUsd"] == 0
+    assert set_budget(c, 100_000)["monthlyUsd"] == 100_000
 
 
-@pytest.mark.parametrize("body", [{"monthlyUsd": -1}, {"monthlyUsd": "5"}, {"monthlyUsd": True}, {"monthlyUsd": None}, {}, [5], '{"monthlyUsd": 1e400}'])
+def test_a_budget_of_minus_0_is_kept_as_0(tmp_path):
+    c = Controllers(tmp_path)
+
+    r = c.client.put("/budget", content='{"monthlyUsd": -0.0}', headers={**AUTH, "Content-Type": "application/json"})
+
+    assert r.status_code == 200
+    assert math.copysign(1, budget(c)["monthlyUsd"]) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"monthlyUsd": -1},
+        {"monthlyUsd": "5"},
+        {"monthlyUsd": True},
+        {"monthlyUsd": False},
+        {"monthlyUsd": None},
+        {},
+        [5],
+        '{"monthlyUsd": 1e400}',
+        '{"monthlyUsd": NaN}',
+        '{"monthlyUsd": -Infinity}',
+        '{"monthlyUsd": 1' + "0" * 400 + "}",
+        {"monthlyUsd": 100_000.01},
+    ],
+)
 def test_a_budget_that_is_negative_or_not_a_number_is_refused(tmp_path, body):
     c = Controllers(tmp_path)
     content = body if isinstance(body, str) else json.dumps(body)
@@ -192,7 +221,6 @@ def test_the_first_refused_wake_in_a_month_is_recorded_and_a_new_month_starts_cl
     c.now_ms += HOUR
     assert refused(wake(c.client, m))
     assert budget(c)["blockedAt"] == first
-    assert set_budget(c, 0)["blockedAt"] == first
     c.now_ms = DEC_1
 
     assert budget(c)["blockedAt"] is None
@@ -237,3 +265,152 @@ def test_a_budget_write_while_another_container_holds_the_budgets_lease_answers_
 
     assert (r.status_code, r.json()["error"]) == (503, "state_locked")
     assert budget(c)["monthlyUsd"] == 20
+
+
+def test_setting_the_budget_clears_the_months_block_so_the_next_refusal_is_recorded(tmp_path):
+    c = Controllers(tmp_path)
+    m = a_stopped_machine(c)
+    set_budget(c, 0)
+    assert refused(wake(c.client, m))
+
+    assert set_budget(c, 0)["blockedAt"] is None
+
+    c.now_ms += HOUR
+    assert refused(wake(c.client, m))
+    assert budget(c)["blockedAt"] == c.now_ms
+
+
+def a_store_with_its_budget_lease_held(tmp_path):
+    leases, lease_clock = FakeDict(), FakeClock()
+    store = StateStore(tmp_path, FakeVolume(), lease=a_lease(leases, lease_clock))
+    return store, leases, lease_clock
+
+
+def test_a_refused_wake_while_another_container_holds_the_budget_lease_is_still_refused(tmp_path):
+    store, leases, lease_clock = a_store_with_its_budget_lease_held(tmp_path)
+    c = Controllers(tmp_path, store=store)
+    m = a_stopped_machine(c)
+    set_budget(c, 0)
+    leases.data["lock:budget"] = {"owner": "another-container", "at": lease_clock.now_ms}
+
+    assert refused(wake(c.client, m))
+    assert budget(c)["blockedAt"] is None  # the next refused wake records it
+
+
+def test_a_refused_wake_after_this_months_block_is_recorded_does_not_wait_for_the_budget_lease(tmp_path):
+    store, leases, lease_clock = a_store_with_its_budget_lease_held(tmp_path)
+    c = Controllers(tmp_path, store=store)
+    m = a_stopped_machine(c)
+    set_budget(c, 0)
+    assert refused(wake(c.client, m))
+    leases.data["lock:budget"] = {"owner": "another-container", "at": lease_clock.now_ms}
+    waited_from = lease_clock.now_ms
+
+    assert refused(wake(c.client, m))
+
+    assert lease_clock.now_ms == waited_from
+
+
+def test_a_null_budget_in_the_state_counts_as_the_default(tmp_path):
+    c = Controllers(tmp_path)
+    m = a_stopped_machine(c)
+    c.store.put_doc("budget", {"monthlyUsd": None})
+
+    assert budget(c)["monthlyUsd"] == 20
+    assert wake(c.client, m).status_code == 202
+
+
+class StoreCountingScans(StateStore):
+    """Counts the reads of every machine and record that spending needs."""
+
+    scans = 0
+
+    def usages(self):
+        self.scans += 1
+        return super().usages()
+
+
+def test_a_wake_reads_spending_only_when_it_would_boot_a_sandbox(tmp_path):
+    c = Controllers(tmp_path, store=StoreCountingScans(tmp_path, FakeVolume()))
+    running = create(c.client).json()["id"]
+    stopped = a_stopped_machine(c)
+    starting = a_stopped_machine(c)
+    assert wake(c.held().client, starting).status_code == 202
+    stopping = create(c.client).json()["id"]
+    held = c.held()
+    assert sleep(held.client, stopping, c.controller.machine_secret(stopping), c.machine(stopping)["sandboxId"]).status_code == 202
+    c.store.scans = 0
+
+    for m in (running, starting, stopping, "m_missing"):
+        wake(c.client, m)
+    assert c.store.scans == 0
+
+    assert wake(c.client, stopped).status_code == 202
+    assert c.store.scans == 1
+
+
+def test_a_timer_run_reads_spending_once_for_all_its_due_wakes_and_not_at_all_without_one(tmp_path):
+    c = Controllers(tmp_path, store=StoreCountingScans(tmp_path, FakeVolume()))
+    c.now_ms = start = NOW_MS - 50 * MINUTE  # 00:03:20, so the runs below stay in one hour
+    machines = [c.a_sleeping_machine(next_due_at=start + MINUTE) for _ in range(3)]
+    c.tick()  # the first run this hour also reads the stats
+    for m in machines:
+        c.sleeps(m, next_due_at=start + MINUTE)
+    c.store.scans = 0
+    c.now_ms += MINUTE
+
+    c.tick()  # each machine woke for due work a minute ago
+
+    assert c.store.scans == 0
+    c.now_ms += 15 * MINUTE
+    c.tick()
+    assert c.store.scans == 1
+    assert [c.machine(m)["power"] for m in machines] == ["running"] * 3
+
+
+def test_a_due_wake_refused_as_too_soon_does_not_record_a_block(tmp_path):
+    c = Controllers(tmp_path)
+    m = c.a_sleeping_machine(next_due_at=NOW_MS + MINUTE)
+    c.tick()
+    c.sleeps(m, next_due_at=NOW_MS + MINUTE)
+    set_budget(c, 0)
+    c.now_ms += MINUTE
+
+    c.tick()
+
+    assert budget(c)["blockedAt"] is None
+
+
+def test_a_machine_running_across_the_start_of_the_month_counts_only_its_hours_in_the_month(tmp_path):
+    c = Controllers(tmp_path)
+    nov_1 = NOV_20 - 19 * DAY
+    c.now_ms = nov_1 - HOUR
+    create(c.client)
+    c.now_ms = nov_1 + 2 * HOUR
+
+    assert budget(c)["spentUsd"] == pytest.approx(0.2)  # 2 hours at $0.10, not 3
+
+
+class StoreWithAStaleBudgetRead(StateStore):
+    """A container that read budget.json before another container wrote blockedAt to it."""
+
+    stale = False
+
+    def get_doc(self, name):
+        doc = super().get_doc(name)
+        return {k: v for k, v in doc.items() if k != "blockedAt"} if self.stale and name == "budget" else doc
+
+
+def test_a_refusal_that_read_budget_json_before_another_container_recorded_one_keeps_the_first(tmp_path):
+    c = Controllers(tmp_path, store=StoreWithAStaleBudgetRead(tmp_path, FakeVolume()))
+    m = a_stopped_machine(c)
+    set_budget(c, 0)
+    assert refused(wake(c.client, m))
+    first = c.now_ms
+    c.now_ms += HOUR
+
+    c.store.stale = True
+    assert refused(wake(c.client, m))
+    c.store.stale = False
+
+    assert budget(c)["blockedAt"] == first

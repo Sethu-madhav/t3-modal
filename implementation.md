@@ -338,7 +338,7 @@ One file per machine, `/state/machines/<machineId>.json`:
 }
 ```
 
-A second file, `/state/budget.json`, holds `{monthlyUsd, blockedAt}`. `blockedAt` is the time of the first wake the budget refused in the month, in ms since epoch (§6.5). Writes to it take a lease named `budget`. The laptop tracks the 80% warning itself, from `GET /budget`.
+A second file, `/state/budget.json`, holds `{monthlyUsd, blockedAt}`. `blockedAt` is the time of the first wake the budget refused in the month, or since the last `PUT /budget`, in ms since epoch (§6.5). A missing or null `monthlyUsd` means the $20 default. Writes to it take a lease named `budget`. The laptop tracks the 80% warning itself, from `GET /budget`.
 
 A third file, `/state/usage.json`, holds `{statsUntil}`: the end of the hours the timer has read stats for every machine, in ms since epoch (§6.4).
 
@@ -379,7 +379,7 @@ Authentication:
 | `DELETE /machines/{id}` | laptop | Marks the machine `stopping`, ends the sandbox, and deletes its images, failed images, memory snapshot and state. Answers 200 when done. The machine stays `stopping` until its state is deleted, so a wake meanwhile gets 409 `busy`. It deletes the state before the images. If the sandbox won't end, returns the machine to `running`. If the state won't go, marks the machine `stopped`. If the sandbox won't end or the state won't go, answers 502 `delete_failed` and deletes no image. If another operation took the machine after its `stopping` mark expired, answers 409 `busy` and keeps the state. An image that fails to delete is logged and skipped, so an image that is already gone can't block a delete |
 | `POST /machines/{id}/import` `{images}` | laptop | Rebuilds a lost state file from the laptop's copy of the image records |
 | `GET /usage?since=<unix>` | laptop | Dollars per machine from `costByDay` for the UTC days from `since`, by default the start of the UTC month, plus an estimate for awake time the stats don't cover yet (§6.5). Answers `{statsUntil, machines, totalUsd}`. Each machine has `id`, `name`, `deleted`, `costByDay`, `reportedUsd` and `estimatedUsd`. Includes machines deleted since `since`, and a machine deleted earlier that cost something on a day from `since`. A `since` before 0 or after the year 9999 gets 400 `invalid_since` |
-| `GET /budget`, `PUT /budget` `{monthlyUsd}` | laptop | Reads or sets the monthly budget. Both answer `{monthlyUsd, spentUsd, blockedAt}`, where `spentUsd` is the UTC month's spending and `blockedAt` is null unless the budget refused a wake this month. A `monthlyUsd` that isn't a finite number from 0 gets 400 `invalid_budget` |
+| `GET /budget`, `PUT /budget` `{monthlyUsd}` | laptop | Reads or sets the monthly budget. Both answer `{monthlyUsd, spentUsd, blockedAt}`, where `spentUsd` is the UTC month's spending and `blockedAt` is null unless the budget refused a wake this month. A `monthlyUsd` that isn't a number from 0 to 100,000 gets 400 `invalid_budget`. A `PUT` clears `blockedAt` |
 | `PUT /credentials/{kind}` `{values}` | laptop | Creates or replaces the Secret `t3modal-<kind>`, where kind is `github` or `claude`. `values` must hold exactly the kind's keys: `CLAUDE_CODE_OAUTH_TOKEN` for `claude`, which must be printable ASCII with no spaces. A token copied from a wrapped terminal line holds spaces, and Anthropic refuses it. The `github` Secret also holds the commit name and email (§12.2). Values travel in the HTTPS body, never on a command line. An unknown kind gets 404 and a bad body gets 400, and neither answer repeats the body |
 | `DELETE /credentials/{kind}` | laptop | Deletes that Secret, or answers 404 if it isn't set |
 | `GET /credentials` | laptop | Which kinds exist and when they were set. Never returns values |
@@ -413,8 +413,9 @@ The test deploy, `t3modal-controller-it`, has no schedule. A schedule there woul
 - At 80%, the laptop service shows a notification once a month.
 - At 100%, the controller refuses new wakes with 402 `budget_exceeded`. Spending exactly equal to the budget blocks. That covers wakes from the laptop, due wakes and the wake half of a rollover. A wake that joins a starting machine's operation, or finds the machine running, boots nothing and is never refused. Running machines finish their work and sleep as usual.
 - A create boots a sandbox as a wake does, so it is refused the same way.
-- `begin_wake` reads spending in one pass over the state files and deleted records, before it takes the machine's lease. Under the lease, `waking()` refuses only a wake that would start a new operation. In #15's real-Modal test, that read added about 1.5 s to a wake. If the machine count grows enough to matter, the timer can save the month's reported total in `usage.json` each hour, and a wake then adds only the estimate.
-- A machine refused a due wake stays asleep, and the timer logs it. The refusal doesn't count toward the 15-minute limit, so the first run after the budget is raised wakes the machine. The first refused wake in a month sets `blockedAt` in `budget.json`, and the laptop shows a notification when it sees it in `GET /budget`.
+- Spending takes one pass over the state files and deleted records, so it can't be read under the machine's lease. `begin_wake` first tries the wake under the lease with no spending. `waking()` stops it only when it would start a new operation. Only then does `begin_wake` read spending, outside the lease, and try again. A wake that joins an operation, finds the machine running, or is refused as too soon or not due never reads spending. The timer reads it at most once per run, and only for a due wake that would boot. In #15's real-Modal test, that read added about 1.5 s to a wake. If the machine count grows enough to matter, the timer can save the month's reported total in `usage.json` each hour, and a wake then adds only the estimate.
+- The budget is a soft limit, checked at each wake. 2 wakes that read spending at the same time can both boot, and so can a wake that reads it just before the stats for a running machine arrive. Each one boots at most one sandbox, which Modal ends within 24 hours.
+- A machine refused a due wake stays asleep, and the timer logs it. The refusal doesn't count toward the 15-minute limit, so the first run after the budget is raised wakes the machine. The first refused wake in a month sets `blockedAt` in `budget.json`, and the laptop shows a notification when it sees it in `GET /budget`. A later refusal reads `budget.json` first and takes no lease once `blockedAt` is in the month. `PUT /budget` clears `blockedAt`, so the next refused wake records it again.
 - `t3modal wake --force` and the MCP tool's `force` flag override the block for one wake, and `force` on a create overrides it for that create. A machine secret can never set `force`.
 
 ### 6.6 Failure handling
@@ -632,7 +633,7 @@ Power states: `unknown`, `starting`, `running`, `standby`, `stopping`, `stopped`
 ### 9.2 Wake
 
 1. `POST /machines/{id}/wake`, then wait for the operation. The controller:
-   - marks the machine `starting` under the lease and checks the budget;
+   - marks the machine `starting` under the lease, unless the budget refuses the wake (§6.5);
    - does a memory restore if valid (§4.4), or else starts a sandbox from `images[0]`, falling back to `images[1]` (§6.6);
    - starts it with `name="m-<id>"`, `runtime="vm"`, `_experimental_enable_snapshot=True`, the size's `(request, limit)` pairs, `timeout=24h` and the entrypoint `init.sh`, with no `encrypted_ports`;
    - attaches the machine's ephemeral Secret and each `t3modal-<kind>` Secret that exists;
