@@ -610,7 +610,7 @@ State that isn't secret lives in `~/.t3modal/state.json`, written atomically.
 
 ### 8.2 Local API and CLI
 
-The local API listens on `127.0.0.1` only. Every request needs a token from `~/.t3modal/api-token`, mode 0600. Requests with a browser `Origin` header are rejected, so web pages can't call it.
+The local API listens on `127.0.0.1` only, defaulting to port `3775` and writing its bound port to `~/.t3modal/api-port` while running. Every request needs a token from `~/.t3modal/api-token`, mode 0600. Requests with a browser `Origin` header are rejected, so web pages can't call it.
 
 The `t3modal` binary is both the service and the CLI. A machine name is one word, because commands take it as an argument. It has 1 to 40 lowercase letters, digits and hyphens, and doesn't start with a hyphen. The controller refuses any other name with 400 `invalid_name`. Commands:
 
@@ -628,6 +628,7 @@ The `t3modal` binary is both the service and the CLI. A machine name is one word
 | `t3modal accounts github\|claude` | §11, §12 |
 | `t3modal budget [usd]` | Shows or sets the monthly budget |
 | `t3modal logs [name]` | Service logs, or a machine's daemon log |
+| `t3modal service [install\|uninstall]` | Runs the foreground laptop service, or installs and removes its launchd agent |
 
 A Tauri tray later becomes another client of the same local API.
 
@@ -657,7 +658,7 @@ Power states: `unknown`, `starting`, `running`, `standby`, `stopping`, `stopped`
 
 ### 9.1 Create
 
-1. `POST /machines {name, size, t3Version}`. The CLI shows "Preparing image". The first machine on a new T3 version takes 1 to 3 minutes for the image build. Later ones reuse the cached image.
+1. `POST /machines {name, size, t3Version}`. The CLI shows "Preparing image". The first machine on a new T3 version takes 1 to 3 minutes for the image build. Later ones reuse the cached image. As soon as `POST /machines` returns `{id, opId, machineSecret}`, the service stores `machineSecret` in Keychain, assigns the next free localhost port starting at `4773`, and saves the local machine record so a failure during provisioning or the first checkpoint never orphans a live sandbox.
 2. Poll the operation until the machine runs and its URLs are known.
 3. `POST {daemonUrl}/provision {t3Version, mintUpstream: true}`, which returns `{environmentId, upstreamToken}` (§7.4).
 4. Apply per-machine sign-ins if the user chose "this machine" mode, such as a GitHub device code or a Claude Code code paste (§11.3, §12.2). Credentials for all machines and the git identity come from the attached Secrets at every boot (§7.2).
@@ -748,7 +749,7 @@ If an agent is working, `t3modal delete` refuses unless given `--anyway`. Then i
 
 ### 9.9 Polling
 
-- `GET /machines` every 60 seconds, and every 5 seconds while a machine is changing state.
+- `GET /machines` every 60 seconds, and every 5 seconds while a machine is changing state. While the controller does not yet expose `GET /machines`, `ControllerCloud.list` falls back to per-id `GET /machines/{id}` for each machine in `state.json`.
 - The daemon's `/status` every 5 seconds while a machine runs.
 
 ---
