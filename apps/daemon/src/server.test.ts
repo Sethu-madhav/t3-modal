@@ -1093,3 +1093,24 @@ test("POST /restored updates the sleeper sandboxId so a later drain sleeps the r
   const sent = await ctrl.firstSleep;
   assert.equal(sent.sandboxId, "sb-restored");
 });
+
+test("POST /drain and POST /sleep-ack require the machine secret", async () => {
+  const { call, post } = await daemon({ sleepOverrides: { timers: { drainTimeoutMs: 60_000 } } });
+
+  for (const path of ["/drain", "/sleep-ack"]) {
+    assert.equal((await call(path, undefined, { method: "POST" })).status, 401);
+    assert.equal((await post(path, "{}", "wrong-secret")).status, 401);
+  }
+});
+
+test("POST /provision daemon upgrade keeps maintenance held until exit so POST /drain gets 409 busy", async () => {
+  const { post, restarts } = await daemon({ runsInstalled: true, closeOnRestart: false });
+
+  const prov = await post("/provision", PROVISION);
+  assert.equal(prov.status, 200);
+  assert.equal(restarts.count, 1);
+
+  const drained = await post("/drain");
+  assert.equal(drained.status, 409);
+  assert.deepEqual(await drained.json(), { error: "busy" });
+});

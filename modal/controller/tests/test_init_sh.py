@@ -358,6 +358,14 @@ def test_boot_cleanup_removes_stale_hold_pid_and_docker_pid_files(tmp_path):
     assert (state / "config.json").read_text() == '{"t3Token":"keep"}\n'
 
 
+def test_boot_cleanup_succeeds_when_state_and_logs_directories_are_empty(tmp_path):
+    state, logs, docker_pid = run_clean_boot_state(tmp_path)
+
+    assert list(state.iterdir()) == []
+    assert list(logs.iterdir()) == []
+    assert not docker_pid.exists()
+
+
 def test_boot_cleanup_trims_logs_over_1_mib_and_keeps_smaller_logs_intact(tmp_path):
     logs = tmp_path / "logs"
     logs.mkdir()

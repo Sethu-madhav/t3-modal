@@ -233,7 +233,10 @@ function provisionHandler(
             return result;
           });
         })
-        .finally(release);
+        .finally(() => {
+          // Keep maintenance held once upgrading the daemon so no sleep can race before exit.
+          if (!restarting) release();
+        });
       provisioning = run.catch(() => {});
       run.then(
         (result) => {

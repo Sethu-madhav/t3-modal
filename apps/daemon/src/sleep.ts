@@ -71,6 +71,8 @@ export const DEFAULT_IDLE_BEFORE_STANDBY_MS = 5 * 60_000;
 export const DEFAULT_STANDBY_MS = 60 * 60_000;
 /** How long draining waits for POST /sleep-ack when the laptop may be offline. */
 export const DEFAULT_DRAIN_TIMEOUT_MS = 30_000;
+/** Largest drainTimeoutSecs that fits in a 32-bit signed setTimeout delay (2^31 - 1 ms). */
+export const MAX_DRAIN_TIMEOUT_SECS = 2_147_483;
 /** How often the daemon polls GET /ops/{opId} while stopping. */
 export const DEFAULT_OP_POLL_MS = 2_000;
 /** Matches the controller's 20-minute stuck operation limit (§6.2, §6.6). */
@@ -120,6 +122,7 @@ export function createSleeper(opts: SleepOptions) {
   let quiesceCancelled = false;
   let cancelController: AbortController | null = null;
   let wakeDrain: (() => void) | null = null;
+  let inFlightIdleTick: Promise<void> = Promise.resolve();
   let closed = false;
   const closeController = new AbortController();
 
@@ -138,7 +141,12 @@ export function createSleeper(opts: SleepOptions) {
         if (typeof cfg.standbySecs === "number" && Number.isFinite(cfg.standbySecs) && cfg.standbySecs >= 0) {
           standbyMs = cfg.standbySecs * 1000;
         }
-        if (typeof cfg.drainTimeoutSecs === "number" && Number.isFinite(cfg.drainTimeoutSecs) && cfg.drainTimeoutSecs >= 0) {
+        if (
+          typeof cfg.drainTimeoutSecs === "number" &&
+          Number.isFinite(cfg.drainTimeoutSecs) &&
+          cfg.drainTimeoutSecs >= 0 &&
+          cfg.drainTimeoutSecs <= MAX_DRAIN_TIMEOUT_SECS
+        ) {
           drainTimeoutMs = cfg.drainTimeoutSecs * 1000;
         }
       }
@@ -153,7 +161,10 @@ export function createSleeper(opts: SleepOptions) {
     let stored = 0;
     try {
       const text = readFileSync(opts.sequencePath, "utf8").trim();
-      if (/^[1-9][0-9]*$/.test(text)) stored = Number(text);
+      if (/^[1-9][0-9]*$/.test(text)) {
+        const parsed = Number(text);
+        if (Number.isSafeInteger(parsed)) stored = parsed;
+      }
     } catch {
       // Missing file starts at 0.
     }
@@ -305,18 +316,19 @@ export function createSleeper(opts: SleepOptions) {
           }
           if (op?.status === "done") {
             doneSince ??= opts.monotonic();
-            if (opts.monotonic() - doneSince >= stoppingRecoveryMs) {
-              opts.log(`sandbox still running ${stoppingRecoveryMs / 1000} s after sleep ${opId} finished, returning to active`);
-              await recoverToActive(myRun, true);
-              return;
-            }
           }
         } else {
-          await res.body?.cancel().catch(() => {});
+          const text = (await res.text().catch(() => "")).slice(0, 200);
+          opts.log(`sleep operation ${opId} poll answered ${res.status}: ${text}`);
         }
       } catch (e) {
         if (closed) return;
         opts.log(`sleep operation poll failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      if (doneSince !== null && opts.monotonic() - doneSince >= stoppingRecoveryMs) {
+        opts.log(`sandbox still running ${stoppingRecoveryMs / 1000} s after sleep ${opId} finished, returning to active`);
+        await recoverToActive(myRun, true);
+        return;
       }
       if (opts.monotonic() - stoppingSince >= opTimeoutMs) {
         opts.log(`sleep operation ${opId} timed out after ${opTimeoutMs / 1000} s, returning to active`);
@@ -354,20 +366,25 @@ export function createSleeper(opts: SleepOptions) {
     if (drainTimeoutMs > 0) {
       await new Promise<void>((resolve) => {
         let settled = false;
+        const onAbort = () => done();
         const done = () => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          ac.signal.removeEventListener("abort", onAbort);
+          closeController.signal.removeEventListener("abort", onAbort);
           if (wakeDrain === done) wakeDrain = null;
           resolve();
         };
         wakeDrain = done;
         const timer = setTimeout(done, drainTimeoutMs);
-        const onAbort = () => done();
         ac.signal.addEventListener("abort", onAbort, { once: true });
         closeController.signal.addEventListener("abort", onAbort, { once: true });
       });
     }
+    if (myRun !== runId || closed) return;
+    // Let any overlapping idle.tick() finish so activity it detects cancels before quiescing.
+    await inFlightIdleTick;
     if (myRun !== runId || closed) return;
     syncCancellation();
     if (myRun !== runId || phase !== "draining" || activeDrain === null) return;
@@ -418,7 +435,9 @@ export function createSleeper(opts: SleepOptions) {
   /** Runs one daemon tick: checks T3 and CPU unless quiescing or stopping, then advances phase. */
   async function tick(): Promise<void> {
     if (closed || isT3Paused()) return;
-    await opts.idle.tick();
+    const run = opts.idle.tick();
+    inFlightIdleTick = run.catch(() => {});
+    await run;
     if (closed || isT3Paused()) return;
     const idleStatus = opts.idle.status();
     const seq = opts.idle.activitySeq();

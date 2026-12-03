@@ -664,3 +664,119 @@ test("restored updates sandboxId and cancels pre-restore standby or draining", a
   const req = await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
   assert.equal(JSON.parse(req.body.toString()).sandboxId, "sb-2");
 });
+
+test("an in-flight idle.tick() overlapping draining -> quiescing finishes before quiesce and cancels on detected activity", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 40 } });
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+
+  // Hold T3's response while a tick is in flight and let drainTimeoutMs expire.
+  s.tr.t3.threads = [runningThread("t1")];
+  const releaseT3 = s.tr.t3.hold();
+  const ticking = s.sleeper.tick();
+  await new Promise((resolve) => setTimeout(resolve, 80));
+
+  // Must NOT enter quiescing while idle.tick() is still in flight.
+  assert.equal(s.sleeper.status().phase, "draining");
+  assert.equal(s.stopHoldCalls, 0);
+
+  releaseT3();
+  await ticking;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  assert.equal(s.sleeper.status().phase, "active");
+  assert.equal(s.stopHoldCalls, 0);
+  assert.equal(s.ctrl.seen.length, 0);
+});
+
+test("use during stopAndHold aborts stopping T3, removes t3.hold, restarts T3, and returns to active", async () => {
+  let enterStop!: () => void;
+  const inStop = new Promise<void>((resolve) => (enterStop = resolve));
+  let aborted = false;
+  const s = await setup({
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 10 },
+    stopAndHold: (signal) =>
+      new Promise<void>((_resolve, reject) => {
+        enterStop();
+        signal?.addEventListener("abort", () => {
+          aborted = true;
+          reject(new Error("stop aborted"));
+        });
+      }),
+  });
+
+  await s.advance(5_000);
+  await inStop;
+  assert.equal(s.sleeper.status().phase, "quiescing");
+
+  s.tr.idle.activity();
+  s.sleeper.notifyUse();
+
+  await waitUntil(() => s.sleeper.status().phase === "active");
+  assert.equal(aborted, true);
+  assert.equal(s.releaseCalls, 1);
+  assert.equal(s.ctrl.seen.length, 0);
+});
+
+test("repeated drain and cancel cycles do not leak abort listeners on closeController", async () => {
+  const origAdd = AbortSignal.prototype.addEventListener;
+  const origRemove = AbortSignal.prototype.removeEventListener;
+  let added = 0;
+  let removed = 0;
+  AbortSignal.prototype.addEventListener = function (...args: Parameters<typeof origAdd>) {
+    added++;
+    return origAdd.apply(this, args);
+  };
+  AbortSignal.prototype.removeEventListener = function (...args: Parameters<typeof origRemove>) {
+    removed++;
+    return origRemove.apply(this, args);
+  };
+  try {
+    const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 60_000 } });
+    for (let i = 0; i < 10; i++) {
+      assert.deepEqual(s.sleeper.drain(), { ok: true });
+      s.tr.idle.activity();
+      s.sleeper.notifyUse();
+    }
+    assert.ok(added >= 20, `expected >= 20 abort listeners added, got ${added}`);
+    assert.equal(removed, added);
+  } finally {
+    AbortSignal.prototype.addEventListener = origAdd;
+    AbortSignal.prototype.removeEventListener = origRemove;
+  }
+});
+
+test("stoppingRecoveryMs still triggers recovery when GET /ops/:opId returns non-2xx after done, and logs the status", async () => {
+  const ctrl = await fakeController({ opStatuses: [{ status: "done", mode: "disk" }, 503] });
+  const s = await setup({
+    controller: ctrl,
+    withSupervisor: true,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+    stoppingRecoveryMs: 100,
+    opTimeoutMs: 60_000,
+  });
+  s.tr.db.close();
+
+  await s.advance(5_000);
+  await waitUntil(() => ctrl.seen.filter((r) => r.method === "GET" && r.url === "/ops/op_1").length >= 2);
+  assert.equal(s.sleeper.status().phase, "stopping");
+
+  s.tr.clock.mono += 100;
+  await waitUntil(() => s.releaseCalls === 1 && s.sleeper.status().phase === "active");
+  assert.ok(s.logs.some((l) => l.includes("503")));
+});
+
+test("drainTimeoutSecs over 32-bit setTimeout limit falls back to default and unsafe sleep-sequence resets safely", async () => {
+  const s = await setup();
+  writeFileSync(
+    s.tr.options.configPath,
+    JSON.stringify({ t3Token: "tok", idleBeforeStandbySecs: 5, standbySecs: 0, drainTimeoutSecs: 2_147_484 }),
+  );
+  writeFileSync(s.sequencePath, "999999999999999999999999999\n");
+
+  await s.advance(5_000);
+  const st = s.sleeper.status();
+  assert.equal(st.phase, "draining");
+  assert.equal(st.drain?.deadlineAt, s.tr.clock.wall + DEFAULT_DRAIN_TIMEOUT_MS);
+  assert.equal(st.drain?.sequence, 1);
+});

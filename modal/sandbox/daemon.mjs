@@ -1009,7 +1009,10 @@ function provisionHandler(opts, sleeper) {
           restarting = true;
         return result;
       });
-    }).finally(release);
+    }).finally(() => {
+      if (!restarting)
+        release();
+    });
     provisioning = run.catch(() => {});
     run.then((result) => {
       if (result === null)
@@ -1122,6 +1125,7 @@ import { setTimeout as delay } from "node:timers/promises";
 var DEFAULT_IDLE_BEFORE_STANDBY_MS = 5 * 60000;
 var DEFAULT_STANDBY_MS = 60 * 60000;
 var DEFAULT_DRAIN_TIMEOUT_MS = 30000;
+var MAX_DRAIN_TIMEOUT_SECS = 2147483;
 var DEFAULT_OP_POLL_MS = 2000;
 var DEFAULT_OP_TIMEOUT_MS = 20 * 60000;
 var DEFAULT_STOPPING_RECOVERY_MS = 5 * 60000;
@@ -1167,6 +1171,7 @@ function createSleeper(opts) {
   let quiesceCancelled = false;
   let cancelController = null;
   let wakeDrain = null;
+  let inFlightIdleTick = Promise.resolve();
   let closed = false;
   const closeController = new AbortController;
   function readTimers() {
@@ -1183,7 +1188,7 @@ function createSleeper(opts) {
         if (typeof cfg.standbySecs === "number" && Number.isFinite(cfg.standbySecs) && cfg.standbySecs >= 0) {
           standbyMs = cfg.standbySecs * 1000;
         }
-        if (typeof cfg.drainTimeoutSecs === "number" && Number.isFinite(cfg.drainTimeoutSecs) && cfg.drainTimeoutSecs >= 0) {
+        if (typeof cfg.drainTimeoutSecs === "number" && Number.isFinite(cfg.drainTimeoutSecs) && cfg.drainTimeoutSecs >= 0 && cfg.drainTimeoutSecs <= MAX_DRAIN_TIMEOUT_SECS) {
           drainTimeoutMs = cfg.drainTimeoutSecs * 1000;
         }
       }
@@ -1194,8 +1199,11 @@ function createSleeper(opts) {
     let stored = 0;
     try {
       const text = readFileSync5(opts.sequencePath, "utf8").trim();
-      if (/^[1-9][0-9]*$/.test(text))
-        stored = Number(text);
+      if (/^[1-9][0-9]*$/.test(text)) {
+        const parsed = Number(text);
+        if (Number.isSafeInteger(parsed))
+          stored = parsed;
+      }
     } catch {}
     const next = Math.max(stored, lastSequence) + 1;
     lastSequence = next;
@@ -1343,19 +1351,20 @@ function createSleeper(opts) {
           }
           if (op?.status === "done") {
             doneSince ??= opts.monotonic();
-            if (opts.monotonic() - doneSince >= stoppingRecoveryMs) {
-              opts.log(`sandbox still running ${stoppingRecoveryMs / 1000} s after sleep ${opId} finished, returning to active`);
-              await recoverToActive(myRun, true);
-              return;
-            }
           }
         } else {
-          await res.body?.cancel().catch(() => {});
+          const text = (await res.text().catch(() => "")).slice(0, 200);
+          opts.log(`sleep operation ${opId} poll answered ${res.status}: ${text}`);
         }
       } catch (e) {
         if (closed)
           return;
         opts.log(`sleep operation poll failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      if (doneSince !== null && opts.monotonic() - doneSince >= stoppingRecoveryMs) {
+        opts.log(`sandbox still running ${stoppingRecoveryMs / 1000} s after sleep ${opId} finished, returning to active`);
+        await recoverToActive(myRun, true);
+        return;
       }
       if (opts.monotonic() - stoppingSince >= opTimeoutMs) {
         opts.log(`sleep operation ${opId} timed out after ${opTimeoutMs / 1000} s, returning to active`);
@@ -1390,22 +1399,27 @@ function createSleeper(opts) {
     if (drainTimeoutMs > 0) {
       await new Promise((resolve) => {
         let settled = false;
+        const onAbort = () => done();
         const done = () => {
           if (settled)
             return;
           settled = true;
           clearTimeout(timer);
+          ac.signal.removeEventListener("abort", onAbort);
+          closeController.signal.removeEventListener("abort", onAbort);
           if (wakeDrain === done)
             wakeDrain = null;
           resolve();
         };
         wakeDrain = done;
         const timer = setTimeout(done, drainTimeoutMs);
-        const onAbort = () => done();
         ac.signal.addEventListener("abort", onAbort, { once: true });
         closeController.signal.addEventListener("abort", onAbort, { once: true });
       });
     }
+    if (myRun !== runId || closed)
+      return;
+    await inFlightIdleTick;
     if (myRun !== runId || closed)
       return;
     syncCancellation();
@@ -1453,7 +1467,9 @@ function createSleeper(opts) {
   async function tick() {
     if (closed || isT3Paused())
       return;
-    await opts.idle.tick();
+    const run = opts.idle.tick();
+    inFlightIdleTick = run.catch(() => {});
+    await run;
     if (closed || isT3Paused())
       return;
     const idleStatus = opts.idle.status();

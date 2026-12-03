@@ -1533,3 +1533,76 @@ def test_a_wake_after_whose_wake_spawn_fails_fails_the_wake_and_restores_the_10_
     r2 = sleep(client, machine_id, secret, machine(client, machine_id)["sandboxId"], wakeAfter=True, now_ms=now[0])
     assert client.get(f"/ops/{r2.json()['opId']}", headers=AUTH).json()["wakeOpId"] is not None
     assert machine(client, machine_id)["power"] == "running"
+
+
+def test_retrying_sleep_for_the_same_sandbox_and_sequence_joins_the_active_sleep_op(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    hold.on = True
+
+    first = sleep(client, machine_id, secret, sandbox_id, sequence=4, acked=True, now_ms=hold.now_ms)
+    assert first.status_code == 202
+    op_id = first.json()["opId"]
+
+    # Retry with the same sandboxId and sequence joins the existing op without launching another.
+    retry = sleep(client, machine_id, secret, sandbox_id, sequence=4, acked=True, now_ms=hold.now_ms)
+    assert retry.status_code == 202
+    assert retry.json()["opId"] == op_id
+    assert [id for id, op in hold.ops.items() if op["kind"] == "sleep"] == [op_id]
+
+    # A different sequence, no sequence, or a different sandbox still gets 409 busy.
+    assert sleep(client, machine_id, secret, sandbox_id, sequence=5, now_ms=hold.now_ms).status_code == 409
+    assert sleep(client, machine_id, secret, sandbox_id, now_ms=hold.now_ms).status_code == 409
+    assert sleep(client, machine_id, secret, "sb-other", sequence=4, now_ms=hold.now_ms).status_code == 409
+
+
+def test_replaying_a_wake_after_sleep_after_the_machine_already_started_or_woke_reports_done(tmp_path, cloud):
+    store, ops = StateStore(tmp_path, FakeVolume()), {}
+    controller = Controller(store=store, ops=ops, cloud=cloud, clock_ms=lambda: NOW_MS, hmac_key=HMAC_KEY, controller_url=CONTROLLER_URL)
+    client = TestClient(api_with(store=store, cloud=cloud, ops=ops, run_op=lambda op_id: None))
+    machine_id, secret, sandbox_id, create_op = a_running_machine_held(client, controller)
+
+    # Simulate a worker crash between _wake_after() and _end_op(): sleep op is still "running",
+    # machine already moved to starting (and later running) with lastSleep.sequence == 9.
+    r = sleep(client, machine_id, secret, sandbox_id, sequence=9, acked=True, wakeAfter=True)
+    sleep_op_id = r.json()["opId"]
+    from t3modal_controller.machines import LastSleep
+    store.update(
+        machine_id,
+        lambda m: replace(
+            m,
+            power="starting",
+            sandbox_id=None,
+            stopping_since=None,
+            start_op_id="op_wake_1",
+            last_sleep=LastSleep(sequence=9, acked=True),
+        ),
+    )
+
+    controller.perform(sleep_op_id)
+
+    op = ops[sleep_op_id]
+    assert (op["status"], op["mode"], op.get("wakeOpId")) == ("done", "disk", "op_wake_1")
+
+    # Also when the wake already finished and the machine is running with matching lastSleep.sequence.
+    ops[sleep_op_id]["status"] = "running"
+    ops[sleep_op_id].pop("endedAt", None)
+    ops[sleep_op_id].pop("wakeOpId", None)
+    store.update(machine_id, lambda m: replace(m, power="running", sandbox_id="sb-2", start_op_id=None))
+    controller.perform(sleep_op_id)
+    assert (ops[sleep_op_id]["status"], ops[sleep_op_id]["mode"]) == ("done", "disk")
+
+    # A different lastSleep.sequence must still report failed.
+    ops[sleep_op_id]["status"] = "running"
+    ops[sleep_op_id].pop("endedAt", None)
+    store.update(machine_id, lambda m: replace(m, last_sleep=LastSleep(sequence=8, acked=True)))
+    controller.perform(sleep_op_id)
+    assert ops[sleep_op_id]["status"] == "failed"
+
+
+def a_running_machine_held(client, controller):
+    r = create(client).json()
+    controller.perform(r["opId"])
+    m = client.get(f"/machines/{r['id']}", headers=AUTH).json()
+    return r["id"], r["machineSecret"], m["sandboxId"], r["opId"]

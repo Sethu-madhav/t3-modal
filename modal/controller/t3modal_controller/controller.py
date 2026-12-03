@@ -567,7 +567,7 @@ class Controller:
             self.store.update(machine_id, lambda current: due_wake_undone(current, at=logged_at))
             raise
 
-    def begin_sleep(
+    def begin_sleep_op(
         self,
         machine_id: str,
         *,
@@ -576,13 +576,12 @@ class Controller:
         sequence: int | None = None,
         acked: bool = False,
         wake_after: bool = False,
-    ) -> str | None:
-        """Marks the machine stopping and records an operation to sleep it, in mode "disk" or
-        "memory". None if the machine doesn't exist. Raises StaleSandbox unless sandbox_id is its
-        current sandbox."""
+    ) -> tuple[str, bool] | None:
+        """Marks the machine stopping and records an operation to sleep it, returning (op_id, True).
+        If the machine is already stopping for the same sandbox and non-null sequence with a running
+        sleep operation, joins that operation and returns (existing_op_id, False). None if the
+        machine doesn't exist. Raises StaleSandbox unless sandbox_id is its current sandbox."""
         now_ms = self.clock_ms()
-        if self.store.update(machine_id, lambda m: stopping(m, sandbox_id=sandbox_id, now_ms=now_ms)) is None:
-            return None
         op_id = self.new_id("op")
         self.ops[op_id] = {
             "id": op_id,
@@ -596,7 +595,49 @@ class Controller:
             "acked": acked,
             "wakeAfter": wake_after,
         }
-        return op_id
+        try:
+            m = self.store.update(
+                machine_id,
+                lambda current: stopping(
+                    current,
+                    sandbox_id=sandbox_id,
+                    now_ms=now_ms,
+                    op_id=op_id,
+                    sequence=sequence,
+                    is_running=self._op_is_running,
+                ),
+            )
+        except BaseException:
+            self.ops.pop(op_id, None)
+            raise
+        if m is None:
+            self.ops.pop(op_id, None)
+            return None
+        if m.sleep_op_id != op_id:
+            self.ops.pop(op_id, None)
+            assert m.sleep_op_id is not None
+            return m.sleep_op_id, False
+        return op_id, True
+
+    def begin_sleep(
+        self,
+        machine_id: str,
+        *,
+        sandbox_id: str,
+        mode: str = "disk",
+        sequence: int | None = None,
+        acked: bool = False,
+        wake_after: bool = False,
+    ) -> str | None:
+        begun = self.begin_sleep_op(
+            machine_id,
+            sandbox_id=sandbox_id,
+            mode=mode,
+            sequence=sequence,
+            acked=acked,
+            wake_after=wake_after,
+        )
+        return None if begun is None else begun[0]
 
     def begin_checkpoint(self, machine_id: str) -> str | None:
         """Marks the machine checkpointing and records an operation to save its disk. None if the
@@ -968,9 +1009,24 @@ class Controller:
 
     def _report_sleep_end(self, op_id: str, m: Machine | None) -> None:
         """Ends a sleep operation whose machine has already left stopping. It is done if the machine is
-        stopped, and failed otherwise."""
+        stopped, or if a wakeAfter sleep already moved it to starting or running with this sequence,
+        and failed otherwise."""
+        op = self.ops[op_id]
         if m is not None and m.power == "stopped":
             self._end_op(op_id, "done", mode="memory" if m.memory_snapshot_id is not None else "disk")
+        elif (
+            m is not None
+            and op.get("wakeAfter")
+            and op.get("sequence") is not None
+            and m.last_sleep is not None
+            and m.last_sleep.sequence == op["sequence"]
+            and m.power in ("starting", "running")
+        ):
+            was_memory = op.get("requestedMode") == "memory" and (
+                m.memory_snapshot_id is not None or m.memory_chain_started_at is not None
+            )
+            extra = {"wakeOpId": m.start_op_id} if m.power == "starting" and m.start_op_id is not None else {}
+            self._end_op(op_id, "done", mode="memory" if was_memory else "disk", **extra)
         else:
             self._end_op(op_id, "failed", error=f"machine is {m.power}" if m else "machine no longer exists")
 

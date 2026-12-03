@@ -274,7 +274,7 @@ def create_api(
         if body.sequence is not None and (isinstance(body.sequence, bool) or not isinstance(body.sequence, int) or body.sequence <= 0):
             return JSONResponse({"error": "invalid_sequence", "message": "sequence must be a positive integer"}, status_code=400)
         try:
-            op_id = controller.begin_sleep(
+            begun = controller.begin_sleep_op(
                 machine_id,
                 sandbox_id=body.sandboxId,
                 mode=body.mode,
@@ -286,9 +286,10 @@ def create_api(
             return JSONResponse({"error": "busy", "message": str(e)}, status_code=409)
         except StaleSandbox as e:
             return JSONResponse({"error": "stale_sandbox", "message": str(e)}, status_code=409)
-        if op_id is None:
+        if begun is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
-        return launch(op_id) or {"opId": op_id}
+        op_id, new = begun
+        return (new and launch(op_id)) or {"opId": op_id}
 
     @api.post("/machines/{machine_id}/terminate")
     def terminate(machine_id: str):
