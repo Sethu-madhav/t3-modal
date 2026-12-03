@@ -18,6 +18,10 @@ export type ProvisionOptions = {
    * before the first install and ~/.t3modal/daemon.mjs after, may change while it runs.
    */
   runningBundle: Buffer;
+  /** T3's installer, https://t3.codes/install.sh. */
+  installUrl: string;
+  /** Restarts T3 through init.sh's loop, so it runs the version just installed. */
+  restartT3: () => Promise<unknown>;
   log: (line: string) => void;
 };
 
@@ -40,23 +44,53 @@ export type Provisioner = ReturnType<typeof createProvisioner>;
  */
 export const TOKEN_TTL = "3650d";
 
+/** How long downloading install.sh and running it may take. It downloads T3's release, about 100 MB. */
+const INSTALL_TIMEOUT_MS = 10 * 60_000;
+
 export function createProvisioner(opts: ProvisionOptions) {
   const settingsPath = join(opts.home, ".t3", "userdata", "settings.json");
   const configPath = join(opts.home, ".t3modal", "config.json");
   const daemonPath = join(opts.home, ".t3modal", "daemon.mjs");
+  const installerPath = join(opts.home, ".t3modal", "t3-install.sh");
   /** config.json holds the read-only token, so only the user t3 may read it. */
   const writeConfig = (config: Record<string, unknown>) => writeAtomic(configPath, JSON.stringify(config, null, 2) + "\n", 0o600);
 
-  /** Runs T3's program and returns its stdout. Only the user's home, PATH and locale reach it. */
+  /** Only the user's home, PATH and locale reach T3's program and its installer, never the machine secret. */
+  const baseEnv = () => ({ HOME: opts.home, PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" });
+
+  /** Runs T3's program and returns its stdout. */
   function t3(args: string[]): Promise<string> {
-    const env = { HOME: opts.home, PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" };
     return new Promise((resolve, reject) => {
-      execFile(opts.t3Bin, args, { env, timeout: 60_000 }, (error, stdout) => {
+      execFile(opts.t3Bin, args, { env: baseEnv(), timeout: 60_000 }, (error, stdout) => {
         // The error names the arguments and holds the exit code or signal, never stdout or stderr.
         if (error) reject(new Error(`t3 ${args.slice(0, 3).join(" ")} failed: ${error.code ?? error.signal}`));
         else resolve(stdout);
       });
     });
+  }
+
+  /**
+   * Installs a T3 version with T3's installer, as the image build does (§7.1). The installer goes to
+   * a file before sh runs it, so a broken download never runs as a partial script. It swaps the t3
+   * command only once the release is in place, so a failed install leaves the old one.
+   */
+  async function installT3(version: string): Promise<void> {
+    const got = await fetch(opts.installUrl, { signal: AbortSignal.timeout(60_000) });
+    if (!got.ok) throw new Error(`downloading install.sh failed: HTTP ${got.status}`);
+    const script = Buffer.from(await got.arrayBuffer());
+    if (script.length === 0) throw new Error("downloading install.sh returned an empty script");
+    mkdirSync(dirname(installerPath), { recursive: true });
+    rmSync(installerPath, { force: true });
+    try {
+      writeFileSync(installerPath, script, { mode: 0o600 });
+      await new Promise<void>((resolve, reject) => {
+        execFile("sh", [installerPath], { env: { ...baseEnv(), T3CODE_VERSION: version }, timeout: INSTALL_TIMEOUT_MS, cwd: opts.home }, (error) =>
+          error ? reject(new Error(`installing T3 ${version} failed: ${error.code ?? error.signal}`)) : resolve(),
+        );
+      });
+    } finally {
+      rmSync(installerPath, { force: true });
+    }
   }
 
   /** Mints a T3 session token with the given scopes. The token comes back on stdout, never in argv. */
@@ -68,6 +102,16 @@ export function createProvisioner(opts: ProvisionOptions) {
   }
 
   async function provision(req: ProvisionRequest): Promise<ProvisionResult> {
+    // T3 first, so no t3 command of a new version meets a T3 server of the old one.
+    const installed = await installedT3Version();
+    if (installed !== req.t3Version) {
+      opts.log(`installing T3 ${req.t3Version} over ${installed}`);
+      await installT3(req.t3Version);
+      const now = await installedT3Version();
+      if (now !== req.t3Version) throw new Error(`t3 --version reports ${now} after installing ${req.t3Version}`);
+      await opts.restartT3();
+    }
+
     // T3 watches settings.json and takes the change without a restart.
     const settings = readJsonFile(settingsPath);
     if (settings.linkedEnvironmentsEnabled !== true) {
@@ -102,7 +146,8 @@ export function createProvisioner(opts: ProvisionOptions) {
     if (restartDaemon) return { answer, restartDaemon };
     const revision = readFileSync(join(opts.sourceDir, "revision"), "utf8").trim();
     if (revision === "") throw new Error("revision is empty");
-    const done: Provisioned = { t3Version: await installedT3Version(), revision };
+    // The T3 step above made the installed version the one asked for.
+    const done: Provisioned = { t3Version: req.t3Version, revision };
     const latest = readJsonFile(configPath);
     const prev = latest.provisioned as { t3Version?: unknown; revision?: unknown } | null | undefined;
     if (prev?.t3Version !== done.t3Version || prev?.revision !== done.revision) {
