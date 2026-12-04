@@ -108,8 +108,9 @@ describe("t3modal accounts against a live loopback local API", () => {
     },
   };
 
-  async function cli(argv: string[]): Promise<number> {
+  async function cli(argv: string[], stdinIsTTY = true): Promise<number> {
     return runCli(argv, {
+      stdinIsTTY,
       env: {
         PATH: bin,
         HOME: home,
@@ -262,6 +263,150 @@ describe("t3modal accounts against a live loopback local API", () => {
       expect(res.status).toBe(404);
     } finally {
       bare.stop();
+    }
+  });
+
+  test("accounts claude needs a terminal and runs nothing without one", async () => {
+    const claudeArgs = standIn("claude");
+    answers = [CLAUDE_TOKEN];
+
+    expect(await cli(["accounts", "claude"], false)).toBe(1);
+
+    expect(err).toContain("t3modal accounts claude needs a terminal. Run it in one.");
+    expect(existsSync(claudeArgs)).toBe(false);
+    expect(questions).toEqual([]);
+  });
+
+  test("PUT /accounts/claude without the bearer token gets 401 and stores nothing", async () => {
+    const res = await fetch(`http://127.0.0.1:${server!.port}/accounts/claude`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: CLAUDE_TOKEN }),
+    });
+
+    expect(res.status).toBe(401);
+    expect(puts).toEqual([]);
+  });
+
+  const MALFORMED = [
+    "sk-ant-oat01-too-short",
+    "sk-ant-" + "B".repeat(32),
+    "not-a-claude-token-0123456789-0123456789-0123456789",
+    "sk-ant-oat01-has a space-0123456789-0123456789",
+    "sk-ant-oat01-has-a-tab\t0123456789-0123456789",
+    "sk-ant-oat01-non-ascii-é-0123456789-0123456789",
+  ];
+
+  test("the route refuses a token of the wrong shape with 400 bad_request and never calls the controller", async () => {
+    const apiToken = readFileSync(join(dir, "state", "api-token"), "utf8").trim();
+    for (const token of MALFORMED) {
+      const res = await fetch(`http://127.0.0.1:${server!.port}/accounts/claude`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+      const text = await res.text();
+      expect(res.status).toBe(400);
+      expect(JSON.parse(text).error).toBe("bad_request");
+      expect(JSON.parse(text).message).toContain("sk-ant-");
+      expect(text).not.toContain(token);
+    }
+    expect(puts).toEqual([]);
+  });
+
+  test("accounts claude refuses a paste of the wrong shape before it calls the service", async () => {
+    standIn("claude");
+    for (const token of MALFORMED) {
+      err = "";
+      answers = [token];
+      expect(await cli(["accounts", "claude"])).toBe(1);
+      expect(err).toContain("must start with sk-ant-");
+      expect(err).not.toContain(token);
+    }
+    expect(puts).toEqual([]);
+  });
+
+  test("a token with a future format passes the shape check", async () => {
+    standIn("claude");
+    const future = "sk-ant-zzz99-" + "A".repeat(27);
+    expect(future).toHaveLength(40);
+    answers = [future];
+
+    expect(await cli(["accounts", "claude"])).toBe(0);
+
+    expect(puts).toEqual([{ kind: "claude", values: { CLAUDE_CODE_OAUTH_TOKEN: future } }]);
+  });
+
+  /** Swaps the global fetch that the CLI uses to call the local API, for one run. */
+  async function withLocalApi(handler: (url: string, init: RequestInit) => Promise<Response>, run: () => Promise<void>) {
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      return url.includes("/health") ? Response.json({ ok: true }) : handler(url, init ?? {});
+    }) as typeof globalThis.fetch;
+    try {
+      await run();
+    } finally {
+      globalThis.fetch = real;
+    }
+  }
+
+  test("accounts claude checks the paste's shape itself and never sends a bad one to the service", async () => {
+    standIn("claude");
+    const sent: string[] = [];
+    await withLocalApi(
+      async (url) => {
+        sent.push(url);
+        return Response.json({}, { status: 200 });
+      },
+      async () => {
+        answers = ["sk-ant-oat01-too-short"];
+        expect(await cli(["accounts", "claude"])).toBe(1);
+      },
+    );
+    expect(sent).toEqual([]);
+    expect(err).toContain("must start with sk-ant-");
+  });
+
+  test("the CLI removes the token from a service error and from a transport failure", async () => {
+    standIn("claude");
+    await withLocalApi(
+      async () => Response.json({ error: "internal_error", message: `echoed ${CLAUDE_TOKEN}` }, { status: 500 }),
+      async () => {
+        answers = [CLAUDE_TOKEN];
+        expect(await cli(["accounts", "claude"])).toBe(1);
+      },
+    );
+    await withLocalApi(
+      async () => {
+        throw new Error(`socket hang up after ${CLAUDE_TOKEN}`);
+      },
+      async () => {
+        answers = [CLAUDE_TOKEN];
+        expect(await cli(["accounts", "claude"])).toBe(1);
+      },
+    );
+    expect(err).toContain("echoed");
+    expect(err).toContain("socket hang up");
+    expect(err).not.toContain(CLAUDE_TOKEN);
+  });
+
+  test("the route's answer never repeats the token when the controller refuses or fails", async () => {
+    const apiToken = readFileSync(join(dir, "state", "api-token"), "utf8").trim();
+    for (const failure of [
+      new ValidationError("invalid_credential", `CLAUDE_CODE_OAUTH_TOKEN ${CLAUDE_TOKEN} is bad`),
+      new Error(`controller exploded on ${CLAUDE_TOKEN}`),
+    ]) {
+      putError = failure;
+      const res = await fetch(`http://127.0.0.1:${server!.port}/accounts/claude`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ token: CLAUDE_TOKEN }),
+      });
+      const text = await res.text();
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      expect(text).toContain("[REDACTED]");
+      expect(text).not.toContain(CLAUDE_TOKEN);
     }
   });
 });

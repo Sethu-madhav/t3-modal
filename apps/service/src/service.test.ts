@@ -90,12 +90,12 @@ describe("service startup, shutdown and single compiled binary", () => {
     const res = await fetch(`http://127.0.0.1:${running.port}/accounts/claude`, {
       method: "PUT",
       headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ token: "sk-ant-oat01-service-wiring" }),
+      body: JSON.stringify({ token: "sk-ant-oat01-service-wiring-0123456789abcdef" }),
     });
 
     expect(res.status).toBe(200);
     expect(seen).toEqual([
-      { method: "PUT", path: "/credentials/claude", body: { values: { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-service-wiring" } } },
+      { method: "PUT", path: "/credentials/claude", body: { values: { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-service-wiring-0123456789abcdef" } } },
     ]);
   });
 

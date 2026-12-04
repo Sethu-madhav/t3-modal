@@ -4,6 +4,27 @@
  */
 import type { Cloud } from "../cloud/index.ts";
 
+/** A token that fails its shape check. The message states the rule and never the value. */
+export class InvalidTokenError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidTokenError";
+  }
+}
+
+// Lenient, so a later token format still passes: the prefix, 40 or more characters, printable ASCII
+// with no whitespace. A cut-off or wrapped paste fails it.
+const CLAUDE_TOKEN_SHAPE = /^sk-ant-[!-~]{33,}$/;
+
+/** Raises InvalidTokenError unless token looks like a Claude Code token (§11.2). */
+export function validateClaudeToken(token: string): void {
+  if (!CLAUDE_TOKEN_SHAPE.test(token)) {
+    throw new InvalidTokenError(
+      "The Claude Code token must start with sk-ant-, be at least 40 characters, and hold only printable ASCII with no spaces.",
+    );
+  }
+}
+
 export type AccountsOptions = {
   cloud: Pick<Cloud, "putCredential">;
   log?: (line: string) => void;

@@ -14,7 +14,7 @@ import {
   ValidationError,
   redactSecrets,
 } from "../cloud/index.ts";
-import type { Accounts } from "../accounts/index.ts";
+import { InvalidTokenError, validateClaudeToken, type Accounts } from "../accounts/index.ts";
 import { DaemonError, DaemonLockedOutError } from "../daemon/index.ts";
 import {
   AgentWorkingError,
@@ -169,7 +169,7 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
 
         if (method === "PUT" && pathname === "/accounts/claude" && opts.accounts !== undefined) {
           const body = await readJsonObject(req, true);
-          const token = requireToken(body);
+          const token = requireToken(body, validateClaudeToken);
           secrets.push(token);
           await opts.accounts.setClaude(token);
           return jsonResponse(200, {});
@@ -191,10 +191,12 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
   };
 }
 
-function requireToken(body: Record<string, unknown>): string {
-  if (typeof body.token !== "string" || body.token.trim() === "") {
-    throw new BadRequestError("token must be a non-empty string");
+/** The body's token, after validate checks its shape. */
+function requireToken(body: Record<string, unknown>, validate: (token: string) => void): string {
+  if (typeof body.token !== "string") {
+    throw new BadRequestError("token must be a string");
   }
+  validate(body.token);
   return body.token;
 }
 
@@ -271,7 +273,7 @@ function errorResponse(err: unknown, secrets: readonly string[]): Response {
   if (err instanceof BodyTooLargeError) {
     return jsonResponse(400, { error: "body_too_large", message: err.message }, { Connection: "close" });
   }
-  if (err instanceof BadRequestError) {
+  if (err instanceof BadRequestError || err instanceof InvalidTokenError) {
     return jsonResponse(400, { error: "bad_request", message: err.message });
   }
   if (err instanceof MachineValidationError || err instanceof ValidationError) {
