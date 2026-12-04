@@ -24,8 +24,7 @@ SILENT_MS = 15 * 60_000  # the timer logs a running machine with no heartbeat fo
 ENDED_OP_KEPT_MS = 24 * 3600_000  # the timer removes an operation this long after it ended (§6.4)
 STUCK_OP_MS = 20 * 60_000  # run_op stops at 15 minutes, so an operation still running after this lost its worker (§6.4)
 BOOT_LIMIT_S = 60  # a wake whose daemon hasn't answered by then failed to boot (§6.6)
-BACKUP_LIMIT_S = 30  # a checkpoint whose daemon hasn't answered POST /backup with 200 by then saves nothing (§9.7)
-BACKUP_REQUEST_S = 120  # one POST /backup may copy a large database, so it gets longer than a status call
+BACKUP_LIMIT_S = 120  # a checkpoint whose daemon hasn't answered POST /backup with 200 by then saves nothing (§9.7)
 RESTORED_LIMIT_S = 30  # a memory restore whose daemon hasn't taken its new sandbox id by then failed (§4.4)
 STATS_REACH_MS = 7 * DAY_MS  # the timer catches up on stats this far back at most (§6.4)
 STATS_LATE_MS = 2 * HOUR_MS  # the timer reads stats again this far before the last run's end (§6.4)
@@ -184,9 +183,14 @@ class Cloud(Protocol):
         """Calls the daemon's POST /restored with its new sandbox id and start time until it answers
         200. False if the sandbox exits first, or RESTORED_LIMIT_S pass."""
         ...
-    def backup_db(self, sandbox_id: str, daemon: Endpoint, machine_secret: str) -> bool:
-        """Calls the daemon's POST /backup until it answers 200, so the disk holds a consistent copy of
-        T3's database (§9.7). False if the sandbox exits first, or BACKUP_LIMIT_S pass."""
+    def backup_db(self, sandbox_id: str, daemon: Endpoint, machine_secret: str) -> str:
+        """Calls the daemon's POST /backup until it answers, so the disk holds a consistent copy of
+        T3's database (§9.7). "backed_up" for a 200, "busy" for a 409, "too_old" for a 404, and
+        "failed" if the sandbox exits first or BACKUP_LIMIT_S pass."""
+        ...
+    def backup_done(self, sandbox_id: str, daemon: Endpoint, machine_secret: str) -> None:
+        """Calls the daemon's POST /backup/done once, which ends the hold a backup took. Raises if
+        the daemon doesn't answer 200."""
         ...
     def snapshot(self, sandbox_id: str) -> str:
         """Saves the sandbox's whole disk as an image that never expires, and returns its id (§4.1)."""
@@ -854,13 +858,34 @@ class Controller:
         # A fresh boot from the image restores this copy, since T3 keeps writing its database (§9.7).
         # A running machine always has endpoints, and a missing one raises here like a failed call.
         try:
-            backed_up = self.cloud.backup_db(m.sandbox_id, m.endpoints["daemon"], self.machine_secret(m.id))
+            backup = self.cloud.backup_db(m.sandbox_id, m.endpoints["daemon"], self.machine_secret(m.id))
         except Exception as e:
-            backed_up = False
-            print(f"checkpoint {op_id}: the backup call raised {type(e).__name__}: {e}", flush=True)
-        if not backed_up:
-            self._fail_checkpoint(op_id, "the daemon wrote no database backup")
+            backup = "failed"
+            # The message may hold a connect URL, so only the type is logged.
+            print(f"checkpoint {op_id}: the backup call raised {type(e).__name__}", flush=True)
+        if backup == "busy":
+            # A sleep is under way. Ending now clears the mark, so the sleep can finish.
+            self._fail_checkpoint(op_id, "the daemon is busy with a sleep")
             return
+        if backup == "too_old":
+            self._fail_checkpoint(op_id, "the daemon is too old to back up its database (#59)")
+            return
+        # The daemon refuses drains from the backup until the controller releases it, so the image
+        # holds the backup and the sandbox doesn't end mid-snapshot. A failed call may have taken the hold too.
+        try:
+            if backup != "backed_up":
+                self._fail_checkpoint(op_id, "the daemon wrote no database backup")
+                return
+            self._snapshot_checkpoint(op_id, m)
+        finally:
+            try:
+                self.cloud.backup_done(m.sandbox_id, m.endpoints["daemon"], self.machine_secret(m.id))
+            except Exception as e:
+                # The daemon drops the hold by itself after 10 minutes.
+                print(f"checkpoint {op_id}: releasing the daemon's hold raised {type(e).__name__}", flush=True)
+
+    def _snapshot_checkpoint(self, op_id: str, m: Machine) -> None:
+        """Saves the disk, records the image and ends the checkpoint."""
         try:
             image = Image(self.cloud.snapshot(m.sandbox_id), "checkpoint", self.clock_ms())
         except Exception as e:

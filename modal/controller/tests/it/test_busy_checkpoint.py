@@ -119,6 +119,9 @@ def test_the_timer_checkpoints_a_busy_machine_and_a_fresh_boot_restores_the_data
     assert modal.Sandbox.from_id(sb1).poll() is None
     assert daemon_call(m, "GET", "/status")[0] == 200
     assert t3_ready(m)
+    # The controller released the daemon's checkpoint hold, so sleeps can go ahead again.
+    status, released = daemon_call(m, "POST", "/backup/done", {})
+    assert (status, released) == (200, {"released": False}), (status, released)
     (image_id, _), = images()
     assert state_doc()["checkpointTriedAt"] is not None
 

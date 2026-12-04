@@ -86,7 +86,10 @@ class FakeCloud:
         self.told_restored: list[tuple[str, str, str, int]] = []  # (sandbox id, daemon url, machine secret, started at)
         # Checkpoint backups (§9.7): (sandbox id, daemon url, machine secret, snapshots taken before it).
         self.backups: list[tuple[str, str, str, int]] = []
-        self.backup_ok = True
+        self.backup_result = "backed_up"  # or "busy" for a 409, "too_old" for a 404, "failed" otherwise
+        # Each POST /backup/done that releases the daemon's hold: (sandbox id, snapshots taken before it).
+        self.backup_dones: list[tuple[str, int]] = []
+        self.backup_done_error: Exception | None = None
 
     def restore(self, snapshot_id: str, *, args: dict) -> str:
         """As Modal's _experimental_from_snapshot under the machine's name, which keeps the same size."""
@@ -105,10 +108,16 @@ class FakeCloud:
         self.told_restored.append((sandbox_id, daemon.url, machine_secret, started_at))
         return self.booted.get(sandbox_id) not in self.silent_images
 
-    def backup_db(self, sandbox_id: str, daemon: Endpoint, machine_secret: str) -> bool:
-        """As the daemon's POST /backup, which the controller retries for a short time."""
+    def backup_db(self, sandbox_id: str, daemon: Endpoint, machine_secret: str) -> str:
+        """As the daemon's POST /backup, which the controller retries for up to 2 minutes."""
         self.backups.append((sandbox_id, daemon.url, machine_secret, len(self.snapshots)))
-        return self.backup_ok
+        return self.backup_result
+
+    def backup_done(self, sandbox_id: str, daemon: Endpoint, machine_secret: str) -> None:
+        """As the daemon's POST /backup/done, which ends the hold a backup took."""
+        if self.backup_done_error:
+            raise self.backup_done_error
+        self.backup_dones.append((sandbox_id, len(self.snapshots)))
 
     def memory_snapshot(self, sandbox_id: str) -> str:
         """As Modal's _experimental_snapshot, which ends the sandbox once it succeeds. A failed one

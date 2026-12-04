@@ -32,15 +32,18 @@ def test_the_timer_checkpoints_a_machine_that_has_run_for_more_than_2_hours_sinc
     assert c.cloud.terminated == []
 
 
-def test_the_timer_leaves_a_machine_alone_until_it_has_run_for_more_than_2_hours(tmp_path):
+def test_the_timer_leaves_a_machine_alone_until_it_has_run_for_2_hours(tmp_path):
     c = Controllers(tmp_path)
     machine_id, _, _, _ = a_running_machine(c.client)
 
-    c.now_ms += 2 * HOUR
+    c.now_ms += 2 * HOUR - 1
     c.tick()
-
     assert images(c, machine_id) == []
     assert c.cloud.snapshots == []
+
+    c.now_ms += 1
+    c.tick()
+    assert images(c, machine_id) == [("im-1", "checkpoint")]
 
 
 def test_the_2_hours_count_from_the_newest_image_this_sandbox_took(tmp_path):
@@ -49,7 +52,7 @@ def test_the_2_hours_count_from_the_newest_image_this_sandbox_took(tmp_path):
     c.now_ms += HOUR
     assert checkpoint(c.client, machine_id).status_code == 202
 
-    c.now_ms += 2 * HOUR
+    c.now_ms += 2 * HOUR - MINUTE
     c.tick()
     assert images(c, machine_id) == [("im-1", "checkpoint")]
 
@@ -66,7 +69,7 @@ def test_after_a_memory_restore_the_2_hours_count_from_the_restore(tmp_path):
     assert wake(c, machine_id)["status"] == "done"
     assert c.machine(machine_id)["sandboxId"] == "sb-2"
 
-    c.now_ms += 2 * HOUR
+    c.now_ms += 2 * HOUR - MINUTE
     c.tick()
     assert images(c, machine_id) == [("im-1", "sleep")]
 
@@ -124,12 +127,92 @@ def test_a_checkpoint_asks_the_daemon_for_a_database_backup_before_it_saves_the_
     # Each backup records the sandbox, the daemon's URL, the machine secret and the snapshots taken before it.
     assert c.cloud.backups == [(sandbox_id, f"https://{sandbox_id}-3774.example", secret, 0)]
     assert c.cloud.snapshots == [sandbox_id]
+    # The daemon refuses drains from the backup until the snapshot ends (§9.7).
+    assert c.cloud.backup_dones == [(sandbox_id, 1)]
 
 
-def test_a_checkpoint_whose_backup_the_daemon_refuses_saves_nothing_and_frees_the_machine(tmp_path):
+def test_a_checkpoint_whose_snapshot_fails_after_the_backup_frees_the_machine_and_releases_the_hold(tmp_path):
     c = Controllers(tmp_path)
     machine_id, _, sandbox_id, _ = a_running_machine(c.client)
-    c.cloud.backup_ok = False
+    c.cloud.snapshot_error = RuntimeError("snapshot timed out")
+
+    r = checkpoint(c.client, machine_id)
+
+    op = c.ops[r.json()["opId"]]
+    assert (op["status"], op["error"]) == ("failed", "RuntimeError: snapshot timed out")
+    assert c.store.get(machine_id).checkpointing_since is None
+    assert c.cloud.backup_dones == [(sandbox_id, 0)]
+    m = c.machine(machine_id)
+    assert (m["power"], m["sandboxId"], m["images"]) == ("running", sandbox_id, [])
+    assert c.cloud.terminated == []
+
+
+def test_a_checkpoint_whose_image_cannot_be_recorded_still_releases_the_hold(tmp_path):
+    c = Controllers(tmp_path, store=StoreLockedFor(tmp_path, FakeVolume()))
+    machine_id, _, sandbox_id, _ = a_running_machine(c.client)
+    op_id = checkpoint(c.held().client, machine_id).json()["opId"]
+    c.store.locked = machine_id
+
+    c.controller.perform(op_id)
+
+    assert c.ops[op_id]["status"] == "failed"
+    assert c.cloud.backup_dones == [(sandbox_id, 1)]
+
+
+def test_a_failed_hold_release_is_logged_and_the_checkpoint_still_ends_done(tmp_path, capsys):
+    c = Controllers(tmp_path)
+    machine_id, _, _, _ = a_running_machine(c.client)
+    c.cloud.backup_done_error = ConnectionError("connect URL gone, token tok-secret")
+
+    r = checkpoint(c.client, machine_id)
+
+    assert c.ops[r.json()["opId"]]["status"] == "done"
+    assert images(c, machine_id) == [("im-1", "checkpoint")]
+    out = capsys.readouterr()
+    assert "ConnectionError" in out.out
+    assert "tok-secret" not in out.out + out.err
+
+
+def test_a_checkpoint_the_daemon_answers_busy_ends_at_once_so_a_sleep_can_finish(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id, _, sandbox_id, _ = a_running_machine(c.client)
+    c.cloud.backup_result = "busy"
+
+    r = checkpoint(c.client, machine_id)
+
+    op = c.ops[r.json()["opId"]]
+    assert op["status"] == "failed"
+    assert "busy" in op["error"]
+    assert len(c.cloud.backups) == 1
+    assert (c.cloud.snapshots, c.cloud.backup_dones) == ([], [])
+    assert c.store.get(machine_id).checkpointing_since is None
+
+
+def test_a_daemon_too_old_to_back_up_fails_the_checkpoint_and_the_timer_waits_15_minutes(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id, _, sandbox_id, _ = a_running_machine(c.client)
+    c.cloud.backup_result = "too_old"
+    c.now_ms += 2 * HOUR
+    c.tick()
+
+    op, = [o for o in c.ops.values() if o["kind"] == "checkpoint"]
+    assert op["status"] == "failed"
+    assert "too old" in op["error"] and "#59" in op["error"]
+    assert (c.cloud.snapshots, c.cloud.backup_dones) == ([], [])
+    assert c.store.get(machine_id).checkpointing_since is None
+
+    c.now_ms += 15 * MINUTE - 1
+    c.tick()
+    assert len(c.cloud.backups) == 1
+    c.now_ms += 1
+    c.tick()
+    assert len(c.cloud.backups) == 2
+
+
+def test_a_checkpoint_whose_backup_fails_saves_nothing_frees_the_machine_and_releases_any_hold(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id, _, sandbox_id, _ = a_running_machine(c.client)
+    c.cloud.backup_result = "failed"
 
     r = checkpoint(c.client, machine_id)
 
@@ -140,14 +223,16 @@ def test_a_checkpoint_whose_backup_the_daemon_refuses_saves_nothing_and_frees_th
     m = c.machine(machine_id)
     assert (m["power"], m["sandboxId"], m["images"]) == ("running", sandbox_id, [])
     assert c.cloud.terminated == []
-    c.cloud.backup_ok = True
+    # The daemon may have taken its hold though its answer never arrived.
+    assert c.cloud.backup_dones == [(sandbox_id, 0)]
+    c.cloud.backup_result = "backed_up"
     assert c.ops[checkpoint(c.client, machine_id).json()["opId"]]["status"] == "done"
 
 
 def test_a_failed_timer_checkpoint_is_tried_again_15_minutes_later_and_not_every_minute(tmp_path):
     c = Controllers(tmp_path)
     machine_id, _, sandbox_id, _ = a_running_machine(c.client)
-    c.cloud.backup_ok = False
+    c.cloud.backup_result = "failed"
     c.now_ms += 2 * HOUR + MINUTE
     c.tick()
     assert len(c.cloud.backups) == 1
@@ -156,7 +241,7 @@ def test_a_failed_timer_checkpoint_is_tried_again_15_minutes_later_and_not_every
     c.tick()
     assert len(c.cloud.backups) == 1
 
-    c.cloud.backup_ok = True
+    c.cloud.backup_result = "backed_up"
     c.now_ms += MINUTE
     c.tick()
     assert len(c.cloud.backups) == 2
@@ -232,12 +317,12 @@ def test_a_timer_checkpoint_that_cannot_start_fails_frees_the_machine_and_is_log
     assert "spawn timed out" in capsys.readouterr().err
 
 
-def test_a_checkpoint_whose_backup_call_raises_saves_nothing_and_frees_the_machine(tmp_path):
+def test_a_checkpoint_whose_backup_call_raises_saves_nothing_frees_the_machine_and_logs_no_detail(tmp_path, capsys):
     c = Controllers(tmp_path)
     machine_id, _, _, _ = a_running_machine(c.client)
 
     def raises(*args):
-        raise ConnectionError("connect URL gone")
+        raise ConnectionError("connect URL gone, token tok-secret")
 
     c.cloud.backup_db = raises
     op_id = checkpoint(c.held().client, machine_id).json()["opId"]
@@ -248,6 +333,9 @@ def test_a_checkpoint_whose_backup_call_raises_saves_nothing_and_frees_the_machi
     assert op["status"] == "failed"
     assert c.cloud.snapshots == []
     assert c.store.get(machine_id).checkpointing_since is None
+    out = capsys.readouterr()
+    assert "ConnectionError" in out.out
+    assert "tok-secret" not in out.out + out.err + op["error"]
 
 
 class StoreThatCountsWrites(StateStore):

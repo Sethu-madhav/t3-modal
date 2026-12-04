@@ -480,7 +480,7 @@ def checkpoint_is_due(m: Machine, *, now_ms: int) -> bool:
     if m.checkpoint_tried_at is not None and now_ms - m.checkpoint_tried_at < CHECKPOINT_RETRY_MS:
         return False
     last_saved = max([m.started_at, *(i.taken_at for i in m.images[:1])])
-    return now_ms - last_saved > CHECKPOINT_AFTER_MS
+    return now_ms - last_saved >= CHECKPOINT_AFTER_MS
 
 
 def due_checkpointing(m: Machine, *, now_ms: int) -> Machine:

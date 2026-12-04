@@ -860,6 +860,7 @@ var PASSIVE_SLEEPER = {
   notifyUse: () => {},
   beginMaintenance: () => () => {},
   checkpointBackup: async () => "busy",
+  checkpointDone: () => false,
   restored: () => {}
 };
 function createDaemon(opts) {
@@ -949,6 +950,8 @@ function createDaemon(opts) {
       return provisionRoute.restartT3(res);
     if (req.method === "POST" && path === "/backup")
       return void checkpointBackup(res, opts, sleeper);
+    if (req.method === "POST" && path === "/backup/done")
+      return send(res, 200, { released: sleeper.checkpointDone() });
     return send(res, 404, { error: "not_found" });
   });
 }
@@ -1228,6 +1231,7 @@ var MAX_DRAIN_TIMEOUT_SECS = 2147483;
 var DEFAULT_OP_POLL_MS = 2000;
 var DEFAULT_OP_TIMEOUT_MS = 20 * 60000;
 var DEFAULT_STOPPING_RECOVERY_MS = 5 * 60000;
+var DEFAULT_CHECKPOINT_HOLD_MS = 10 * 60000;
 var DEFAULT_POST_RETRY_DELAYS_MS = [2000, 4000];
 function defaultSync() {
   return new Promise((resolve, reject) => {
@@ -1269,7 +1273,8 @@ function createSleeper(opts) {
   let drainActivitySeq = 0;
   let lastSequence = 0;
   let maintenanceDepth = 0;
-  let backingUp = false;
+  let checkpointHoldUntil = null;
+  const checkpointHoldMs = opts.checkpointHoldMs ?? DEFAULT_CHECKPOINT_HOLD_MS;
   let runId = 0;
   let quiesceCancelled = false;
   let cancelController = null;
@@ -1618,14 +1623,14 @@ function createSleeper(opts) {
           standbySince = opts.monotonic();
           standbyActivitySeq = seq;
           opts.log("entered standby");
-        } else {
+        } else if (!checkpointHeld()) {
           startDrain(false, defaultMode);
         }
       }
     } else if (phase === "standby") {
       if (maintenanceDepth > 0 || idleStatus.busy || seq !== standbyActivitySeq) {
         cancelToActive("machine became active");
-      } else if (opts.monotonic() - standbySince >= cfg.standbyMs) {
+      } else if (opts.monotonic() - standbySince >= cfg.standbyMs && !checkpointHeld()) {
         standbySince = null;
         startDrain(false, defaultMode);
       }
@@ -1638,7 +1643,7 @@ function createSleeper(opts) {
   function drain(req = {}) {
     const wakeAfter = req.wakeAfter === true;
     syncCancellation();
-    if (maintenanceDepth > 0 || phase === "quiescing" || phase === "stopping") {
+    if (maintenanceDepth > 0 || checkpointHeld() || phase === "quiescing" || phase === "stopping") {
       return { ok: false, error: "busy" };
     }
     if (phase === "draining") {
@@ -1687,20 +1692,27 @@ function createSleeper(opts) {
       maintenanceDepth = Math.max(0, maintenanceDepth - 1);
     };
   }
+  function checkpointHeld() {
+    if (checkpointHoldUntil !== null && opts.monotonic() >= checkpointHoldUntil)
+      checkpointHoldUntil = null;
+    return checkpointHoldUntil !== null;
+  }
   async function checkpointBackup() {
     syncCancellation();
-    if (backingUp || phase === "draining")
+    if (checkpointHeld() || phase !== "active" && phase !== "standby")
       return "busy";
-    const release = beginMaintenance();
-    if (release === null)
-      return "busy";
-    backingUp = true;
+    checkpointHoldUntil = opts.monotonic() + checkpointHoldMs;
     try {
       return await backupDb() ?? "backed_up";
-    } finally {
-      backingUp = false;
-      release();
+    } catch (e) {
+      checkpointHoldUntil = null;
+      throw e;
     }
+  }
+  function checkpointDone() {
+    const held = checkpointHeld();
+    checkpointHoldUntil = null;
+    return held;
   }
   function restored(newSandboxId) {
     sandboxId = newSandboxId;
@@ -1728,7 +1740,7 @@ function createSleeper(opts) {
     wakeDrain = null;
     wake?.();
   }
-  return { tick, drain, sleepAck, notifyUse, beginMaintenance, checkpointBackup, restored, status, close };
+  return { tick, drain, sleepAck, notifyUse, beginMaintenance, checkpointBackup, checkpointDone, restored, status, close };
 }
 
 // apps/daemon/src/main.ts

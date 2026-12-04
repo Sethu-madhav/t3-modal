@@ -1204,7 +1204,7 @@ test("POST /backup returns 409 busy and writes nothing while a sleep drains or q
   releaseSync();
 });
 
-test("POST /drain or a second POST /backup during a checkpoint backup returns 409 busy, and both go ahead after it", async () => {
+test("POST /drain or a second POST /backup during a checkpoint returns 409 busy, and both go ahead after POST /backup/done", async () => {
   let finishBackup!: () => void;
   const gate = new Promise<void>((resolve) => (finishBackup = resolve));
   let started!: () => void;
@@ -1228,7 +1228,13 @@ test("POST /drain or a second POST /backup during a checkpoint backup returns 40
   assert.equal(second.status, 409);
   finishBackup();
   assert.equal((await backup).status, 200);
+  // The hold lasts until the controller's snapshot ends.
+  assert.equal((await post("/drain")).status, 409);
+  const done = await post("/backup/done");
+  assert.equal(done.status, 200);
+  assert.deepEqual(await done.json(), { released: true });
   assert.equal((await post("/backup")).status, 200);
+  assert.equal((await post("/backup/done")).status, 200);
   assert.equal((await post("/drain")).status, 200);
 });
 
@@ -1242,4 +1248,24 @@ test("POST /backup that fails answers 500 backup_failed and leaves no marker fro
   assert.equal(r.status, 500);
   assert.equal((await r.json()).error, "backup_failed");
   assert.equal(existsSync(join(sleepStateDir, DB_BACKUP_MARKER_NAME)), false);
+});
+
+
+test("POST /backup/done with no checkpoint hold answers 200 and changes nothing", async () => {
+  const { post, call } = await daemon({ sleepOverrides: { timers: { drainTimeoutMs: 60_000 } } });
+
+  const r = await post("/backup/done");
+
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { released: false });
+  assert.equal(((await (await call("/status", SECRET)).json()) as { phase: string }).phase, "active");
+  assert.equal((await post("/drain")).status, 200);
+});
+
+test("POST /backup/done requires the machine secret", async () => {
+  const { post } = await daemon();
+  assert.equal((await post("/backup")).status, 200);
+
+  assert.equal((await post("/backup/done", undefined, "wrong")).status, 401);
+  assert.equal((await post("/drain")).status, 409);
 });

@@ -13,6 +13,7 @@ import os
 import re
 import time
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -181,13 +182,22 @@ class ModalCloud:
 
         body = {"sandboxId": sandbox_id, "startedAt": started_at}
         # Phase 0 saw T3 answer 0.9 to 1.7 s after a restore, so the daemon has plenty of time.
-        return _post_until_ok(sandbox_id, daemon, machine_secret, "/restored", body, limit_s=RESTORED_LIMIT_S, request_s=5)
+        return _post_until(sandbox_id, daemon, machine_secret, "/restored", body, limit_s=RESTORED_LIMIT_S, request_s=5) == 200
 
-    def backup_db(self, sandbox_id: str, daemon, machine_secret: str) -> bool:
-        from t3modal_controller.controller import BACKUP_LIMIT_S, BACKUP_REQUEST_S
+    def backup_db(self, sandbox_id: str, daemon, machine_secret: str) -> str:
+        from t3modal_controller.controller import BACKUP_LIMIT_S
 
-        # A 409 means a sleep is under way, which ends the sandbox or writes its own backup.
-        return _post_until_ok(sandbox_id, daemon, machine_secret, "/backup", {}, limit_s=BACKUP_LIMIT_S, request_s=BACKUP_REQUEST_S)
+        # A 409 means a sleep or another backup is under way, and a 404 a daemon that predates
+        # POST /backup (#59). Neither changes within the limit, so each ends the tries at once.
+        status = _post_until(
+            sandbox_id, daemon, machine_secret, "/backup", {}, limit_s=BACKUP_LIMIT_S, request_s=BACKUP_LIMIT_S, stop_on=(404, 409)
+        )
+        return {200: "backed_up", 409: "busy", 404: "too_old"}.get(status, "failed")
+
+    def backup_done(self, sandbox_id: str, daemon, machine_secret: str) -> None:
+        with urllib.request.urlopen(_daemon_request(daemon, machine_secret, "/backup/done", {}), timeout=15) as reply:
+            if reply.status != 200:
+                raise http.client.HTTPException(f"POST /backup/done answered {reply.status}")
 
     def memory_snapshot(self, sandbox_id: str) -> str:
         # Modal waits up to 55 s for it, with no way to set a longer limit. Phase 0 measured 3.4 s.
@@ -271,25 +281,37 @@ class ModalCloud:
         modal.Sandbox.from_id(sandbox_id).terminate(wait=True)
 
 
-def _post_until_ok(sandbox_id: str, daemon, machine_secret: str, path: str, body: dict, *, limit_s: float, request_s: float) -> bool:
-    """Posts body to the daemon's path through its connect URL until it answers 200. False if the
-    sandbox exits first, or limit_s pass."""
-    sb = modal.Sandbox.from_id(sandbox_id)
+def _daemon_request(daemon, machine_secret: str, path: str, body: dict) -> urllib.request.Request:
     url = f"{daemon.url}{path}?" + urllib.parse.urlencode({"_modal_connect_token": daemon.token})
     headers = {"Authorization": f"Bearer {machine_secret}", "Content-Type": "application/json"}
-    request = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
+    return urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
+
+
+def _post_until(
+    sandbox_id: str, daemon, machine_secret: str, path: str, body: dict, *, limit_s: float, request_s: float, stop_on: tuple[int, ...] = ()
+) -> int | None:
+    """Posts body to the daemon's path through its connect URL until it answers 200 or a status in
+    stop_on, and returns that status. None if the sandbox exits first, limit_s pass, or the request
+    is malformed. Each try waits at most for the time left."""
+    sb = modal.Sandbox.from_id(sandbox_id)
+    request = _daemon_request(daemon, machine_secret, path, body)
     deadline = time.monotonic() + limit_s
-    while time.monotonic() < deadline:
+    while (left := deadline - time.monotonic()) > 0:
         if sb.poll() is not None:
-            return False
+            return None
         try:
-            with urllib.request.urlopen(request, timeout=request_s) as reply:
+            with urllib.request.urlopen(request, timeout=min(request_s, left)) as reply:
                 if reply.status == 200:
-                    return True
-        except (OSError, http.client.HTTPException):  # refused, timed out, an error status or a broken reply
+                    return 200
+        except urllib.error.HTTPError as e:
+            if e.code in stop_on:
+                return e.code
+        except (OSError, http.client.HTTPException):  # refused, timed out or a broken reply
             pass
+        except ValueError:  # a malformed URL, which no retry fixes
+            return None
         time.sleep(1)
-    return False
+    return None
 
 
 def timer_schedule(suffix: str) -> modal.Period | None:

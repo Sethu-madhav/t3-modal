@@ -24,6 +24,7 @@ export type SleepRoutes = {
   notifyUse: () => void;
   beginMaintenance: () => (() => void) | null;
   checkpointBackup: () => Promise<"backed_up" | "missing" | "busy">;
+  checkpointDone: () => boolean;
   restored: (sandboxId: string) => void;
 };
 
@@ -75,6 +76,7 @@ const PASSIVE_SLEEPER: SleepRoutes = {
   notifyUse: () => {},
   beginMaintenance: () => () => {},
   checkpointBackup: async () => "busy",
+  checkpointDone: () => false,
   restored: () => {},
 };
 
@@ -152,6 +154,7 @@ export function createDaemon(opts: DaemonOptions): Server {
     if (req.method === "POST" && path === "/restored") return void restored(req, res, opts, sleeper, status);
     if (req.method === "POST" && path === "/restart-t3") return provisionRoute.restartT3(res);
     if (req.method === "POST" && path === "/backup") return void checkpointBackup(res, opts, sleeper);
+    if (req.method === "POST" && path === "/backup/done") return send(res, 200, { released: sleeper.checkpointDone() });
     return send(res, 404, { error: "not_found" });
   });
 }
