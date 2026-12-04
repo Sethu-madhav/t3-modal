@@ -4,7 +4,7 @@
  * later, the MCP server's add_project tool both call Projects.add.
  */
 import { redactSecrets } from "../cloud/index.ts";
-import { DaemonError, type DaemonTarget, type EnvWriteAnswer, type ProjectsDaemon } from "../daemon/index.ts";
+import { DaemonError, type CloneState, type DaemonTarget, type EnvWriteAnswer, type ProjectsDaemon } from "../daemon/index.ts";
 import type { MachineRuntime } from "../machines/index.ts";
 import { envProblem, envSecrets } from "./env.ts";
 
@@ -12,6 +12,8 @@ import { envProblem, envSecrets } from "./env.ts";
 export const CLONE_POLL_MS = 2000;
 /** How long the service waits for a clone. The clone itself goes on, so a rerun picks it up. */
 export const CLONE_WAIT_MS = 15 * 60_000;
+/** The longest wait between polls after failed ones. */
+export const CLONE_RETRY_MAX_MS = 30_000;
 
 export type ProjectsOptions = {
   runtime: Pick<MachineRuntime, "wake" | "daemonTarget">;
@@ -144,23 +146,38 @@ export class Projects {
     return { machine: req.machine, ...added, env };
   }
 
-  /** Polls the clone every 2 s until it ends, for at most 15 minutes. */
+  /**
+   * Polls the clone every 2 s until it ends, for at most 15 minutes. A poll that fails on the
+   * network, times out or gets a 5xx is tried again, waiting twice as long each time up to 30 s.
+   * A 4xx or a failed clone ends the wait at once.
+   */
   private async waitForClone(target: DaemonTarget, cloneId: string, repo: string): Promise<void> {
     const startedAt = this.clock();
+    let failures = 0;
     for (;;) {
-      await this.sleep(CLONE_POLL_MS);
-      const clone = await this.daemon.cloneStatus(target, cloneId);
-      if (clone.state === "done") {
+      const delay = Math.min(CLONE_POLL_MS * 2 ** failures, CLONE_RETRY_MAX_MS);
+      await this.sleep(Math.min(delay, CLONE_WAIT_MS - (this.clock() - startedAt)));
+      let clone: CloneState | null = null;
+      try {
+        clone = await this.daemon.cloneStatus(target, cloneId);
+        failures = 0;
+      } catch (err) {
+        if (err instanceof DaemonError && err.status < 500) {
+          throw err;
+        }
+        failures += 1;
+      }
+      if (clone?.state === "done") {
         return;
       }
-      if (clone.state === "failed") {
+      if (clone?.state === "failed") {
         throw new ProjectError(502, "clone_failed", `the clone of ${repo} failed: ${clone.error ?? "T3 gave no reason"}`);
       }
       if (this.clock() - startedAt >= CLONE_WAIT_MS) {
         throw new ProjectError(
           504,
           "clone_timeout",
-          `the clone of ${repo} is still running after 15 minutes. T3 goes on cloning, and the same add waits for it again`,
+          `the clone of ${repo} may still be running after 15 minutes. Run the same command again, which picks up the existing project`,
         );
       }
     }

@@ -602,7 +602,7 @@ async function addProject(client: LocalApiClient, cmd: ProjectAddCommand, io: Cl
       return 1;
     }
     if (err instanceof LocalApiClientError && err.code === "clone_timeout") {
-      io.stderr(`${err.message}.\nRun this to wait for it: ${projectAddCommandLine(cmd)}\n`);
+      io.stderr(`${err.message}.\nRun this to pick it up: ${projectAddCommandLine(cmd)}\n`);
       return 1;
     }
     throw err;

@@ -8,6 +8,9 @@ import { BudgetExceededError } from "../cloud/index.ts";
 import {
   DaemonBusyError,
   DaemonError,
+  DaemonLockedOutError,
+  DaemonRestartingError,
+  ModalConnectAuthError,
   type AddProjectAnswer,
   type CloneState,
   type DaemonTarget,
@@ -276,7 +279,8 @@ describe("Projects.add", () => {
     const err = await projects().add({ machine: "dev", repo: "octo/r", env: ENV }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ProjectError);
     expect(err).toMatchObject({ status: 504, code: "clone_timeout" });
-    expect((err as Error).message).toContain("still running after 15 minutes");
+    expect((err as Error).message).toContain("may still be running after 15 minutes");
+    expect((err as Error).message).toContain("Run the same command again");
     expect(sleeps.reduce((a, b) => a + b, 0)).toBe(15 * 60_000);
     expect(sleeps).toHaveLength(450);
     expect(daemon.envWrites).toEqual([]);
@@ -319,9 +323,65 @@ describe("Projects.add", () => {
     }
   });
 
-  test("a poll that fails passes its error through", async () => {
-    daemon.states = [{ state: "running", error: null }, new DaemonError(404, "unknown_clone", "lost")];
-    await expect(projects().add({ machine: "dev", repo: "octo/r" })).rejects.toMatchObject({ code: "unknown_clone" });
+  test("a poll answered with a 4xx ends the wait at once with that error", async () => {
+    const refusals = [
+      new DaemonError(404, "unknown_clone", "lost"),
+      new DaemonError(400, "bad_request", "bad"),
+      new DaemonError(499, "odd", "odd"),
+      new ModalConnectAuthError("token refused"),
+      new DaemonLockedOutError(60, "locked out"),
+    ];
+    for (const refusal of refusals) {
+      sleeps = [];
+      daemon.states = [{ state: "running", error: null }, refusal];
+      await expect(projects().add({ machine: "dev", repo: "octo/r" })).rejects.toBe(refusal);
+      expect(sleeps).toEqual([2000, 2000]);
+    }
+  });
+
+  test("a poll that fails on the network, times out or gets a 5xx retries with backoff, then goes back to 2 s", async () => {
+    daemon.states = [
+      { state: "running", error: null },
+      new Error("request GET /projects/clones/c1 failed: connection reset"),
+      new Error("request GET /projects/clones/c1 failed: The operation timed out."),
+      new DaemonRestartingError("restarting"),
+      new DaemonError(500, "http_500", "boom"),
+      { state: "running", error: null },
+      new DaemonError(502, "http_502", "bad gateway"),
+      { state: "done", error: null },
+    ];
+    const result = await projects().add({ machine: "dev", repo: "octo/r", env: ENV });
+    expect(result.env).not.toBeNull();
+    expect(sleeps).toEqual([2000, 2000, 4000, 8000, 16000, 30000, 2000, 4000]);
+  });
+
+  test("backoff stops at 30 s, never sleeps past the 15-minute cap, and ends with clone_timeout", async () => {
+    daemon.states = [{ state: "running", error: null }, new Error("network down")];
+    const err = await projects().add({ machine: "dev", repo: "octo/r", env: ENV }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ProjectError);
+    expect(err).toMatchObject({ status: 504, code: "clone_timeout" });
+    expect((err as Error).message).toContain("may still be running after 15 minutes");
+    // 2+2+4+8+16 s leaves 868 s: 28 sleeps of 30 s, then 28 s up to the cap.
+    expect(sleeps.slice(0, 7)).toEqual([2000, 2000, 4000, 8000, 16000, 30000, 30000]);
+    expect(Math.max(...sleeps)).toBe(30000);
+    expect(sleeps.reduce((a, b) => a + b, 0)).toBe(15 * 60_000);
+    expect(sleeps.at(-1)).toBe(28000);
+    expect(daemon.envWrites).toEqual([]);
+  });
+
+  test("a clone that ends on the poll at the cap after errors still counts", async () => {
+    let polls = 0;
+    daemon.cloneStatus = async () => {
+      polls += 1;
+      if (now - 1_000_000 >= 15 * 60_000) {
+        return { state: "done", error: null };
+      }
+      throw new Error("network down");
+    };
+    const result = await projects().add({ machine: "dev", repo: "octo/r" });
+    expect(result.projectId).toBe("p1");
+    expect(sleeps.reduce((a, b) => a + b, 0)).toBe(15 * 60_000);
+    expect(polls).toBe(sleeps.length);
   });
 
   test("a failed .env write says the project was added, keeps the daemon's code and never repeats the contents", async () => {
@@ -644,8 +704,8 @@ describe("POST /machines/:name/projects and t3modal project add", () => {
     daemon.states = [{ state: "running", error: null }];
     err = "";
     expect(await cli(["project", "add", "dev", "octo/r"])).toBe(1);
-    expect(err).toContain("still running after 15 minutes");
-    expect(err).toContain("t3modal project add dev octo/r");
+    expect(err).toContain("may still be running after 15 minutes");
+    expect(err).toContain("Run this to pick it up: t3modal project add dev octo/r");
   });
 
   test("project add over budget says to wake the machine with --force first", async () => {
