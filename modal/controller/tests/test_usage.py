@@ -1,11 +1,18 @@
 """Costs from Modal's per-tag stats, read by the timer once an hour, and GET /usage with an estimate
 for the hours the stats don't cover yet (implementation.md §6.4 item 6, §6.5)."""
 
+import threading
+import time
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
+import t3modal_controller.controller as controller_module
 from t3modal_controller.lease import StateLocked
 from t3modal_controller.store import StateStore
+from t3modal_controller.usage import bill_by_day
 
 from test_api import AUTH, FakeVolume, a_running_machine
 from test_power import sleep, wake
@@ -719,3 +726,172 @@ def test_a_failed_billing_read_waits_an_hour_before_the_next_try(tmp_path):
     c.now_ms += 1
     assert usage(c)["controllerUsd"] == 0.5
     assert len(c.cloud.billing_calls) == 2
+
+
+def test_a_failed_billing_read_logs_only_the_errors_type(tmp_path, capsys):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_20 + 2 * HOUR
+    c.cloud.billing_error = RuntimeError("a message that might name an id")
+    capsys.readouterr()
+
+    assert usage(c)["controllerUsd"] is None
+
+    out = capsys.readouterr()
+    assert "RuntimeError" in out.err
+    assert "Traceback" not in out.err + out.out
+    assert "might name an id" not in out.err + out.out
+
+
+def test_each_billing_read_logs_the_bill_and_the_sandbox_costs_it_subtracts_as_rounded_dollars(tmp_path, capsys):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_19 + 5 * HOUR
+    m = a_running_machine(c.client)[0]
+    c.cloud.bill(m, NOV_19 + 5 * HOUR, 0.5)
+    c.cloud.app_billed = {"2025-11-18": 9.0, "2025-11-19": 0.875}
+    c.now_ms = NOV_20 + 2 * HOUR
+    c.tick()
+    capsys.readouterr()
+
+    usage(c)
+    usage(c)  # a cached answer reads nothing, so it logs nothing
+
+    out = capsys.readouterr()
+    lines = [line for line in (out.out + out.err).splitlines() if "$" in line]
+    assert len(lines) == 1, lines
+    assert "$0.88" in lines[0] and "$0.50" in lines[0]
+    assert m not in lines[0]
+
+
+def test_a_deleted_machines_sandbox_cost_is_subtracted_from_the_controllers_bill(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_19 + 5 * HOUR
+    m = a_running_machine(c.client)[0]
+    c.cloud.bill(m, NOV_19 + 5 * HOUR, 0.5)
+    c.now_ms = NOV_19 + 7 * HOUR
+    deletes(c, m)
+    c.cloud.app_billed = {"2025-11-19": 0.875}
+    c.now_ms = NOV_20 + 2 * HOUR
+    c.tick()
+
+    u = usage(c)
+
+    assert machine_usage(u, m)["deleted"] is True
+    assert u["controllerUsd"] == pytest.approx(0.375)
+
+
+def test_the_controllers_cost_counts_in_neither_the_total_nor_the_budgets_spending(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_19 + 5 * HOUR
+    m = a_running_machine(c.client)[0]
+    c.cloud.bill(m, NOV_19 + 5 * HOUR, 0.5)
+    c.cloud.app_billed = {"2025-11-19": 7.5}
+    c.now_ms = NOV_20 + 2 * HOUR
+    c.tick()
+
+    u = c.client.get("/usage", headers=AUTH).json()
+
+    assert u["controllerUsd"] == pytest.approx(7.0)
+    assert u["totalUsd"] < 7.0
+    assert c.client.get("/budget", headers=AUTH).json()["spentUsd"] == pytest.approx(u["totalUsd"])
+
+
+def in_thread(fn):
+    result = {}
+    t = threading.Thread(target=lambda: result.setdefault("value", fn()))
+    t.start()
+    return t, result
+
+
+def test_a_usage_during_a_billing_read_answers_at_once_and_starts_no_second_read(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_20 + 2 * HOUR
+    c.cloud.app_billed = {"2025-11-19": 0.5}
+    c.cloud.billing_gate = threading.Event()
+    first, first_result = in_thread(lambda: c.controller.usage(since_ms=NOV_19))
+    assert c.cloud.billing_started.wait(5)
+
+    started = time.monotonic()
+    second = c.controller.usage(since_ms=NOV_19)
+    took = time.monotonic() - started
+
+    assert second["controllerUsd"] is None
+    assert took < 1
+    c.cloud.billing_gate.set()
+    first.join(10)
+    assert first_result["value"]["controllerUsd"] == 0.5
+    assert c.controller.usage(since_ms=NOV_19)["controllerUsd"] == 0.5
+    assert len(c.cloud.billing_calls) == 1
+
+
+def test_a_usage_during_a_billing_read_uses_the_previous_bill_for_the_same_day(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_20 + 2 * HOUR
+    c.cloud.app_billed = {"2025-11-19": 0.5}
+    assert c.controller.usage(since_ms=NOV_19)["controllerUsd"] == 0.5
+    c.now_ms += HOUR
+    c.cloud.app_billed = {"2025-11-19": 0.75}
+    c.cloud.billing_gate = threading.Event()
+    first, _ = in_thread(lambda: c.controller.usage(since_ms=NOV_19))
+    assert c.cloud.billing_started.wait(5)
+
+    assert c.controller.usage(since_ms=NOV_19)["controllerUsd"] == 0.5
+    assert c.controller.usage(since_ms=NOV_20)["controllerUsd"] is None  # another day's bill isn't this one
+
+    c.cloud.billing_gate.set()
+    first.join(10)
+    assert len(c.cloud.billing_calls) == 2
+
+
+def test_a_billing_read_slower_than_the_wait_answers_null_and_its_late_result_fills_the_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(controller_module, "BILLING_READ_WAIT_S", 0.2)
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_20 + 2 * HOUR
+    c.cloud.app_billed = {"2025-11-19": 0.5}
+    c.cloud.billing_gate = threading.Event()
+
+    started = time.monotonic()
+    assert c.controller.usage(since_ms=NOV_19)["controllerUsd"] is None
+    assert time.monotonic() - started < 2
+
+    c.cloud.billing_gate.set()
+    deadline = time.monotonic() + 5
+    while c.controller.usage(since_ms=NOV_19)["controllerUsd"] is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert c.controller.usage(since_ms=NOV_19)["controllerUsd"] == 0.5
+    assert len(c.cloud.billing_calls) == 1
+
+
+def test_the_wait_for_a_billing_read_is_5_seconds():
+    assert controller_module.BILLING_READ_WAIT_S == 5
+
+
+def report_row(description, interval_start, cost):
+    return SimpleNamespace(object_id="ap-x", description=description, interval_start=interval_start, cost=Decimal(cost))
+
+
+def test_the_bill_counts_only_the_rows_named_for_the_app_and_takes_a_naive_start_as_utc(monkeypatch):
+    monkeypatch.setenv("TZ", "Asia/Kolkata")  # 5:30 ahead, so a naive start read as local time lands on the day before
+    time.tzset()
+    try:
+        rows = [
+            report_row("t3modal-controller", datetime(2025, 11, 19, 0, 0), "0.25"),
+            report_row("t3modal-controller", datetime(2025, 11, 19, 0, 0, tzinfo=timezone.utc), "0.5"),
+            report_row("t3modal-controller-it", datetime(2025, 11, 19, 0, 0), "4"),
+            report_row("t3modal-controller", datetime(2025, 11, 20, 1, 0, tzinfo=timezone(timedelta(hours=2))), "0.125"),
+        ]
+
+        assert bill_by_day(rows, "t3modal-controller") == {"2025-11-19": 0.875}
+        assert bill_by_day(rows, "t3modal-controller-it") == {"2025-11-19": 4.0}
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_a_fast_billing_read_answers_without_waiting_out_the_limit(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_20 + 2 * HOUR
+    c.cloud.app_billed = {"2025-11-19": 0.5}
+
+    started = time.monotonic()
+    assert c.controller.usage(since_ms=NOV_19)["controllerUsd"] == 0.5
+    assert time.monotonic() - started < 1

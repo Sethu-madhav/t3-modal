@@ -3,6 +3,7 @@
 import asyncio
 import json
 import secrets
+import threading
 
 import pytest
 from fastapi.routing import APIRoute
@@ -76,6 +77,9 @@ class FakeCloud:
         self.app_billed: dict[str, float] = {}  # UTC day -> the controller app's billed dollars that day
         self.billing_calls: list[tuple[int, int]] = []  # (since, until) of each billing report read
         self.billing_error: Exception | None = None
+        # While set, each billing read signals billing_started, then waits for billing_gate, as a slow report does.
+        self.billing_gate: threading.Event | None = None
+        self.billing_started = threading.Event()
         # The kinds whose Secret each next create_sandbox finds gone, as when a PUT /credentials deletes
         # the Secret and creates it again, and the extra kinds each next credentials() lists though
         # their Secret is already gone.
@@ -155,6 +159,9 @@ class FakeCloud:
 
         assert since_ms == day_start(since_ms), since_ms
         self.billing_calls.append((since_ms, until_ms))
+        self.billing_started.set()
+        if self.billing_gate is not None:
+            assert self.billing_gate.wait(10), "the test never opened the billing gate"
         if self.billing_error:
             raise self.billing_error
         if not 0 < until_ms - since_ms <= 31 * 86_400_000:

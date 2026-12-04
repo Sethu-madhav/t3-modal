@@ -3,6 +3,8 @@
 import functools
 import re
 import secrets
+import sys
+import threading
 from dataclasses import replace
 import traceback
 from collections.abc import Callable, MutableMapping
@@ -12,7 +14,7 @@ from .machines import WOULD_BOOT, BudgetExceeded, Busy, Endpoint, IllegalTransit
 from .signing import machine_secret
 from .sizes import Resources, resources
 from .store import StateStore, is_machine_id
-from .usage import BILLING_READ_EVERY_MS, DAY_MS, HOUR_MS, SANDBOX_LIMIT_MS, Usage, controller_usd, day_key, day_start, estimate, hour_start, kept_from, month_start, pruned
+from .usage import BILLING_READ_EVERY_MS, BILLING_READ_WAIT_S, DAY_MS, HOUR_MS, SANDBOX_LIMIT_MS, Usage, controller_usd, sandbox_usd_on, day_key, day_start, estimate, hour_start, kept_from, month_start, pruned
 
 DEFAULT_BUDGET_USD = 20  # the monthly budget until the user sets one (§6.5)
 MAX_BUDGET_USD = 100_000  # the largest monthly budget PUT /budget accepts
@@ -264,7 +266,11 @@ class Controller:
         self.new_id = new_id
         # The last billing report read: (its first day's start, when it was read, the bill per day or
         # None if the read failed). Kept in memory, so each API container reads it at most once an hour.
+        # The last billing read: its first day's start, when it started, and its bill or None. One read
+        # runs at a time, and _bill_reading is set while it does. _bill_lock guards both.
         self._app_bill: tuple[int, int, dict[str, float] | None] | None = None
+        self._bill_reading = False
+        self._bill_lock = threading.Lock()
 
     def machine_secret(self, machine_id: str) -> str:
         return machine_secret(self.hmac_key, machine_id)
@@ -466,19 +472,40 @@ class Controller:
 
     def _controller_usd(self, *, since_ms: int, now_ms: int) -> float | None:
         """The controller's own cost from since_ms's UTC day, or None when Modal's billing report
-        can't be read. A failed read never fails GET /usage (§6.5)."""
+        can't be read in BILLING_READ_WAIT_S. A failed or slow read never fails GET /usage (§6.5)."""
         first = day_start(since_ms)
-        if self._app_bill is None or self._app_bill[0] != first or now_ms - self._app_bill[1] >= BILLING_READ_EVERY_MS:
-            try:
-                bill = self.cloud.app_cost_by_day(since_ms=first, until_ms=now_ms)
-            except Exception:
-                traceback.print_exc()
-                bill = None
-            self._app_bill = (first, now_ms, bill)
-        app_by_day = self._app_bill[2]
-        if not app_by_day:  # Modal bills a day only after it ends, and a new controller has no day yet
+        with self._bill_lock:
+            bill = self._app_bill
+            stale = bill is None or bill[0] != first or now_ms - bill[1] >= BILLING_READ_EVERY_MS
+            # Single flight: the request that finds the bill stale claims the read before it starts it.
+            # Others use the bill they find, so a hanging report holds at most one thread.
+            done = None
+            if stale and not self._bill_reading:
+                self._bill_reading = True
+                done = threading.Event()
+        if done is not None:
+            threading.Thread(target=self._read_bill, args=(first, now_ms, done), daemon=True).start()
+            done.wait(BILLING_READ_WAIT_S)  # a late result still fills the cache
+            with self._bill_lock:
+                bill = self._app_bill
+        if bill is None or bill[0] != first or not bill[2]:  # Modal bills a day only after it ends
             return None
-        return controller_usd(app_by_day, self.store.usages())
+        return controller_usd(bill[2], self.store.usages())
+
+    def _read_bill(self, first: int, now_ms: int, done: threading.Event) -> None:
+        bill = None
+        try:
+            bill = self.cloud.app_cost_by_day(since_ms=first, until_ms=now_ms)
+            sandboxes = sandbox_usd_on(bill, self.store.usages())
+            print(f"Billing read: the controller app billed ${sum(bill.values()):.2f}, less ${sandboxes:.2f} for its sandboxes", file=sys.stderr)
+        except Exception as e:
+            # Only the type: a Modal message or traceback can name object ids.
+            print(f"Billing read failed: {type(e).__name__}", file=sys.stderr)
+        finally:
+            with self._bill_lock:
+                self._app_bill = (first, now_ms, bill)
+                self._bill_reading = False
+            done.set()
 
     def _spending(self, *, since_ms: int, now_ms: int) -> list[dict[str, Any]]:
         """Each machine's and record's dollars from since_ms, from one read of them all."""

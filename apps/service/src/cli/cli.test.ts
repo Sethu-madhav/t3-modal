@@ -490,6 +490,11 @@ describe("CLI commands against a live loopback local API", () => {
       "No machines.\nTotal this month: $0.00\nController: about $0.38 this month to yesterday, outside the budget\n",
     );
 
+    usageReport = { statsUntil: now, machines: [], totalUsd: 0, controllerUsd: 0 };
+    const zero = captureIo();
+    expect(await runCli(["status"], { env: cliEnv(), io: zero.io, clock: () => now })).toBe(0);
+    expect(zero.stdout()).toEndWith("\nController: about $0.00 this month to yesterday, outside the budget\n");
+
     for (const controllerUsd of [null, undefined]) {
       usageReport = { statsUntil: now, machines: [], totalUsd: 0, controllerUsd };
       const u = captureIo();
