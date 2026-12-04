@@ -297,6 +297,7 @@ class FakeCloud implements Cloud {
   async budget(): Promise<BudgetReport> {
     return this.budgetInfo;
   }
+  async putCredential(): Promise<void> {}
 }
 
 class FakeDaemon implements DaemonClient {

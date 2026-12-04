@@ -14,6 +14,7 @@ import {
   ValidationError,
   redactSecrets,
 } from "../cloud/index.ts";
+import { InvalidTokenError, validateClaudeToken, type Accounts } from "../accounts/index.ts";
 import { DaemonError, DaemonLockedOutError } from "../daemon/index.ts";
 import {
   AgentWorkingError,
@@ -27,6 +28,7 @@ export const MAX_LOCAL_API_BODY_BYTES = 64 * 1024;
 
 export type LocalApiOptions = {
   runtime: MachineRuntime;
+  accounts?: Accounts;
   apiToken: string;
   port: number;
 };
@@ -74,6 +76,8 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
       const url = new URL(req.url);
       const pathname = url.pathname;
       const method = req.method;
+      // Values the request carries that no answer may repeat, such as a token being stored.
+      const secrets = [opts.apiToken];
 
       try {
         if (method === "GET" && pathname === "/health") {
@@ -163,9 +167,17 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
           }
         }
 
+        if (method === "PUT" && pathname === "/accounts/claude" && opts.accounts !== undefined) {
+          const body = await readJsonObject(req, true);
+          const token = requireToken(body, validateClaudeToken);
+          secrets.push(token);
+          await opts.accounts.setClaude(token);
+          return jsonResponse(200, {});
+        }
+
         return jsonResponse(404, { error: "not_found" });
       } catch (err) {
-        return errorResponse(err, opts.apiToken);
+        return errorResponse(err, secrets);
       }
     },
   });
@@ -177,6 +189,15 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
       server.stop(true);
     },
   };
+}
+
+/** The body's token, after validate checks its shape. */
+function requireToken(body: Record<string, unknown>, validate: (token: string) => void): string {
+  if (typeof body.token !== "string") {
+    throw new BadRequestError("token must be a string");
+  }
+  validate(body.token);
+  return body.token;
 }
 
 function sha256(text: string): Buffer {
@@ -248,63 +269,63 @@ async function readJsonObject(req: Request, required: boolean): Promise<Record<s
   return parsed as Record<string, unknown>;
 }
 
-function errorResponse(err: unknown, apiToken: string): Response {
+function errorResponse(err: unknown, secrets: readonly string[]): Response {
   if (err instanceof BodyTooLargeError) {
     return jsonResponse(400, { error: "body_too_large", message: err.message }, { Connection: "close" });
   }
-  if (err instanceof BadRequestError) {
+  if (err instanceof BadRequestError || err instanceof InvalidTokenError) {
     return jsonResponse(400, { error: "bad_request", message: err.message });
   }
   if (err instanceof MachineValidationError || err instanceof ValidationError) {
-    return jsonResponse(400, { error: err.code, message: redactSecrets(err.message, [apiToken]) });
+    return jsonResponse(400, { error: err.code, message: redactSecrets(err.message, secrets) });
   }
   if (err instanceof BudgetExceededError) {
     return jsonResponse(402, {
       error: "budget_exceeded",
-      message: redactSecrets(err.message, [apiToken]),
+      message: redactSecrets(err.message, secrets),
       spentUsd: err.spentUsd,
       monthlyUsd: err.monthlyUsd,
     });
   }
   if (err instanceof MachineNotFoundError || err instanceof NotFoundError) {
-    return jsonResponse(404, { error: "not_found", message: redactSecrets(err.message, [apiToken]) });
+    return jsonResponse(404, { error: "not_found", message: redactSecrets(err.message, secrets) });
   }
   if (err instanceof AgentWorkingError) {
-    return jsonResponse(409, { error: "agent_working", message: redactSecrets(err.message, [apiToken]) });
+    return jsonResponse(409, { error: "agent_working", message: redactSecrets(err.message, secrets) });
   }
   if (err instanceof ConflictError) {
-    return jsonResponse(409, { error: err.code, message: redactSecrets(err.message, [apiToken]) });
+    return jsonResponse(409, { error: err.code, message: redactSecrets(err.message, secrets) });
   }
   if (err instanceof UnauthorizedError) {
     return jsonResponse(502, {
       error: "controller_unauthorized",
-      message: redactSecrets(err.message, [apiToken]),
+      message: redactSecrets(err.message, secrets),
     });
   }
   if (err instanceof BadGatewayError) {
-    return jsonResponse(502, { error: err.code, message: redactSecrets(err.message, [apiToken]) });
+    return jsonResponse(502, { error: err.code, message: redactSecrets(err.message, secrets) });
   }
   if (err instanceof ResizeQueuedError) {
-    return jsonResponse(502, { error: err.code, message: redactSecrets(err.message, [apiToken]) });
+    return jsonResponse(502, { error: err.code, message: redactSecrets(err.message, secrets) });
   }
   if (err instanceof DaemonLockedOutError) {
     return jsonResponse(
       429,
-      { error: err.code, message: redactSecrets(err.message, [apiToken]) },
+      { error: err.code, message: redactSecrets(err.message, secrets) },
       { "Retry-After": String(err.retryAfterSecs) },
     );
   }
   if (err instanceof DaemonError) {
-    return jsonResponse(502, { error: err.code, message: redactSecrets(err.message, [apiToken]) });
+    return jsonResponse(502, { error: err.code, message: redactSecrets(err.message, secrets) });
   }
   if (err instanceof StateLockedError) {
     return jsonResponse(
       503,
-      { error: "state_locked", message: redactSecrets(err.message, [apiToken]) },
+      { error: "state_locked", message: redactSecrets(err.message, secrets) },
       { "Retry-After": String(err.retryAfterSecs) },
     );
   }
-  const message = redactSecrets(err instanceof Error ? err.message : String(err), [apiToken]);
+  const message = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
   return jsonResponse(500, { error: "internal_error", message });
 }
 

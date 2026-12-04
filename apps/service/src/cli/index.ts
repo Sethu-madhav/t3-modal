@@ -4,6 +4,7 @@
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { validateClaudeToken } from "../accounts/index.ts";
 import { redactSecrets } from "../cloud/index.ts";
 import {
   LaunchdManager,
@@ -21,9 +22,15 @@ export type CliIo = {
   stderr: (text: string) => void;
 };
 
+/** Asks the user one question and returns the answer. A secret answer is not echoed. */
+export type CliPrompt = (question: string, opts: { secret: boolean }) => Promise<string>;
+
 export type CliOptions = {
   env?: Record<string, string | undefined>;
   io?: CliIo;
+  prompt?: CliPrompt;
+  /** Whether stdin is a terminal. Defaults to process.stdin.isTTY. */
+  stdinIsTTY?: boolean;
   clock?: () => number;
   launchctlRunner?: LaunchctlRunner;
   runService?: () => Promise<void>;
@@ -39,6 +46,7 @@ Commands:
   t3modal sleep <name>
   t3modal resize <name> <size>
   t3modal delete <name> [--anyway]
+  t3modal accounts claude
   t3modal service [install|uninstall]
 `;
 
@@ -87,6 +95,16 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
     const apiPort = resolveCliApiPort(stateDir, env);
     const apiToken = readApiToken(stateDir);
     const client = createLocalApiClient(`http://127.0.0.1:${apiPort}`, apiToken);
+
+    if (parsedCommand.kind === "accounts-claude") {
+      return await setUpClaude(
+        client,
+        env,
+        io,
+        opts.prompt ?? createTerminalPrompt(process.stdin, (t) => process.stderr.write(t)),
+        opts.stdinIsTTY ?? process.stdin.isTTY === true,
+      );
+    }
 
     if (parsedCommand.kind === "create") {
       io.stdout("Preparing image\n");
@@ -167,7 +185,8 @@ type ParsedApiCommand =
   | { kind: "wake"; name: string; force: boolean }
   | { kind: "sleep"; name: string }
   | { kind: "resize"; name: string; size: string }
-  | { kind: "delete"; name: string; anyway: boolean };
+  | { kind: "delete"; name: string; anyway: boolean }
+  | { kind: "accounts-claude" };
 
 function parseApiCommand(command: string, args: readonly string[]): ParsedApiCommand {
   if (command === "create") {
@@ -200,6 +219,9 @@ function parseApiCommand(command: string, args: readonly string[]): ParsedApiCom
   }
   if (command === "delete") {
     return { kind: "delete", ...parseDeleteArgs(args) };
+  }
+  if (command === "accounts") {
+    return parseAccountsArgs(args);
   }
   throw new CliUsageError(`Unknown command "${command}". Run "t3modal --help" for usage.`);
 }
@@ -377,9 +399,138 @@ function parseDeleteArgs(args: readonly string[]): { name: string; anyway: boole
   return { name, anyway };
 }
 
+function parseAccountsArgs(args: readonly string[]): ParsedApiCommand {
+  const which = args[0];
+  if (which !== "claude") {
+    throw new CliUsageError("accounts requires an account: t3modal accounts claude");
+  }
+  if (args.length > 1) {
+    throw new CliUsageError(`Unexpected argument "${args[1]}" for accounts ${which}`);
+  }
+  return { kind: "accounts-claude" };
+}
+
+type LocalApiClient = ReturnType<typeof createLocalApiClient>;
+
+/**
+ * Runs `claude setup-token` on the user's terminal, where its localhost callback works, then asks
+ * for the token it printed and stores it for all machines (§11.2). The token goes to the service in
+ * a request body only, never in an argument list.
+ */
+async function setUpClaude(
+  client: LocalApiClient,
+  env: Record<string, string | undefined>,
+  io: CliIo,
+  prompt: CliPrompt,
+  stdinIsTTY: boolean,
+): Promise<number> {
+  // The command is interactive only: claude setup-token needs a browser and the paste needs echo off.
+  if (!stdinIsTTY) {
+    throw new Error("t3modal accounts claude needs a terminal. Run it in one.");
+  }
+  // Fail before the sign-in if the service isn't running, so the user doesn't sign in for nothing.
+  await client.request("GET", "/health");
+  const claude = Bun.which("claude", { PATH: env.PATH ?? "" });
+  if (claude === null) {
+    throw new Error("claude is not on PATH. Install Claude Code, then run t3modal accounts claude again.");
+  }
+  const child = Bun.spawn([claude, "setup-token"], {
+    env: env as Record<string, string>,
+    stdin: "inherit",
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  const code = await child.exited;
+  if (code !== 0) {
+    throw new Error(`claude setup-token exited with code ${code}. Nothing was stored.`);
+  }
+  const token = (await prompt("Paste the token that claude setup-token printed: ", { secret: true })).trim();
+  if (token === "") {
+    throw new Error("No token was pasted. Nothing was stored.");
+  }
+  validateClaudeToken(token);
+  await client.request("PUT", "/accounts/claude", { token }, [token]);
+  io.stdout("Stored the Claude Code token. Machines get it at their next create or wake.\n");
+  return 0;
+}
+
+/** The parts of stdin the terminal prompt uses. */
+export type PromptInput = NodeJS.EventEmitter & {
+  isTTY?: boolean;
+  setRawMode?: (mode: boolean) => unknown;
+  resume(): unknown;
+  pause(): unknown;
+};
+
+const LINE_BREAK_IN_PASTE = "The paste held a line break. Copy the token as one line and try again.";
+
+/**
+ * Asks on the terminal and reads one line. A secret answer is read with echo off. Echo comes back
+ * on at every exit: Enter, Ctrl-C, Ctrl-D, the end of stdin, a stdin error, or the process exiting.
+ */
+export function createTerminalPrompt(stdin: PromptInput, write: (text: string) => void): CliPrompt {
+  return (question, { secret }) => {
+    write(question);
+    const raw = secret && stdin.isTTY === true && stdin.setRawMode !== undefined;
+    const restoreEcho = () => {
+      stdin.setRawMode?.(false);
+    };
+    if (raw) {
+      stdin.setRawMode!(true);
+      process.once("exit", restoreEcho);
+    }
+    return new Promise<string>((resolve, reject) => {
+      let line = "";
+      const finish = (err: Error | null) => {
+        stdin.off("data", onData);
+        stdin.off("end", onEnd);
+        stdin.off("error", finish);
+        stdin.pause();
+        if (raw) {
+          process.off("exit", restoreEcho);
+          restoreEcho();
+          write("\n");
+        }
+        if (err !== null) {
+          reject(err);
+        } else {
+          resolve(line);
+        }
+      };
+      const onData = (chunk: Buffer | string) => {
+        const text = chunk.toString();
+        for (let i = 0; i < text.length; i += 1) {
+          const ch = text[i]!;
+          if (ch === "\r" || ch === "\n") {
+            // Text after the line break in one chunk means a pasted token was cut in two.
+            const rest = text.slice(i + 1).replace(/^\r?\n/, "");
+            finish(raw && rest !== "" ? new Error(LINE_BREAK_IN_PASTE) : null);
+            return;
+          }
+          if (raw && (ch === "\u0003" || ch === "\u0004")) {
+            finish(new Error("Cancelled. Nothing was stored."));
+            return;
+          }
+          if (raw && (ch === "\u007f" || ch === "\b")) {
+            line = line.slice(0, -1);
+            continue;
+          }
+          line += ch;
+        }
+      };
+      const onEnd = () => finish(null);
+      stdin.on("data", onData);
+      stdin.on("end", onEnd);
+      stdin.once("error", finish);
+      stdin.resume();
+    });
+  };
+}
+
 function createLocalApiClient(baseUrl: string, apiToken: string) {
   return {
-    async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    /** secrets are values the body carries, removed from any error along with the API token. */
+    async request<T>(method: string, path: string, body?: unknown, secrets: readonly string[] = []): Promise<T> {
       const headers: Record<string, string> = {
         Authorization: `Bearer ${apiToken}`,
       };
@@ -394,7 +545,7 @@ function createLocalApiClient(baseUrl: string, apiToken: string) {
         res = await fetch(`${baseUrl}${path}`, init);
         text = await res.text();
       } catch (err) {
-        const msg = redactSecrets(err instanceof Error ? err.message : String(err), [apiToken]);
+        const msg = redactSecrets(err instanceof Error ? err.message : String(err), [apiToken, ...secrets]);
         throw new Error(`cannot reach local t3modal service at ${baseUrl}: ${msg}`);
       }
       let parsed: Record<string, unknown> = {};
@@ -411,7 +562,7 @@ function createLocalApiClient(baseUrl: string, apiToken: string) {
       if (!res.ok) {
         const code = typeof parsed.error === "string" ? parsed.error : `http_${res.status}`;
         const rawMsg = typeof parsed.message === "string" ? parsed.message : text || `HTTP ${res.status}`;
-        throw new LocalApiClientError(res.status, code, redactSecrets(rawMsg, [apiToken]), parsed);
+        throw new LocalApiClientError(res.status, code, redactSecrets(rawMsg, [apiToken, ...secrets]), parsed);
       }
       return parsed as T;
     },
