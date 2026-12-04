@@ -24,12 +24,15 @@ import {
   ResizeQueuedError,
   type MachineRuntime,
 } from "../machines/index.ts";
+import { envSecrets } from "../projects/env.ts";
+import { ProjectEnvNotWrittenError, ProjectError, type Projects } from "../projects/index.ts";
 
 export const MAX_LOCAL_API_BODY_BYTES = 64 * 1024;
 
 export type LocalApiOptions = {
   runtime: MachineRuntime;
   accounts?: Accounts;
+  projects?: Projects;
   apiToken: string;
   port: number;
 };
@@ -159,6 +162,23 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
           }
           const resized = await opts.runtime.resize(nameOrId, body.size);
           return jsonResponse(200, resized);
+        }
+
+        const projectsMatch = /^\/machines\/([^/]+)\/projects$/.exec(pathname);
+        if (method === "POST" && projectsMatch !== null && opts.projects !== undefined) {
+          const machine = decodeSegment(projectsMatch[1]!);
+          const body = await readJsonObject(req, true);
+          if (body.env !== undefined && typeof body.env !== "string") {
+            throw new BadRequestError("env must be a string");
+          }
+          if (typeof body.env === "string") {
+            secrets.push(...envSecrets(body.env));
+          }
+          if (typeof body.repo !== "string") {
+            throw new BadRequestError("repo must be a string");
+          }
+          const added = await opts.projects.add({ machine, repo: body.repo, env: body.env as string | undefined });
+          return jsonResponse(200, added);
         }
 
         const machineMatch = /^\/machines\/([^/]+)$/.exec(pathname);
@@ -320,6 +340,20 @@ function errorResponse(err: unknown, secrets: readonly string[]): Response {
   }
   if (err instanceof MachineValidationError || err instanceof ValidationError) {
     return jsonResponse(400, { error: err.code, message: redactSecrets(err.message, secrets) });
+  }
+  if (err instanceof ProjectEnvNotWrittenError) {
+    return jsonResponse(err.status, {
+      error: err.code,
+      message: redactSecrets(err.message, secrets),
+      envError: err.envError,
+      reason: redactSecrets(err.reason, secrets),
+      projectId: err.projectId,
+      path: err.path,
+      existing: err.existing,
+    });
+  }
+  if (err instanceof ProjectError) {
+    return jsonResponse(err.status, { error: err.code, message: redactSecrets(err.message, secrets) });
   }
   if (err instanceof BudgetExceededError) {
     return jsonResponse(402, {

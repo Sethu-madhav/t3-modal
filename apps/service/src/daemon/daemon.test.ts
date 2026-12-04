@@ -520,4 +520,136 @@ describe("HttpDaemonClient", () => {
       expect((e as DaemonError).code).toBe("stale_sequence");
     }
   });
+
+  describe("projects", () => {
+    const target = (baseUrl: string) => ({ endpoint: { url: baseUrl, token: "ct-proj" }, machineSecret: "sec-proj" });
+    const ENV = "API_KEY=envvalue-0123456789\nSHORT=abc\nexport DB_URL='postgres://u:pw-9876543210@db/x'\n";
+
+    test("addProject posts the repo with the secret and returns a started clone or an existing project", async () => {
+      const seen: Array<{ method: string; path: string; token: string | null; auth: string | null; body: unknown }> = [];
+      let answer: Response = Response.json({ cloneId: "c1", projectId: "p1", path: "/home/t3/projects/r" }, { status: 202 });
+      const baseUrl = startFakeServer(async (req, url) => {
+        seen.push({
+          method: req.method,
+          path: url.pathname,
+          token: url.searchParams.get("_modal_connect_token"),
+          auth: req.headers.get("authorization"),
+          body: await req.json(),
+        });
+        return answer;
+      });
+      const client = new HttpDaemonClient();
+      expect(await client.addProject(target(baseUrl), "octo/r")).toEqual({
+        cloneId: "c1",
+        projectId: "p1",
+        path: "/home/t3/projects/r",
+      });
+      expect(seen).toEqual([
+        { method: "POST", path: "/projects", token: "ct-proj", auth: "Bearer sec-proj", body: { repo: "octo/r" } },
+      ]);
+
+      answer = Response.json({ existing: true, projectId: "p1", path: "/home/t3/projects/r" });
+      expect(await client.addProject(target(baseUrl), "octo/r")).toEqual({
+        existing: true,
+        projectId: "p1",
+        path: "/home/t3/projects/r",
+      });
+
+      answer = Response.json({ existing: false, cloneId: "c2", projectId: "p1", path: "/x" }, { status: 202 });
+      expect(await client.addProject(target(baseUrl), "octo/r")).toEqual({ cloneId: "c2", projectId: "p1", path: "/x" });
+
+      for (const bad of [{ projectId: "p1", path: "/x" }, { cloneId: "c1", path: "/x" }, { cloneId: "c1", projectId: "p1" }]) {
+        answer = Response.json(bad, { status: 202 });
+        await expect(client.addProject(target(baseUrl), "octo/r")).rejects.toMatchObject({ code: "invalid_answer" });
+      }
+    });
+
+    test("addProject keeps the daemon's refusal codes, with busy as DaemonBusyError", async () => {
+      let answer: Response = Response.json({ error: "project_exists", message: "exists" }, { status: 409 });
+      const baseUrl = startFakeServer(() => answer);
+      const client = new HttpDaemonClient();
+      await expect(client.addProject(target(baseUrl), "octo/r")).rejects.toMatchObject({ status: 409, code: "project_exists" });
+      answer = Response.json({ error: "busy", message: "sleeping" }, { status: 409 });
+      await expect(client.addProject(target(baseUrl), "octo/r")).rejects.toBeInstanceOf(DaemonBusyError);
+      answer = Response.json({ error: "invalid_repo" }, { status: 400 });
+      await expect(client.addProject(target(baseUrl), "octo/r")).rejects.toMatchObject({ status: 400, code: "invalid_repo" });
+    });
+
+    test("cloneStatus reads the clone by its encoded id and maps 404 unknown_clone", async () => {
+      const paths: string[] = [];
+      let answer: Response = Response.json({ cloneId: "c/1", projectId: "p1", path: "/p", state: "failed", error: "boom" });
+      const baseUrl = startFakeServer((req, url) => {
+        paths.push(`${req.method} ${url.pathname}`);
+        return answer;
+      });
+      const client = new HttpDaemonClient();
+      expect(await client.cloneStatus(target(baseUrl), "c/1")).toEqual({ state: "failed", error: "boom" });
+      expect(paths).toEqual(["GET /projects/clones/c%2F1"]);
+
+      answer = Response.json({ state: "running", error: null });
+      expect(await client.cloneStatus(target(baseUrl), "c1")).toEqual({ state: "running", error: null });
+      answer = Response.json({ state: "done" });
+      expect(await client.cloneStatus(target(baseUrl), "c1")).toEqual({ state: "done", error: null });
+
+      answer = Response.json({ error: "unknown_clone" }, { status: 404 });
+      const lost = await client.cloneStatus(target(baseUrl), "c1").catch((e: unknown) => e);
+      expect(lost).toBeInstanceOf(DaemonError);
+      expect(lost).not.toBeInstanceOf(SandboxEndedError);
+      expect(lost).toMatchObject({ status: 404, code: "unknown_clone" });
+      expect((lost as Error).message).toContain("may have restarted");
+
+      answer = Response.json({}, { status: 404 });
+      await expect(client.cloneStatus(target(baseUrl), "c1")).rejects.toMatchObject({ status: 404, code: "not_found" });
+
+      answer = Response.json({ state: "failed", error: 5 });
+      expect(await client.cloneStatus(target(baseUrl), "c1")).toEqual({ state: "failed", error: null });
+
+      answer = Response.json({ state: "paused" });
+      await expect(client.cloneStatus(target(baseUrl), "c1")).rejects.toMatchObject({ code: "invalid_answer" });
+    });
+
+    test("writeProjectEnv posts the path and contents and returns the written path and byte count", async () => {
+      const bodies: unknown[] = [];
+      const baseUrl = startFakeServer(async (req, url) => {
+        bodies.push({ path: url.pathname, body: await req.json() });
+        return Response.json({ path: "/p/.env", bytes: 12 });
+      });
+      const client = new HttpDaemonClient();
+      expect(await client.writeProjectEnv(target(baseUrl), "/p", ENV)).toEqual({ path: "/p/.env", bytes: 12 });
+      expect(bodies).toEqual([{ path: "/projects/env", body: { projectPath: "/p", contents: ENV } }]);
+    });
+
+    test("writeProjectEnv refuses an answer without a path and byte count", async () => {
+      let answer: unknown = { path: "/p/.env" };
+      const baseUrl = startFakeServer(() => Response.json(answer));
+      const client = new HttpDaemonClient();
+      for (const bad of [{ path: "/p/.env" }, { bytes: 3 }, { path: 1, bytes: 3 }]) {
+        answer = bad;
+        await expect(client.writeProjectEnv(target(baseUrl), "/p", "A=1")).rejects.toMatchObject({ code: "invalid_answer" });
+      }
+    });
+
+    test("no .env contents, line or value reaches a writeProjectEnv error", async () => {
+      let answer: () => Response = () =>
+        Response.json({ error: "env_write_failed", message: `failed writing ${ENV}` }, { status: 500 });
+      const baseUrl = startFakeServer(() => answer());
+      const client = new HttpDaemonClient();
+      const messages: string[] = [];
+      const capture = async () => {
+        const err = await client.writeProjectEnv(target(baseUrl), "/p", ENV).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(Error);
+        messages.push(String((err as Error).message), JSON.stringify(err));
+      };
+      await capture();
+      answer = () => new Response(`upstream said API_KEY=envvalue-0123456789 and postgres://u:pw-9876543210@db/x`, { status: 502 });
+      await capture();
+      answer = () => Response.json({ error: "x", message: "value envvalue-0123456789" }, { status: 409 });
+      await capture();
+      const seen = messages.join("\n");
+      expect(seen).toContain("env_write_failed");
+      expect(seen).not.toContain("envvalue-0123456789");
+      expect(seen).not.toContain("pw-9876543210");
+      expect(seen).not.toContain("API_KEY=");
+    });
+  });
 });

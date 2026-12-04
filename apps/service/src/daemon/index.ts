@@ -4,6 +4,7 @@
  */
 import type { DaemonStatus, Endpoint, ProvisionAnswer, T3EnvironmentDescriptor } from "@t3modal/shared";
 import { redactSecrets } from "../cloud/index.ts";
+import { envSecrets } from "../projects/env.ts";
 
 export type DaemonTarget = {
   endpoint: Endpoint;
@@ -32,6 +33,23 @@ export type DaemonClient = {
   activity(target: DaemonTarget): Promise<DaemonStatus>;
   drain(target: DaemonTarget, opts?: DrainOptions): Promise<DaemonStatus>;
   t3Environment(target: T3Target): Promise<T3EnvironmentDescriptor>;
+};
+
+/** The daemon's answer to POST /projects: a clone it started, or the project already there. */
+export type AddProjectAnswer =
+  | { cloneId: string; projectId: string; path: string }
+  | { existing: true; projectId: string; path: string };
+
+export type CloneState = { state: "running" | "done" | "failed"; error: string | null };
+
+export type EnvWriteAnswer = { path: string; bytes: number };
+
+/** The daemon's project routes (implementation.md §7.3). */
+export type ProjectsDaemon = {
+  addProject(target: DaemonTarget, repo: string): Promise<AddProjectAnswer>;
+  cloneStatus(target: DaemonTarget, cloneId: string): Promise<CloneState>;
+  /** The contents never reach the error this throws. */
+  writeProjectEnv(target: DaemonTarget, projectPath: string, contents: string): Promise<EnvWriteAnswer>;
 };
 
 export class DaemonError extends Error {
@@ -99,8 +117,10 @@ export type HttpDaemonClientOptions = {
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_PROVISION_TIMEOUT_MS = 5 * 60_000;
+/** The daemon answers POST /projects once T3 starts the clone, within 60 s. */
+const ADD_PROJECT_TIMEOUT_MS = 90_000;
 
-export class HttpDaemonClient implements DaemonClient {
+export class HttpDaemonClient implements DaemonClient, ProjectsDaemon {
   private readonly fetchFn: typeof globalThis.fetch;
   private readonly timeoutMs: number;
   private readonly provisionTimeoutMs: number;
@@ -171,6 +191,70 @@ export class HttpDaemonClient implements DaemonClient {
     return { environmentId: body.environmentId };
   }
 
+  async addProject(target: DaemonTarget, repo: string): Promise<AddProjectAnswer> {
+    const body = await this.requestJson<Record<string, unknown>>({
+      method: "POST",
+      path: "/projects",
+      endpoint: target.endpoint,
+      machineSecret: target.machineSecret,
+      onTokenExpired: target.onTokenExpired,
+      body: { repo },
+      timeoutMs: ADD_PROJECT_TIMEOUT_MS,
+    });
+    const { cloneId, projectId, path } = body;
+    if (typeof projectId !== "string" || typeof path !== "string") {
+      throw new DaemonError(502, "invalid_answer", "POST /projects answered without a projectId and path");
+    }
+    if (body.existing === true) {
+      return { existing: true, projectId, path };
+    }
+    if (typeof cloneId !== "string") {
+      throw new DaemonError(502, "invalid_answer", "POST /projects answered without a cloneId");
+    }
+    return { cloneId, projectId, path };
+  }
+
+  async cloneStatus(target: DaemonTarget, cloneId: string): Promise<CloneState> {
+    let body: Record<string, unknown>;
+    try {
+      body = await this.requestJson<Record<string, unknown>>({
+        method: "GET",
+        path: `/projects/clones/${encodeURIComponent(cloneId)}`,
+        endpoint: target.endpoint,
+        machineSecret: target.machineSecret,
+        onTokenExpired: target.onTokenExpired,
+        timeoutMs: this.timeoutMs,
+      });
+    } catch (err) {
+      if (err instanceof DaemonError && err.code === "unknown_clone") {
+        throw new DaemonError(404, "unknown_clone", "the daemon has no record of the clone. It may have restarted");
+      }
+      throw err;
+    }
+    const state = body.state;
+    if (state !== "running" && state !== "done" && state !== "failed") {
+      throw new DaemonError(502, "invalid_answer", "GET /projects/clones answered without a known state");
+    }
+    return { state, error: typeof body.error === "string" ? body.error : null };
+  }
+
+  async writeProjectEnv(target: DaemonTarget, projectPath: string, contents: string): Promise<EnvWriteAnswer> {
+    const body = await this.requestJson<Record<string, unknown>>({
+      method: "POST",
+      path: "/projects/env",
+      endpoint: target.endpoint,
+      machineSecret: target.machineSecret,
+      onTokenExpired: target.onTokenExpired,
+      body: { projectPath, contents },
+      secrets: envSecrets(contents),
+      timeoutMs: this.timeoutMs,
+    });
+    if (typeof body.path !== "string" || typeof body.bytes !== "number") {
+      throw new DaemonError(502, "invalid_answer", "POST /projects/env answered without a path and byte count");
+    }
+    return { path: body.path, bytes: body.bytes };
+  }
+
   private async requestJson<T>(req: {
     method: string;
     path: string;
@@ -178,10 +262,12 @@ export class HttpDaemonClient implements DaemonClient {
     machineSecret?: string;
     onTokenExpired?: () => Promise<Endpoint>;
     body?: unknown;
+    /** Values the body carries, removed from any error along with the tokens. */
+    secrets?: readonly string[];
     timeoutMs: number;
   }): Promise<T> {
     let currentEndpoint = req.endpoint;
-    const secretsToRedact: string[] = [currentEndpoint.token];
+    const secretsToRedact: string[] = [...(req.secrets ?? []), currentEndpoint.token];
     if (req.machineSecret) {
       secretsToRedact.push(req.machineSecret);
     }
@@ -229,7 +315,9 @@ export class HttpDaemonClient implements DaemonClient {
         if (isModalSandboxNotFound(text, res, parsed, req.machineSecret !== undefined)) {
           throw new SandboxEndedError("sandbox has ended");
         }
-        throw new DaemonError(404, "not_found", redactSecrets(text || "daemon route not found", secretsToRedact));
+        const answered = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>).error : undefined;
+        const code = typeof answered === "string" ? answered : "not_found";
+        throw new DaemonError(404, code, redactSecrets(text || "daemon route not found", secretsToRedact));
       }
 
       if (!res.ok) {

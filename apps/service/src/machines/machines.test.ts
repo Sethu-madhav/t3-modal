@@ -819,6 +819,21 @@ describe("MachineRuntime", () => {
     expect(() => runtime.get("nope")).toThrow(MachineNotFoundError);
   });
 
+  test("daemonTarget gives a machine's daemon endpoint and Keychain secret, and refuses a machine it can't reach", async () => {
+    const runtime = makeRuntime();
+    const created = await runtime.create({ name: "dev" });
+    const target = await runtime.daemonTarget("dev");
+    expect(target.endpoint.url).toMatch(/^https:\/\/daemon-/);
+    expect(target.machineSecret).toBe(`secret-${created.id}`);
+    expect((await runtime.daemonTarget(created.id)).machineSecret).toBe(`secret-${created.id}`);
+    await expect(runtime.daemonTarget("nope")).rejects.toThrow(MachineNotFoundError);
+
+    // A runtime that never saw the machine running holds no endpoint for it.
+    await expect(makeRuntime().daemonTarget("dev")).rejects.toThrow(/no in-memory daemon endpoint/);
+    await secrets.delete(secretKeys.machineSecret(created.id));
+    await expect(runtime.daemonTarget("dev")).rejects.toThrow(/machine secret .* is missing/);
+  });
+
   test("60 s controller polling is not starved by 5 s daemon polling and overlapping polls serialize", async () => {
     type Scheduled = { fireAt: number; delayMs: number; fn: () => void; cleared: boolean };
     const queue: Scheduled[] = [];

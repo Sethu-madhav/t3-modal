@@ -2,6 +2,7 @@
  * CLI frontend for the unified `t3modal` binary (implementation.md §8.2).
  * Talks to the local service on 127.0.0.1 with the bearer token from ~/.t3modal/api-token.
  */
+import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import type { BudgetReport, UsageReport } from "@t3modal/shared";
 import { join } from "node:path";
@@ -13,6 +14,8 @@ import {
   type LaunchctlRunner,
 } from "../launchd/index.ts";
 import type { MachineView, ResizeView } from "../machines/index.ts";
+import { MAX_ENV_BYTES, envProblem, envSecrets } from "../projects/env.ts";
+import type { AddProjectResult } from "../projects/index.ts";
 import { resolveCliApiPort, resolveStateDir, runServiceUntilSignal } from "../service.ts";
 import { readApiToken } from "../state/index.ts";
 
@@ -47,6 +50,7 @@ Commands:
   t3modal sleep <name>
   t3modal resize <name> <size>
   t3modal delete <name> [--anyway]
+  t3modal project add <name> <repo> [--env <file>]
   t3modal budget [usd]
   t3modal accounts claude
   t3modal accounts github [--git-identity github|laptop]
@@ -118,6 +122,10 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
         opts.prompt ?? createTerminalPrompt(process.stdin, (t) => process.stderr.write(t)),
         opts.stdinIsTTY ?? process.stdin.isTTY === true,
       );
+    }
+
+    if (parsedCommand.kind === "project-add") {
+      return await addProject(client, parsedCommand, io);
     }
 
     if (parsedCommand.kind === "budget") {
@@ -222,6 +230,7 @@ type ParsedApiCommand =
   | { kind: "resize"; name: string; size: string }
   | { kind: "delete"; name: string; anyway: boolean }
   | { kind: "budget"; monthlyUsd?: number }
+  | ProjectAddCommand
   | { kind: "accounts-claude" }
   | { kind: "accounts-github"; gitIdentity: "github" | "laptop" };
 
@@ -262,6 +271,9 @@ function parseApiCommand(command: string, args: readonly string[]): ParsedApiCom
   }
   if (command === "budget") {
     return { kind: "budget", ...parseBudgetArgs(args) };
+  }
+  if (command === "project") {
+    return parseProjectArgs(args);
   }
   throw new CliUsageError(`Unknown command "${command}". Run "t3modal --help" for usage.`);
 }
@@ -484,6 +496,126 @@ function parseGitIdentityArgs(args: readonly string[]): "github" | "laptop" {
     i += 1;
   }
   return gitIdentity;
+}
+
+type ProjectAddCommand = { kind: "project-add"; name: string; repo: string; envFile?: string };
+
+const PROJECT_ADD_USAGE = "t3modal project add <name> <repo> [--env <file>]";
+
+function parseProjectArgs(args: readonly string[]): ProjectAddCommand {
+  if (args[0] !== "add") {
+    throw new CliUsageError(`project needs a subcommand: ${PROJECT_ADD_USAGE}`);
+  }
+  const positional: string[] = [];
+  let envFile: string | undefined;
+  for (let i = 1; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "--env") {
+      const value = args[i + 1];
+      if (value === undefined || value.startsWith("-")) {
+        throw new CliUsageError("--env requires a file");
+      }
+      if (envFile !== undefined) {
+        throw new CliUsageError("--env can be given once");
+      }
+      envFile = value;
+      i += 1;
+    } else if (arg.startsWith("-")) {
+      throw new CliUsageError(`Unknown option "${arg}" for project add`);
+    } else {
+      positional.push(arg);
+    }
+  }
+  if (positional.length > 2) {
+    throw new CliUsageError(`Unexpected argument "${positional[2]}" for project add`);
+  }
+  const [name, repo] = positional;
+  if (name === undefined || repo === undefined) {
+    throw new CliUsageError(`project add requires a machine name and a repo: ${PROJECT_ADD_USAGE}`);
+  }
+  return { kind: "project-add", name, repo, ...(envFile !== undefined ? { envFile } : {}) };
+}
+
+/** Reads a .env file and checks it as the machine will, so a bad file never starts a clone. */
+function readEnvFile(file: string): string {
+  let bytes: Buffer;
+  try {
+    const size = statSync(file).size;
+    if (size > MAX_ENV_BYTES) {
+      throw new Error(`${file} is ${size} bytes, and the limit is ${MAX_ENV_BYTES}`);
+    }
+    bytes = readFileSync(file);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    throw code === undefined ? err : new Error(`cannot read ${file}: ${code}`);
+  }
+  let contents: string;
+  try {
+    contents = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error(`${file} is not UTF-8 text`);
+  }
+  const problem = envProblem(contents);
+  if (problem !== null) {
+    throw new Error(`${file} can't be sent: ${problem}`);
+  }
+  return contents;
+}
+
+/** Quotes a word for a POSIX shell when it holds anything but plain characters. */
+function shellQuote(word: string): string {
+  return /^[A-Za-z0-9_\/.:@%+=,-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
+}
+
+function projectAddCommandLine(cmd: ProjectAddCommand): string {
+  const words = ["t3modal", "project", "add", cmd.name, cmd.repo];
+  if (cmd.envFile !== undefined) {
+    words.push("--env", cmd.envFile);
+  }
+  return words.map(shellQuote).join(" ");
+}
+
+/**
+ * Adds a project through the service and writes its .env (§8.2). The contents go in the request
+ * body only, and every error has the contents, their lines and their values removed.
+ */
+async function addProject(client: LocalApiClient, cmd: ProjectAddCommand, io: CliIo): Promise<number> {
+  const env = cmd.envFile === undefined ? undefined : readEnvFile(cmd.envFile);
+  const secrets = env === undefined ? [] : envSecrets(env);
+  io.stdout(`Adding ${cmd.repo} to ${cmd.name}. A clone can take several minutes.\n`);
+  let added: AddProjectResult;
+  try {
+    added = await client.request<AddProjectResult>(
+      "POST",
+      `/machines/${encodeURIComponent(cmd.name)}/projects`,
+      { repo: cmd.repo, ...(env !== undefined ? { env } : {}) },
+      secrets,
+    );
+  } catch (err) {
+    if (err instanceof LocalApiClientError && err.code === "env_not_written") {
+      const { path, existing, reason } = err.details;
+      io.stdout(formatProjectAdded(cmd, String(path), existing === true));
+      io.stderr(
+        `The .env was not written: ${redactSecrets(String(reason ?? err.message), secrets)}.\n` +
+          `Run this to write it: ${projectAddCommandLine(cmd)}\n`,
+      );
+      return 1;
+    }
+    if (err instanceof LocalApiClientError && err.code === "clone_timeout") {
+      io.stderr(`${err.message}.\nRun this to wait for it: ${projectAddCommandLine(cmd)}\n`);
+      return 1;
+    }
+    throw err;
+  }
+  io.stdout(formatProjectAdded(cmd, added.path, added.existing));
+  if (added.env !== null) {
+    io.stdout(`Wrote ${added.env.path}, ${added.env.bytes} bytes, mode 0600.\n`);
+  }
+  return 0;
+}
+
+function formatProjectAdded(cmd: ProjectAddCommand, path: string, existing: boolean): string {
+  return existing ? `${cmd.repo} is already on ${cmd.name} at ${path}.\n` : `Added ${cmd.repo} to ${cmd.name} at ${path}.\n`;
 }
 
 type LocalApiClient = ReturnType<typeof createLocalApiClient>;
@@ -882,6 +1014,10 @@ function forcedCommand(command: ParsedApiCommand | null): { verb: string; name: 
   if (command?.kind === "wake") {
     return { verb: "wake", name: command.name, args: `wake ${command.name}` };
   }
+  if (command?.kind === "project-add") {
+    // project add has no --force in v1, so a forced wake comes first.
+    return { verb: "wake", name: command.name, args: `wake ${command.name}` };
+  }
   if (command?.kind === "create") {
     const { name, size, t3Version } = command.body;
     const options = [...(size !== undefined ? [`--size ${size}`] : []), ...(t3Version !== undefined ? [`--t3-version ${t3Version}`] : [])];
@@ -897,7 +1033,8 @@ function formatCliError(err: unknown, command: ParsedApiCommand | null): string 
     if (err.code === "budget_exceeded" && forced !== null && typeof spentUsd === "number" && typeof monthlyUsd === "number") {
       return (
         `The ${formatUsd(monthlyUsd)} monthly budget is reached, with ${formatUsd(spentUsd)} spent this month. ` +
-        `Run "t3modal ${forced.args} --force" to ${forced.verb} ${forced.name} anyway.`
+        `Run "t3modal ${forced.args} --force" to ${forced.verb} ${forced.name} anyway` +
+        (command?.kind === "project-add" ? ", then run this command again." : ".")
       );
     }
     if (err.code === "budget_exceeded" && !err.message.includes("--force")) {
