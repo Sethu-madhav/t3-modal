@@ -70,6 +70,7 @@ const sleeper = createSleeper({
   clock: Date.now,
   monotonic: () => performance.now(),
   configPath,
+  stateDir: join(home, ".t3modal"),
   sequencePath: join(home, ".t3modal", "sleep-sequence"),
   dbPath,
   idle,

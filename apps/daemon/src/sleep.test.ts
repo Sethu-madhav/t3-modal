@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
+import { DB_BACKUP_MARKER_NAME, DB_BACKUP_NAME } from "./backup.ts";
 import { createRestarter } from "./restart.ts";
 import { sign } from "./signing.ts";
 import {
@@ -141,6 +142,7 @@ async function setup(overrides: Partial<SleepOptions> & {
     clock: () => tr.clock.wall,
     monotonic: () => tr.clock.mono,
     configPath: tr.options.configPath,
+    stateDir,
     sequencePath,
     dbPath: tr.db.path,
     idle: tr.idle,
@@ -178,7 +180,10 @@ async function setup(overrides: Partial<SleepOptions> & {
     sup,
     sleeper,
     logs,
+    stateDir,
     sequencePath,
+    backupPath: join(stateDir, DB_BACKUP_NAME),
+    markerPath: join(stateDir, DB_BACKUP_MARKER_NAME),
     get syncCalls() {
       return syncCalls;
     },
@@ -230,7 +235,7 @@ test("a machine in standby enters draining after 1 hour", async () => {
   const st = s.sleeper.status();
   assert.equal(st.phase, "draining");
   assert.equal(st.drain?.sequence, 1);
-  assert.equal(st.drain?.mode, "disk");
+  assert.equal(st.drain?.mode, "memory");
   assert.equal(st.drain?.wakeAfter, false);
   assert.equal(st.drain?.acked, false);
   assert.equal(st.drain?.startedAt, s.tr.clock.wall);
@@ -311,7 +316,7 @@ test("sleepAck with the active sequence marks acked true and moves immediately t
     sandboxId: "sb-1",
     sequence: 1,
     acked: true,
-    mode: "disk",
+    mode: "memory",
     wakeAfter: false,
   });
   const ts = Number(req.headers["x-t3modal-timestamp"]);
@@ -341,7 +346,7 @@ test("draining continues to quiescing with acked false when drainTimeoutMs elaps
     sandboxId: "sb-1",
     sequence: 1,
     acked: false,
-    mode: "disk",
+    mode: "memory",
     wakeAfter: false,
   });
 });
@@ -465,9 +470,11 @@ test("a person event during draining cancels the drain before quiescing", async 
   assert.equal(s.ctrl.seen.length, 0);
 });
 
-test("quiescing stops T3 under t3.hold, checkpoints the WAL with TRUNCATE, runs sync, and skips T3 polling", async () => {
-  const s = await setup({ withSupervisor: true, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
+test("disk sleep quiescing stops T3 under t3.hold, checkpoints the WAL with TRUNCATE, clears stale backup files, runs sync, and skips T3 polling", async () => {
+  const s = await setup({ withSupervisor: true, memorySleep: false, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
   const [firstPid] = s.sup!.started;
+  writeFileSync(s.backupPath, "stale-copy");
+  writeFileSync(s.markerPath, `${DB_BACKUP_NAME}\n`);
   // Write rows to T3's WAL database so a non-empty -wal file exists before quiescing.
   for (let i = 0; i < 10; i++) s.tr.db.event("thread.message-sent");
   const walPath = `${s.tr.db.path}-wal`;
@@ -476,10 +483,13 @@ test("quiescing stops T3 under t3.hold, checkpoints the WAL with TRUNCATE, runs 
   s.tr.db.close();
 
   await s.advance(5_000);
-  await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+  const req = await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+  assert.equal(JSON.parse(req.body.toString()).mode, "disk");
 
   assert.equal(alive(firstPid!), false);
   assert.equal(existsSync(s.sup!.holdPath), true);
+  assert.equal(existsSync(s.markerPath), false);
+  assert.equal(existsSync(s.backupPath), false);
   assert.equal(s.syncCalls, 1);
   assert.equal(existsSync(walPath) ? statSync(walPath).size : 0, 0, "expected WAL truncated to 0 bytes");
   // Verify the written events are safely inside the main database file.
@@ -496,7 +506,7 @@ test("quiescing stops T3 under t3.hold, checkpoints the WAL with TRUNCATE, runs 
 });
 
 test("quiescing skips WAL checkpoint cleanly when statev2.sqlite does not exist", async () => {
-  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
+  const s = await setup({ memorySleep: false, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
   s.tr.db.close();
   rmSync(s.tr.db.path, { force: true });
   rmSync(`${s.tr.db.path}-wal`, { force: true });
@@ -516,6 +526,7 @@ test("use during quiescing aborts stop, removes t3.hold, restarts T3, sends no s
   const syncGate = new Promise<void>((resolve) => (finishSync = resolve));
   const s = await setup({
     withSupervisor: true,
+    memorySleep: false,
     timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
     sync: async () => {
       enterSync();
@@ -543,7 +554,7 @@ test("use during quiescing aborts stop, removes t3.hold, restarts T3, sends no s
 });
 
 test("use during stopping does not cancel the sleep or restart T3", async () => {
-  const s = await setup({ withSupervisor: true, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 }, opTimeoutMs: 60_000 });
+  const s = await setup({ withSupervisor: true, memorySleep: false, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 }, opTimeoutMs: 60_000 });
   s.tr.db.close();
 
   await s.advance(5_000);
@@ -573,7 +584,7 @@ test("while stopping, the daemon polls GET /ops/:opId with signed requests", asy
 
 test("a failed snapshot restarts T3, resets the idle clock, returns to active, and retries after the next idle period", async () => {
   const ctrl = await fakeController({ opStatuses: [{ status: "running" }, { status: "failed", error: "snapshot timed out" }] });
-  const s = await setup({ controller: ctrl, withSupervisor: true, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
+  const s = await setup({ controller: ctrl, withSupervisor: true, memorySleep: false, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
   s.tr.db.close();
 
   await s.advance(5_000);
@@ -605,7 +616,7 @@ test("POST /sleep retries transiently on 503 and recovers to active if it keeps 
   s.sleeper.close();
 
   const failingCtrl = await fakeController({ sleepStatuses: [409] });
-  const s2 = await setup({ controller: failingCtrl, withSupervisor: true, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
+  const s2 = await setup({ controller: failingCtrl, withSupervisor: true, memorySleep: false, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
   s2.tr.db.close();
   await s2.advance(5_000);
   await waitUntil(() => s2.releaseCalls === 1 && s2.sleeper.status().phase === "active");
@@ -618,6 +629,7 @@ test("if the sandbox stays alive past stoppingRecoveryMs after op done, the daem
   const s = await setup({
     controller: ctrl,
     withSupervisor: true,
+    memorySleep: false,
     timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
     stoppingRecoveryMs: 100,
   });
@@ -637,6 +649,7 @@ test("if the sleep operation stays running past opTimeoutMs, the daemon restarts
   const s = await setup({
     controller: ctrl,
     withSupervisor: true,
+    memorySleep: false,
     timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
     opTimeoutMs: 200,
   });
@@ -694,6 +707,7 @@ test("use during stopAndHold aborts stopping T3, removes t3.hold, restarts T3, a
   const inStop = new Promise<void>((resolve) => (enterStop = resolve));
   let aborted = false;
   const s = await setup({
+    memorySleep: false,
     timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 10 },
     stopAndHold: (signal) =>
       new Promise<void>((_resolve, reject) => {
@@ -751,6 +765,7 @@ test("stoppingRecoveryMs still triggers recovery when GET /ops/:opId returns non
   const s = await setup({
     controller: ctrl,
     withSupervisor: true,
+    memorySleep: false,
     timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
     stoppingRecoveryMs: 100,
     opTimeoutMs: 60_000,
@@ -779,4 +794,212 @@ test("drainTimeoutSecs over 32-bit setTimeout limit falls back to default and un
   assert.equal(st.phase, "draining");
   assert.equal(st.drain?.deadlineAt, s.tr.clock.wall + DEFAULT_DRAIN_TIMEOUT_MS);
   assert.equal(st.drain?.sequence, 1);
+});
+
+test("memory sleep keeps T3 running with no t3.hold, backs up the live database, writes the marker, syncs, and requests mode memory", async () => {
+  const order: string[] = [];
+  const s = await setup({
+    withSupervisor: true,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+    sync: async () => {
+      assert.equal(existsSync(s.backupPath), true);
+      assert.equal(readFileSync(s.markerPath, "utf8"), `${DB_BACKUP_NAME}\n`);
+      order.push("sync");
+    },
+  });
+  const [firstPid] = s.sup!.started;
+  for (let i = 0; i < 8; i++) s.tr.db.event("thread.message-sent");
+
+  await s.advance(5_000);
+  const req = await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+  order.push("post-sleep");
+
+  assert.deepEqual(JSON.parse(req.body.toString()), {
+    sandboxId: "sb-1",
+    sequence: 1,
+    acked: false,
+    mode: "memory",
+    wakeAfter: false,
+  });
+  assert.deepEqual(order, ["sync", "post-sleep"]);
+  assert.equal(s.stopHoldCalls, 0);
+  assert.equal(alive(firstPid!), true);
+  assert.equal(existsSync(s.sup!.holdPath), false);
+  assert.equal(existsSync(s.backupPath), true);
+  assert.equal(readFileSync(s.markerPath, "utf8"), `${DB_BACKUP_NAME}\n`);
+
+  const checkDb = new DatabaseSync(s.backupPath, { readOnly: true });
+  try {
+    const integrity = checkDb.prepare("PRAGMA integrity_check").get() as { integrity_check: string };
+    assert.equal(integrity.integrity_check, "ok");
+    const count = (checkDb.prepare("SELECT COUNT(*) AS n FROM orchestration_events").get() as { n: number }).n;
+    assert.equal(count, 8);
+  } finally {
+    checkDb.close();
+  }
+});
+
+test("config.json memorySleep false switches automatic idle sleep to disk and non-boolean falls back to memory", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 60_000 } });
+  writeFileSync(s.tr.options.configPath, JSON.stringify({ t3Token: "tok", memorySleep: false }));
+
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+  assert.equal(s.sleeper.status().drain?.mode, "disk");
+
+  s.tr.idle.activity();
+  s.sleeper.notifyUse();
+  assert.equal(s.sleeper.status().phase, "active");
+
+  writeFileSync(s.tr.options.configPath, JSON.stringify({ t3Token: "tok", memorySleep: "no" }));
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+  assert.equal(s.sleeper.status().drain?.mode, "memory");
+});
+
+test("activity during memory sleep quiescing cancels the sleep, clears backup files, sends no sleep, and does not restart T3", async () => {
+  let enterSync!: () => void;
+  const inSync = new Promise<void>((resolve) => (enterSync = resolve));
+  let finishSync!: () => void;
+  const syncGate = new Promise<void>((resolve) => (finishSync = resolve));
+  const s = await setup({
+    withSupervisor: true,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+    sync: async () => {
+      enterSync();
+      await syncGate;
+    },
+  });
+  const [firstPid] = s.sup!.started;
+
+  await s.advance(5_000);
+  await inSync;
+  assert.equal(s.sleeper.status().phase, "quiescing");
+  assert.equal(existsSync(s.markerPath), true);
+  assert.equal(existsSync(s.backupPath), true);
+
+  s.tr.idle.activity();
+  s.sleeper.notifyUse();
+  finishSync();
+
+  await waitUntil(() => s.sleeper.status().phase === "active");
+  assert.equal(s.sleeper.status().drain, null);
+  assert.equal(existsSync(s.markerPath), false);
+  assert.equal(existsSync(s.backupPath), false);
+  assert.equal(s.releaseCalls, 0);
+  assert.equal(alive(firstPid!), true);
+  assert.equal(s.ctrl.seen.length, 0);
+});
+
+test("activity during memory sleep backup cancels before sync, clears backup files, and does not restart T3", async () => {
+  let enterBackup!: () => void;
+  const inBackup = new Promise<void>((resolve) => (enterBackup = resolve));
+  let finishBackup!: () => void;
+  const backupGate = new Promise<void>((resolve) => (finishBackup = resolve));
+  const s = await setup({
+    withSupervisor: true,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+    backupDb: async () => {
+      enterBackup();
+      await backupGate;
+      writeFileSync(s.backupPath, "copy");
+      writeFileSync(s.markerPath, `${DB_BACKUP_NAME}\n`);
+    },
+  });
+
+  await s.advance(5_000);
+  await inBackup;
+  assert.equal(s.sleeper.status().phase, "quiescing");
+
+  s.tr.idle.activity();
+  s.sleeper.notifyUse();
+  finishBackup();
+
+  await waitUntil(() => s.sleeper.status().phase === "active");
+  assert.equal(s.syncCalls, 0);
+  assert.equal(s.releaseCalls, 0);
+  assert.equal(existsSync(s.markerPath), false);
+  assert.equal(existsSync(s.backupPath), false);
+  assert.equal(s.ctrl.seen.length, 0);
+});
+
+test("a failed backup or failed memory sleep operation clears backup files, resets idle, and returns to active without restarting T3", async () => {
+  const s1 = await setup({
+    withSupervisor: true,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+    backupDb: async () => {
+      throw new Error("backup boom");
+    },
+  });
+  writeFileSync(s1.markerPath, `${DB_BACKUP_NAME}\n`);
+  await s1.advance(5_000);
+  await waitUntil(() => s1.sleeper.status().phase === "active" && s1.logs.some((l) => l.includes("backup boom")));
+  assert.equal(s1.releaseCalls, 0);
+  assert.equal(s1.syncCalls, 0);
+  assert.equal(s1.ctrl.seen.length, 0);
+  assert.equal(existsSync(s1.markerPath), false);
+  assert.equal(s1.tr.idle.idleMs(), 0);
+  s1.sleeper.close();
+
+  const ctrl = await fakeController({ opStatuses: [{ status: "running" }, { status: "failed", error: "snapshot failed" }] });
+  const s2 = await setup({
+    controller: ctrl,
+    withSupervisor: true,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+  });
+  await s2.advance(5_000);
+  await waitUntil(() => s2.sleeper.status().phase === "active" && s2.logs.some((l) => l.includes("snapshot failed")));
+  assert.equal(s2.releaseCalls, 0);
+  assert.equal(existsSync(s2.markerPath), false);
+  assert.equal(existsSync(s2.backupPath), false);
+  assert.equal(s2.tr.idle.idleMs(), 0);
+});
+
+test("restored during stopping clears backup files, aborts sleep polling, updates sandboxId, and returns to active", async () => {
+  const ctrl = await fakeController({ opStatuses: [{ status: "running" }] });
+  const s = await setup({
+    controller: ctrl,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+    opPollMs: 5_000,
+    opTimeoutMs: 60_000,
+  });
+
+  await s.advance(5_000);
+  await ctrl.waitForRequest((r) => r.method === "GET" && r.url === "/ops/op_1");
+  assert.equal(s.sleeper.status().phase, "stopping");
+  assert.equal(existsSync(s.markerPath), true);
+  assert.equal(existsSync(s.backupPath), true);
+
+  const pollsBefore = ctrl.seen.filter((r) => r.method === "GET").length;
+  s.tr.idle.restored(s.tr.clock.wall);
+  s.sleeper.restored("sb-restored");
+
+  assert.equal(s.sleeper.status().phase, "active");
+  assert.equal(s.sleeper.status().drain, null);
+  assert.equal(existsSync(s.markerPath), false);
+  assert.equal(existsSync(s.backupPath), false);
+
+  await s.advance(5_000);
+  const req2 = await ctrl.waitForRequest(
+    (r) => r.method === "POST" && r.url === "/machines/m_1/sleep" && JSON.parse(r.body.toString()).sequence === 2,
+  );
+  assert.equal(JSON.parse(req2.body.toString()).sandboxId, "sb-restored");
+  assert.equal(ctrl.seen.filter((r) => r.method === "GET" && r.url === "/ops/op_1").length, pollsBefore);
+});
+
+test("drain upgrades an active memory drain to disk and never downgrades an active disk drain to memory", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 60_000 } });
+  assert.deepEqual(s.sleeper.drain(), { ok: true });
+  assert.equal(s.sleeper.status().drain?.mode, "memory");
+
+  assert.deepEqual(s.sleeper.drain({ mode: "disk" }), { ok: true });
+  assert.equal(s.sleeper.status().drain?.mode, "disk");
+
+  assert.deepEqual(s.sleeper.drain({ mode: "memory" }), { ok: true });
+  assert.equal(s.sleeper.status().drain?.mode, "disk");
+
+  assert.deepEqual(s.sleeper.sleepAck(1), { ok: true });
+  const req = await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+  assert.equal(JSON.parse(req.body.toString()).mode, "disk");
+  assert.equal(s.stopHoldCalls, 1);
 });

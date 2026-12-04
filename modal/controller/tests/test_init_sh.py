@@ -2,6 +2,7 @@
 
 import re
 import shutil
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -342,9 +343,21 @@ def test_boot_cleanup_removes_stale_hold_pid_and_docker_pid_files(tmp_path):
     logs = tmp_path / "logs"
     state.mkdir()
     logs.mkdir()
-    for name in ("t3.hold", "t3.pid", "daemon.pid", "t3.pid.tmp"):
+    for name in (
+        "t3.hold",
+        "t3.pid",
+        "daemon.pid",
+        "t3.pid.tmp",
+        "statev2.backup.sqlite.42.tmp",
+        "statev2.backup.sqlite.42.tmp-journal",
+        "statev2.backup.sqlite.42.tmp-wal",
+        "statev2.backup.sqlite.42.tmp-shm",
+        "db-backup.marker.42.tmp",
+    ):
         (state / name).write_text("123\n")
     (state / "config.json").write_text('{"t3Token":"keep"}\n')
+    (state / "statev2.backup.sqlite").write_text("valid-backup")
+    (state / "db-backup.marker").write_text("statev2.backup.sqlite\n")
     docker_pid = tmp_path / "docker.pid"
     docker_pid.write_text("999\n")
 
@@ -354,8 +367,15 @@ def test_boot_cleanup_removes_stale_hold_pid_and_docker_pid_files(tmp_path):
     assert not (state / "t3.pid").exists()
     assert not (state / "daemon.pid").exists()
     assert not (state / "t3.pid.tmp").exists()
+    assert not (state / "statev2.backup.sqlite.42.tmp").exists()
+    assert not (state / "statev2.backup.sqlite.42.tmp-journal").exists()
+    assert not (state / "statev2.backup.sqlite.42.tmp-wal").exists()
+    assert not (state / "statev2.backup.sqlite.42.tmp-shm").exists()
+    assert not (state / "db-backup.marker.42.tmp").exists()
     assert not docker_pid.exists()
     assert (state / "config.json").read_text() == '{"t3Token":"keep"}\n'
+    assert (state / "statev2.backup.sqlite").read_text() == "valid-backup"
+    assert (state / "db-backup.marker").read_text() == "statev2.backup.sqlite\n"
 
 
 def test_boot_cleanup_succeeds_when_state_and_logs_directories_are_empty(tmp_path):
@@ -395,3 +415,255 @@ def test_supervise_writes_pid_files_atomically_through_a_temp_file_and_rename():
     assert "\nclean_boot_state\n" in src
     assert "DOCKER_PID=/var/run/docker.pid" in src
     assert "LOG_MAX_BYTES=1048576" in src
+
+
+def run_restore_db_backup(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    """Runs init.sh's restore_db_backup against temporary home, state, db, and logs paths with a
+    stand-in chown that records its calls without needing root."""
+    src = INIT_SH.read_text()
+    restore_fn = re.search(r"^restore_db_backup\(\) \{\n.*?^\}$", src, re.M | re.S).group(0)
+    home = tmp_path / "home"
+    state = home / ".t3modal"
+    db = home / ".t3" / "userdata" / "statev2.sqlite"
+    logs = tmp_path / "logs"
+    bin_dir = tmp_path / "bin"
+    for d in (state, logs, bin_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    chown_stub = bin_dir / "chown"
+    chown_stub.write_text(f"#!{DASH}\nprintf '%s\\n' \"$*\" >>{tmp_path}/chown.calls\n")
+    chown_stub.chmod(0o755)
+    script = (
+        f"set -u\n"
+        f"T3_USER=t3\n"
+        f"T3_HOME={home}\n"
+        f"STATE={state}\n"
+        f"T3_DB={db}\n"
+        f"DB_BACKUP_MARKER={state}/db-backup.marker\n"
+        f"LOGS={logs}\n"
+        f"{restore_fn}\n"
+        f"restore_db_backup\n"
+    )
+    subprocess.run([DASH, "-c", script], env={"PATH": f"{bin_dir}:/usr/bin:/bin"}, check=True)
+    return state, db, logs, tmp_path / "chown.calls"
+
+
+def make_sqlite(path: Path, value: str, *, wal: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    try:
+        if wal:
+            con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE IF NOT EXISTS items (v TEXT)")
+        con.execute("DELETE FROM items")
+        con.execute("INSERT INTO items VALUES (?)", (value,))
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_restore_db_backup_does_nothing_when_no_marker_exists(tmp_path):
+    db = tmp_path / "home" / ".t3" / "userdata" / "statev2.sqlite"
+    make_sqlite(db, "live")
+    wal = Path(f"{db}-wal")
+    wal.write_bytes(b"live-wal")
+
+    _, _, logs, chown_calls = run_restore_db_backup(tmp_path)
+
+    assert wal.read_bytes() == b"live-wal"
+    con = sqlite3.connect(db)
+    assert con.execute("SELECT v FROM items").fetchall() == [("live",)]
+    con.close()
+    assert not (logs / "supervisor.log").exists()
+    assert not chown_calls.exists()
+
+
+def test_restore_db_backup_replaces_database_removes_sidecars_and_passes_integrity_check(tmp_path):
+    home = tmp_path / "home"
+    state = home / ".t3modal"
+    db = home / ".t3" / "userdata" / "statev2.sqlite"
+    state.mkdir(parents=True)
+    make_sqlite(db, "torn-live")
+    Path(f"{db}-wal").write_bytes(b"corrupt-stale-wal")
+    Path(f"{db}-shm").write_bytes(b"corrupt-stale-shm")
+    Path(f"{db}-journal").write_bytes(b"corrupt-stale-journal")
+
+    backup = state / "statev2.backup.sqlite"
+    make_sqlite(backup, "clean-backup")
+    marker = state / "db-backup.marker"
+    marker.write_text("statev2.backup.sqlite\n")
+
+    _, _, logs, chown_calls = run_restore_db_backup(tmp_path)
+
+    assert not marker.exists()
+    assert not backup.exists()
+    assert not Path(f"{db}-wal").exists()
+    assert not Path(f"{db}-shm").exists()
+    assert not Path(f"{db}-journal").exists()
+    assert chown_calls.read_text().splitlines() == [f"t3:t3 {db}"]
+    [line] = (logs / "supervisor.log").read_text().splitlines()
+    assert line.endswith(" restored database from statev2.backup.sqlite")
+    con = sqlite3.connect(db)
+    try:
+        assert con.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert con.execute("SELECT v FROM items").fetchall() == [("clean-backup",)]
+    finally:
+        con.close()
+
+
+def test_restore_db_backup_runs_before_supervise_t3_in_init_sh():
+    src = INIT_SH.read_text()
+
+    clean_pos = src.index("\nclean_boot_state\n")
+    restore_pos = src.index("\nrestore_db_backup\n")
+    t3_pos = src.index("\nsupervise t3 ")
+    assert clean_pos < restore_pos < t3_pos
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "empty_marker",
+        "path_traversal",
+        "dot",
+        "dotdot",
+        "dot_sqlite",
+        "self_marker",
+        "non_sqlite",
+        "multiline",
+        "blank_line_2_multiline",
+        "trailing_blank_line",
+        "symlink_marker",
+        "symlink_target",
+        "missing_backup",
+        "empty_backup",
+    ],
+)
+def test_restore_db_backup_ignores_invalid_or_missing_markers_without_touching_live_db(tmp_path, case):
+    home = tmp_path / "home"
+    state = home / ".t3modal"
+    db = home / ".t3" / "userdata" / "statev2.sqlite"
+    state.mkdir(parents=True)
+    make_sqlite(db, "keep-me")
+    wal = Path(f"{db}-wal")
+    wal.write_bytes(b"keep-wal")
+    marker = state / "db-backup.marker"
+
+    if case == "empty_marker":
+        marker.write_text("\n")
+    elif case == "path_traversal":
+        make_sqlite(home / "evil.sqlite", "evil")
+        marker.write_text("../evil.sqlite\n")
+    elif case == "dot":
+        marker.write_text(".\n")
+    elif case == "dotdot":
+        marker.write_text("..\n")
+    elif case == "dot_sqlite":
+        make_sqlite(state / ".sqlite", "dot")
+        marker.write_text(".sqlite\n")
+    elif case == "self_marker":
+        marker.write_text("db-backup.marker\n")
+    elif case == "non_sqlite":
+        (state / "config.json").write_text('{"t3Token":"secret"}\n')
+        marker.write_text("config.json\n")
+    elif case == "multiline":
+        make_sqlite(state / "statev2.backup.sqlite", "backup")
+        marker.write_text("statev2.backup.sqlite\nextra")
+    elif case == "blank_line_2_multiline":
+        make_sqlite(state / "statev2.backup.sqlite", "backup")
+        marker.write_text("statev2.backup.sqlite\n\nextra\n")
+    elif case == "trailing_blank_line":
+        make_sqlite(state / "statev2.backup.sqlite", "backup")
+        marker.write_text("statev2.backup.sqlite\n\n")
+    elif case == "symlink_marker":
+        make_sqlite(state / "statev2.backup.sqlite", "backup")
+        real = state / "real.marker"
+        real.write_text("statev2.backup.sqlite\n")
+        marker.symlink_to(real)
+    elif case == "symlink_target":
+        real = tmp_path / "outside.sqlite"
+        make_sqlite(real, "outside")
+        (state / "statev2.backup.sqlite").symlink_to(real)
+        marker.write_text("statev2.backup.sqlite\n")
+    elif case == "missing_backup":
+        marker.write_text("statev2.backup.sqlite\n")
+    elif case == "empty_backup":
+        (state / "statev2.backup.sqlite").write_bytes(b"")
+        marker.write_text("statev2.backup.sqlite\n")
+
+    _, _, logs, chown_calls = run_restore_db_backup(tmp_path)
+
+    assert not marker.exists() and not marker.is_symlink()
+    assert not chown_calls.exists()
+    assert wal.read_bytes() == b"keep-wal"
+    con = sqlite3.connect(db)
+    assert con.execute("SELECT v FROM items").fetchall() == [("keep-me",)]
+    con.close()
+    [line] = (logs / "supervisor.log").read_text().splitlines()
+    assert "ignoring " in line
+
+
+def test_restore_db_backup_keeps_original_db_and_logs_when_move_fails(tmp_path):
+    home = tmp_path / "home"
+    state = home / ".t3modal"
+    db = home / ".t3" / "userdata" / "statev2.sqlite"
+    state.mkdir(parents=True)
+    # Make destination path a non-empty directory so mv -f fails.
+    db.mkdir(parents=True)
+    (db / "blocker").write_text("x")
+    wal = Path(f"{db}-wal")
+    wal.write_bytes(b"keep-wal")
+    backup = state / "statev2.backup.sqlite"
+    make_sqlite(backup, "clean-backup")
+    (state / "db-backup.marker").write_text("statev2.backup.sqlite\n")
+
+    _, _, logs, chown_calls = run_restore_db_backup(tmp_path)
+
+    assert wal.read_bytes() == b"keep-wal"
+    assert backup.exists()
+    assert not chown_calls.exists()
+    [line] = (logs / "supervisor.log").read_text().splitlines()
+    assert line.endswith(" database restore from statev2.backup.sqlite failed")
+
+
+def test_restore_db_backup_creates_userdata_directory_when_missing(tmp_path):
+    home = tmp_path / "home"
+    state = home / ".t3modal"
+    db = home / ".t3" / "userdata" / "statev2.sqlite"
+    state.mkdir(parents=True)
+    backup = state / "statev2.backup.sqlite"
+    make_sqlite(backup, "from-empty-home")
+    (state / "db-backup.marker").write_text("statev2.backup.sqlite\n")
+
+    _, _, logs, chown_calls = run_restore_db_backup(tmp_path)
+
+    assert db.exists()
+    assert chown_calls.read_text().splitlines() == [
+        f"t3:t3 {home / '.t3'} {db.parent}",
+        f"t3:t3 {db}",
+    ]
+    con = sqlite3.connect(db)
+    assert con.execute("SELECT v FROM items").fetchall() == [("from-empty-home",)]
+    con.close()
+    [line] = (logs / "supervisor.log").read_text().splitlines()
+    assert line.endswith(" restored database from statev2.backup.sqlite")
+
+
+def test_restore_db_backup_chowns_newly_created_userdata_even_when_move_fails(tmp_path):
+    home = tmp_path / "home"
+    state = home / ".t3modal"
+    db = home / ".t3" / "userdata" / "statev2.sqlite"
+    bin_dir = tmp_path / "bin"
+    state.mkdir(parents=True)
+    bin_dir.mkdir(parents=True)
+    backup = state / "statev2.backup.sqlite"
+    make_sqlite(backup, "from-empty-home")
+    (state / "db-backup.marker").write_text("statev2.backup.sqlite\n")
+    mv_stub = bin_dir / "mv"
+    mv_stub.write_text(f"#!{DASH}\nexit 1\n")
+    mv_stub.chmod(0o755)
+
+    _, _, logs, chown_calls = run_restore_db_backup(tmp_path)
+
+    assert chown_calls.read_text().splitlines() == [f"t3:t3 {home / '.t3'} {db.parent}"]
+    [line] = (logs / "supervisor.log").read_text().splitlines()
+    assert line.endswith(" database restore from statev2.backup.sqlite failed")

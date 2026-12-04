@@ -6,7 +6,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { ProvisionRequest, ProvisionResult, Provisioned } from "./provision.ts";
 import { SANDBOX_ID, saveRestored } from "./restored.ts";
-import type { DrainManifest, SleepPhase } from "./sleep.ts";
+import type { DrainManifest, SleepMode, SleepPhase } from "./sleep.ts";
 
 /** The part of the idle tracker the routes use. */
 export type IdleRoutes = {
@@ -19,7 +19,7 @@ export type IdleRoutes = {
 /** The part of the sleep state machine the routes use. */
 export type SleepRoutes = {
   status: () => { phase: SleepPhase; drain: DrainManifest | null };
-  drain: (req: { wakeAfter?: boolean }) => { ok: true } | { ok: false; error: "busy" };
+  drain: (req: { wakeAfter?: boolean; mode?: SleepMode }) => { ok: true } | { ok: false; error: "busy" };
   sleepAck: (sequence: number) => { ok: true } | { ok: false; error: "stale_sequence" };
   notifyUse: () => void;
   beginMaintenance: () => (() => void) | null;
@@ -283,13 +283,14 @@ function provisionHandler(
   return { provision, restartT3 };
 }
 
-/** A /drain body as { wakeAfter }, or null if invalid. Empty body defaults to wakeAfter: false. */
-function drainRequest(body: unknown): { wakeAfter: boolean } | null {
+/** A /drain body as { wakeAfter, mode? }, or null if invalid. Empty body defaults to wakeAfter: false. */
+function drainRequest(body: unknown): { wakeAfter: boolean; mode?: SleepMode } | null {
   if (body === null) return { wakeAfter: false };
   if (typeof body !== "object" || Array.isArray(body)) return null;
-  const { wakeAfter = false, mode = "disk" } = body as { wakeAfter?: unknown; mode?: unknown };
-  if (typeof wakeAfter !== "boolean" || mode !== "disk") return null;
-  return { wakeAfter };
+  const { wakeAfter = false, mode } = body as { wakeAfter?: unknown; mode?: unknown };
+  if (typeof wakeAfter !== "boolean") return null;
+  if (mode !== undefined && mode !== "disk" && mode !== "memory") return null;
+  return mode === undefined ? { wakeAfter } : { wakeAfter, mode };
 }
 
 /** A /sleep-ack body's positive safe integer sequence, or null if invalid. */

@@ -219,7 +219,7 @@ What Phase 0 measured on a VM sandbox:
 
 Memory sleep order:
 1. The daemon drains, as t3boat's watchdog does. It publishes the manifest. The laptop service refreshes the capture and acknowledges. If the laptop is offline, the daemon continues without the acknowledgement, and the old capture is marked stale (§10.4).
-2. The daemon copies T3's database with `sqlite3 statev2.sqlite ".backup ~/.t3modal/statev2.backup.sqlite"`, writes a marker naming the copy, and runs `sync`.
+2. The daemon copies T3's database with `node:sqlite`'s `backup()` through a temp file to `~/.t3modal/statev2.backup.sqlite`, writes `~/.t3modal/db-backup.marker` naming `statev2.backup.sqlite`, and runs `sync`. T3 stays running. The daemon clears the marker and backup copy on `POST /restored`, on memory-sleep cancellation or recovery, before starting a new backup, and during disk-sleep quiescing.
 3. The daemon asks for `POST /sleep {mode: "memory"}`. The controller runs `snapshot_filesystem(ttl=None)` while the sandbox still runs.
 4. The controller writes the new image id to the machine's state and commits the Volume. The machine stays `stopping`, so no wake adopts the sandbox and Cleanup doesn't end it. In the same write, the controller turns the sleep into a disk sleep if the chain is 6 days old or a resize is pending, and ends the sandbox as a disk sleep does.
 5. The controller runs `_experimental_snapshot()`, which ends the sandbox, then marks the machine `stopped` and stores `memorySnapshotId`.
@@ -498,7 +498,7 @@ base = (modal.Image.debian_slim(python_version="3.12")
 
 `init.sh` runs under `tini` as the sandbox's first process:
 
-1. On a fresh boot from an image with the database backup marker, it replaces `statev2.sqlite` with the backup (§4.4).
+1. On a fresh boot from an image with `~/.t3modal/db-backup.marker`, it validates the marker as a plain regular filename inside `~/.t3modal`, moves the backup copy over `statev2.sqlite`, deletes stale `-wal`, `-shm`, and `-journal` files, sets `t3:t3` ownership, and removes the marker before T3 starts (§4.4).
 2. It writes `/etc/machine-info` with the machine's name.
 3. It exports credentials from the attached Secrets, following the machine's credential modes (§11, §12). It writes the commit name and email from the GitHub Secret to `/etc/gitconfig`, or writes the placeholder back without the Secret, and runs `gh auth setup-git` as `t3` (§12.2).
 4. It runs three supervised loops. The first two run as the user `t3`:
@@ -515,7 +515,7 @@ The daemon stops T3 by the PID the loop records, never by matching command text.
 T3 never gets `ANTHROPIC_API_KEY`, even if a Secret sets it, because it outranks `CLAUDE_CODE_OAUTH_TOKEN` in Claude Code. `init.sh` sets `LANG=C.UTF-8`, which Debian ships, for T3 and the daemon. Without it, T3 would have no locale, because it gets none of the supervisor's variables but the tokens.
 
 A disk sleep, a checkpoint (§9.7) and the disk snapshot before a memory sleep all save the filesystem while `dockerd` and the daemon still run. A fresh boot can start from any of these images. `init.sh` handles these at every boot:
-- Removes stale `~/.t3modal/*.hold`, `~/.t3modal/*.pid`, and `~/.t3modal/*.pid.tmp` files so T3 starts after a disk sleep.
+- Removes stale `~/.t3modal/*.hold`, `~/.t3modal/*.pid`, `~/.t3modal/*.pid.tmp`, `~/.t3modal/statev2.backup.sqlite.*.tmp`, and `~/.t3modal/db-backup.marker.*.tmp` files so T3 starts after a disk sleep.
 - Removes `/var/run/docker.pid` before it starts `dockerd`.
 - Keeps the last 1 MiB of each log in `/var/log/t3modal`.
 - Writes PID files to a temporary file and renames them into place.
@@ -568,7 +568,7 @@ A person's event in T3's database, such as `thread.created` or `thread.visited`,
 
 The daemon measures idle time with the monotonic clock and reports it as `idleSecs`. A wall-clock read more than 30 s after the last one means a memory restore. It ends any keep-awake, counts as use, and starts the CPU average over. Every check, `GET /status`, `POST /activity`, `POST /keep-awake` and each heartbeat looks for it first, so none acts on state from before the freeze. A keep-awake in force when a check starts counts for that check. A check that fails is logged once until its message changes or it works again.
 
-`GET /status` returns `{machineId, sandboxId, phase, drain, startedAt}`, the fields above, and `provisioned`. `provisioned` is `{t3Version, revision}` from the last provisioning run that succeeded, or null before one (§7.4). `phase` is `active`, `standby`, `draining`, `quiescing`, or `stopping`. `drain` is `{sequence, mode, wakeAfter, startedAt, deadlineAt, acked}` during `draining`, `quiescing`, and `stopping`, and null otherwise. `POST /activity`, `POST /keep-awake`, `POST /drain`, and `POST /sleep-ack` answer 200 with the same body. Optional `idleBeforeStandbySecs`, `standbySecs`, and `drainTimeoutSecs` fields in `~/.t3modal/config.json` override the default 5-minute idle period, 1-hour standby period, and 30-second drain timeout, with `standbySecs` of 0 skipping standby. Each drain increments a monotonic sequence stored atomically in `~/.t3modal/sleep-sequence`. `POST /drain` returns 409 `busy` while the machine is busy, `quiescing`, or `stopping`, and upgrades `wakeAfter` to true when already `draining`. `POST /sleep-ack {sequence}` returns 409 `stale_sequence` unless the sequence matches the active drain. `POST /provision` and `POST /restart-t3` cancel `standby` or `draining` and return 409 `busy` during `quiescing` or `stopping`.
+`GET /status` returns `{machineId, sandboxId, phase, drain, startedAt}`, the fields above, and `provisioned`. `provisioned` is `{t3Version, revision}` from the last provisioning run that succeeded, or null before one (§7.4). `phase` is `active`, `standby`, `draining`, `quiescing`, or `stopping`. `drain` is `{sequence, mode, wakeAfter, startedAt, deadlineAt, acked}` during `draining`, `quiescing`, and `stopping`, and null otherwise. `POST /activity`, `POST /keep-awake`, `POST /drain`, and `POST /sleep-ack` answer 200 with the same body. Optional `idleBeforeStandbySecs`, `standbySecs`, `drainTimeoutSecs`, and `memorySleep` fields in `~/.t3modal/config.json` override the default 5-minute idle period, 1-hour standby period, 30-second drain timeout, and `true` memory-sleep default, with `standbySecs` of 0 skipping standby and `memorySleep` of `false` switching automatic sleeps and omitted-mode drains to disk sleep. Each drain increments a monotonic sequence stored atomically in `~/.t3modal/sleep-sequence`. `POST /drain` takes optional `mode` of `"memory"` or `"disk"` and optional `wakeAfter`, returns 409 `busy` while the machine is busy, `quiescing`, or `stopping`, and upgrades `wakeAfter` to `true` or `mode` from `"memory"` to `"disk"` when already `draining`. `POST /sleep-ack {sequence}` returns 409 `stale_sequence` unless the sequence matches the active drain. `POST /provision` and `POST /restart-t3` cancel `standby` or `draining` and return 409 `busy` during `quiescing` or `stopping`.
 
 The daemon sends a signed heartbeat (§6.7) at start and every 60 s after. It carries `nextDueAt` and `keepAwakeUntil`, both ms since epoch. A keep-awake until the sandbox ends goes as `startedAt` plus 24 hours, because JSON has no infinity. It names its sandbox with `MODAL_SANDBOX_ID`. A heartbeat that fails or gets 409 is logged, and the next one tries again. A memory restore starts a new sandbox but keeps the daemon's old environment, so the memory sleep work must give the daemon its new sandbox id.
 
@@ -1008,7 +1008,7 @@ The total is about 7 to 9 weeks for one engineer. Phases 1 and 2 can run in para
 
 ## 18. Phase 0 answers and open questions
 
-Phase 0 answered 15 of the 21 questions, and Phase 1 answered Q11. [docs/phase-0-findings.md](docs/phase-0-findings.md) has the Phase 0 measurements, and the sections above use them.
+Phase 0 answered 15 of the 21 questions, Phase 1 answered Q11, and Phase 2 answered Q2 and Q21. [docs/phase-0-findings.md](docs/phase-0-findings.md) has the Phase 0 measurements, and the sections above use them.
 
 | # | Question | Answer |
 |---|---|---|
@@ -1028,16 +1028,16 @@ Phase 0 answered 15 of the 21 questions, and Phase 1 answered Q11. [docs/phase-0
 | 18 | How long a connect token lasts, and tokens for two ports | Tokens for 3773 and 3774 work at once, each on its own URL. A second token for a port leaves the first valid. Every token still worked at 90 minutes. Longer is untested |
 | 19 | What an ended sandbox's connect URL answers | 404 "Sandbox not found" within 2 s |
 | 11 | The controller's cold start with FastAPI loaded | 2.6 s, 3.1 s, 5.5 s, 6.7 s and 17.9 s for the first request after a deploy in 5 runs, 0.2 to 0.3 s warm. Measured in #7 and #8. Fast enough that no container stays warm. Watch the slow outlier |
+| 2 | Read speed after a memory restore, and on a second read after a fresh boot | Measured in #20 with a 256 MiB random file whose guest page caches were dropped before sleep. After a memory restore, read speed was 771.8 MiB/s on the 1st read, 1550.6 MiB/s on the 2nd read, and 1417.5 MiB/s after dropping guest caches. After a fresh boot, read speed was 17.8 MiB/s on the 1st read, 376.8 MiB/s on the 2nd read, and 372.4 MiB/s after dropping guest caches. Memory restores avoid lazy image fetches, and fetched blocks stay fast on later reads after a fresh boot |
+| 21 | Does Docker's data survive a memory sleep and a disk sleep? | Yes. Measured in #20 with a local Docker image imported into `dockerd`. The image and its layer contents survived both a memory sleep and a disk sleep |
 
 Still open:
 
 | # | Question | Needed by | If the answer is bad |
 |---|---|---|---|
-| 2 | Read speed after a memory restore, and on a second read after a fresh boot | §4.4, Phase 2 | Warm the repo's files after a fresh boot |
 | 4 | What snapshot storage costs. Modal publishes no price | §13, Phase 3 | Fewer images, shown in costs |
 | 15 | Every call T3 Code makes on connect, from a recorded session | §10.4, Phase 4 | Wake on any call the capture lacks |
 | 20 | Does Claude's sign-in show the "Paste code here" step when nothing answers on its localhost port? | §11.2, Phase 2 | An Anthropic API key as the fallback |
-| 21 | Does Docker's data survive a memory sleep and a disk sleep? | §7.1, Phase 2 | Document that images are rebuilt after a disk sleep |
 
 ---
 
