@@ -651,7 +651,7 @@ The service shows a macOS notification when:
 - Memory sleeps or memory restores fell back 3 times in a row (§4.4).
 - A wake fell back to the previous image.
 - Spending reached 80% of the budget, or the budget blocked a wake.
-- A GitHub token expires within 7 days.
+- A GitHub token expires within 7 days, or has expired. Until #35, the service writes this notice to its log.
 
 ### 8.5 Secrets on the laptop
 
@@ -868,7 +868,9 @@ The fine-grained token needs these permissions:
 - Workflows: read and write, only if agents edit `.github/workflows`
 - Actions and Commit statuses: read, for CI status in T3
 
-GitHub reports a token's expiry date in each API response. The service checks it daily and notifies the user 7 days before it expires. Some organizations must approve fine-grained tokens.
+GitHub reports a token's expiry date in each API response, in the `github-authentication-token-expiration` header. When `t3modal accounts github` stores a token, the service calls GitHub's `GET /user` with it and saves only that expiry, as `githubTokenExpiresAt` in `state.json`. The laptop never keeps the token. A token with no expiry, such as a `gh` login, clears the saved value. The service checks the saved expiry at start and every 24 hours after. It notifies the user when 7 days or less are left, and again each day until a new token is stored. Until #35 connects macOS notifications, a notice is 1 line in the service log. Some organizations must approve fine-grained tokens.
+
+`t3modal accounts github [--git-identity github|laptop]` is interactive only, and it exits 1 when stdin isn't a terminal. It asks for a pasted token with echo off. An empty answer asks "Read this laptop's GitHub login with gh auth token? [y/N]", and only `y` or `yes` runs `gh auth token`, with its output on a pipe. Both tokens must start with `github_pat_`, `ghp_`, `gho_`, `ghu_` or `ghs_`, have at least 36 characters and hold only printable ASCII with no spaces. The CLI and the local API's `PUT /accounts/github` both check this. A token GitHub refuses with 401 stores nothing. The GitHub API base URL is fixed to `https://api.github.com`. No environment variable or flag changes it, so a token can't be sent to another host. With `--git-identity laptop`, the CLI reads `git config --global user.name` and `user.email` before it asks for the token. If either is missing, it stores nothing. The controller checks the name and the email.
 
 At every boot, `init.sh` runs `gh auth setup-git` as `t3`, so git asks `gh` for credentials. It runs it even with no `GH_TOKEN`, so a stored `gh` login gets the helper too. `gh` runs in t3's home with no stdin. Its environment holds `GH_TOKEN` and no other secret. It gets 10 seconds, because the daemon starts after it and a wake fails if the daemon doesn't answer within 60 seconds. The image's `gh` 2.23 refuses when no GitHub host is logged in. A refusal or a timeout logs one line to `supervisor.log`, and the boot goes on. In "all machines" mode it exports `GH_TOKEN` to T3. #32 must skip that export in "this machine" mode, because `GH_TOKEN` overrides a stored `gh` login.
 

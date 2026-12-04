@@ -41,6 +41,8 @@ export type ServiceState = {
   controllerUrl?: string;
   t3Version?: string;
   apiPort?: number;
+  /** When the stored GitHub token expires, in ms since epoch. Absent if it has no expiry (§12.2). */
+  githubTokenExpiresAt?: number;
   machines: LocalMachineRecord[];
   retiredPorts: number[];
 };
@@ -110,6 +112,9 @@ export class StateStore {
         throw new Error(`${this.statePath} has an invalid apiPort`);
       }
       state.apiPort = obj.apiPort;
+    }
+    if (typeof obj.githubTokenExpiresAt === "number" && Number.isFinite(obj.githubTokenExpiresAt)) {
+      state.githubTokenExpiresAt = obj.githubTokenExpiresAt;
     }
     return state;
   }
