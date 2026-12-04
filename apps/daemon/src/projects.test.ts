@@ -33,11 +33,22 @@ function fakeT3Projects() {
   const clones: { remoteUrl: string; destinationPath: string; title: string; settle: (o: CloneOutcome) => void }[] = [];
   const projects = new Map<string, string>();
   const deleted: string[] = [];
-  const state = { startError: null as Error | null, nextId: 1 };
+  const state = {
+    startError: null as Error | null,
+    /** Adds the project and its folder before the start fails, as a start that timed out may. */
+    addBeforeError: false,
+    deleteError: null as Error | null,
+    nextId: 1,
+  };
   const t3: T3Projects = {
     async startClone(req) {
-      if (state.startError) throw state.startError;
+      if (state.startError && !state.addBeforeError) throw state.startError;
       const projectId = `proj-${state.nextId++}`;
+      if (state.startError) {
+        projects.set(req.destinationPath, projectId);
+        mkdirSync(join(req.destinationPath, ".git"), { recursive: true });
+        throw state.startError;
+      }
       projects.set(req.destinationPath, projectId);
       let settle!: (o: CloneOutcome) => void;
       const finished = new Promise<CloneOutcome>((resolve) => (settle = resolve));
@@ -48,6 +59,7 @@ function fakeT3Projects() {
       return projects.get(workspaceRoot) ?? null;
     },
     async deleteProject(projectId) {
+      if (state.deleteError) throw state.deleteError;
       deleted.push(projectId);
       for (const [root, id] of projects) if (id === projectId) projects.delete(root);
     },
@@ -64,7 +76,7 @@ function fakeT3Projects() {
 /** A daemon on a free port with only the project routes wired to real handlers. */
 async function daemon(overrides: Partial<ProjectsOptions> = {}) {
   const logs: string[] = [];
-  const home = tempDir();
+  const home = overrides.home ?? tempDir();
   const fake = fakeT3Projects();
   const holds = { taken: 0, released: 0, refuse: false };
   const projects = createProjects({
@@ -255,14 +267,99 @@ test("A failed clone reports T3's message, removes T3's project and the empty fo
   assert.equal(d.clones.length, 2);
 });
 
-test("A failed clone keeps a folder that isn't empty", async () => {
+test("A failed clone removes the folder with what it cloned, so the same add starts clean", async () => {
   const d = await daemon();
   const { cloneId } = await (await d.post("/projects", { repo: "octocat/Hello-World" })).json();
-  mkdirSync(join(d.projectsDir, "Hello-World"), { recursive: true });
+  gitRepo(join(d.projectsDir, "Hello-World"), "https://github.com/octocat/Hello-World");
   writeFileSync(join(d.projectsDir, "Hello-World", "partial"), "x");
   d.finish(0, { phase: "failed", error: "boom" });
   await d.settled(cloneId as string);
-  assert.equal(existsSync(join(d.projectsDir, "Hello-World", "partial")), true);
+  assert.equal(existsSync(join(d.projectsDir, "Hello-World")), false);
+  assert.equal(existsSync(record(d, "Hello-World")), false);
+  assert.equal((await d.post("/projects", { repo: "octocat/Hello-World" })).status, 202);
+});
+
+/** The clone record the daemon keeps on disk for a clone it hasn't seen finish. */
+function record(d: { home: string }, name: string): string {
+  return join(d.home, ".t3modal", "clones", name);
+}
+
+test("A running clone has a record on disk, and a finished one doesn't", async () => {
+  const d = await daemon();
+  const { cloneId } = await (await d.post("/projects", { repo: "octocat/Hello-World" })).json();
+  assert.equal(readFileSync(record(d, "Hello-World"), "utf8"), "https://github.com/octocat/Hello-World\n");
+  d.finish(0, { phase: "done" });
+  await d.settled(cloneId as string);
+  assert.equal(existsSync(record(d, "Hello-World")), false);
+  // The finished clone is a project now, so the same add finds it.
+  assert.equal((await d.post("/projects", { repo: "octocat/Hello-World" })).status, 200);
+});
+
+test("After a sandbox ended during a clone, the same add removes T3's project and the partial folder and clones again", async () => {
+  // What the wake finds: the record, T3's project and a partial clone whose origin is already set.
+  const home = tempDir();
+  const path = join(home, "projects", "Hello-World");
+  gitRepo(path, "https://github.com/octocat/Hello-World");
+  writeFileSync(join(path, "partial"), "x");
+  mkdirSync(join(home, ".t3modal", "clones"), { recursive: true });
+  writeFileSync(join(home, ".t3modal", "clones", "Hello-World"), "https://github.com/octocat/Hello-World\n");
+  const d = await daemon({ home });
+  d.projects.set(path, "proj-cut");
+  const res = await d.post("/projects", { repo: "octocat/Hello-World" });
+  assert.equal(res.status, 202);
+  assert.deepEqual(d.deleted, ["proj-cut"]);
+  assert.equal(existsSync(join(path, "partial")), false);
+  assert.equal(d.clones.length, 1);
+  assert.ok(d.logs.some((l) => l.includes("Hello-World") && l.includes("never finished")), d.logs.join("\n"));
+});
+
+test("An unfinished clone whose cleanup fails answers 502 and keeps its record, so the next add tries again", async () => {
+  const home = tempDir();
+  const path = join(home, "projects", "Hello-World");
+  gitRepo(path, "https://github.com/octocat/Hello-World");
+  mkdirSync(join(home, ".t3modal", "clones"), { recursive: true });
+  writeFileSync(join(home, ".t3modal", "clones", "Hello-World"), "https://github.com/octocat/Hello-World\n");
+  const d = await daemon({ home });
+  d.projects.set(path, "proj-cut");
+  d.state.deleteError = new Error("T3 POST /api/projects/mutate answered 503");
+  const res = await d.post("/projects", { repo: "octocat/Hello-World" });
+  assert.equal(res.status, 502);
+  assert.equal((await res.json()).error, "clone_failed");
+  assert.deepEqual([existsSync(path), existsSync(record(d, "Hello-World")), d.clones.length], [true, true, 0]);
+  d.state.deleteError = null;
+  assert.equal((await d.post("/projects", { repo: "octocat/Hello-World" })).status, 202);
+  assert.equal(existsSync(join(path, ".git")), false);
+});
+
+test("A failed clone whose project T3 can't remove keeps its record, and the next add removes it", async () => {
+  const d = await daemon();
+  const { cloneId } = await (await d.post("/projects", { repo: "octocat/Hello-World" })).json();
+  d.state.deleteError = new Error("the connection to T3 failed");
+  d.finish(0, { phase: "failed", error: "boom" });
+  await d.settled(cloneId as string);
+  assert.equal(existsSync(record(d, "Hello-World")), true);
+  d.state.deleteError = null;
+  assert.equal((await d.post("/projects", { repo: "octocat/Hello-World" })).status, 202);
+  assert.deepEqual(d.deleted, ["proj-1"]);
+});
+
+test("A start that fails after T3 added the project removes the project, the folder and the record", async () => {
+  const d = await daemon();
+  d.state.startError = new Error("T3 timed out starting the clone after 60 s");
+  d.state.addBeforeError = true;
+  assert.equal((await d.post("/projects", { repo: "octocat/Hello-World" })).status, 502);
+  assert.deepEqual(d.deleted, ["proj-1"]);
+  assert.deepEqual([existsSync(join(d.projectsDir, "Hello-World")), existsSync(record(d, "Hello-World"))], [false, false]);
+  assert.deepEqual([d.holds.taken, d.holds.released], [1, 1]);
+});
+
+test("A clone that can't be recorded answers 500 and starts nothing", async () => {
+  const d = await daemon();
+  writeFileSync(join(d.home, ".t3modal"), "not a folder");
+  const res = await d.post("/projects", { repo: "octocat/Hello-World" });
+  assert.equal(res.status, 500);
+  assert.equal((await res.json()).error, "clone_failed");
+  assert.deepEqual([d.clones.length, d.holds.taken, d.holds.released], [0, 1, 1]);
 });
 
 test("Adding a project holds the machine awake until the clone ends", async () => {

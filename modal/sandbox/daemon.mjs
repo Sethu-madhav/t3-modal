@@ -485,9 +485,10 @@ import {
   readFileSync as readFileSync3,
   realpathSync,
   renameSync as renameSync2,
-  rmdirSync,
   rmSync as rmSync2,
   statSync,
+  unlinkSync,
+  writeFileSync as writeFileSync3,
   writeSync
 } from "node:fs";
 import { join, normalize, relative } from "node:path";
@@ -846,8 +847,23 @@ var MAX_ENV_BYTES = 16 * 1024;
 var CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
 function createProjects(opts) {
   const projectsDir = join(opts.home, "projects");
+  const recordsDir = join(opts.home, ".t3modal", "clones");
   const clones = new Map;
   const running = new Map;
+  const recordPath = (name) => join(recordsDir, name);
+  async function cleanUpClone(name, path) {
+    try {
+      const projectId = await opts.t3.findProject(path);
+      if (projectId !== null)
+        await opts.t3.deleteProject(projectId);
+      rmSync2(path, { recursive: true, force: true });
+      unlinkSync(recordPath(name));
+      return true;
+    } catch (e) {
+      opts.log(`cleaning up the clone of ${name} failed, so the next add of it tries again: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    }
+  }
   async function add(req, res) {
     const body = await readJson(req);
     if (body === undefined)
@@ -860,6 +876,11 @@ function createProjects(opts) {
     const inFlight = running.get(path);
     if (inFlight)
       return send(res, 202, { cloneId: inFlight.cloneId, projectId: inFlight.projectId, path });
+    if (existsSync(recordPath(name))) {
+      opts.log(`clone of ${name} never finished, so its project and folder are removed before it starts again`);
+      if (!await cleanUpClone(name, path))
+        return send(res, 502, { error: "clone_failed", message: `cleaning up an unfinished clone of ${name} failed` });
+    }
     if (existsSync(path)) {
       const projectId = await originOf(path) === remoteUrl ? await opts.t3.findProject(path) : null;
       if (projectId === null)
@@ -882,11 +903,22 @@ function createProjects(opts) {
     let started;
     try {
       mkdirSync2(projectsDir, { recursive: true });
-      started = await opts.t3.startClone({ remoteUrl, destinationPath: path, title: name });
+      mkdirSync2(recordsDir, { recursive: true });
+      writeFileSync3(recordPath(name), `${remoteUrl}
+`);
     } catch (e) {
       release();
+      const message = `recording the clone of ${name} failed: ${e.code ?? String(e)}`;
+      opts.log(message);
+      return send(res, 500, { error: "clone_failed", message });
+    }
+    try {
+      started = await opts.t3.startClone({ remoteUrl, destinationPath: path, title: name });
+    } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       opts.log(`clone of ${name} failed to start: ${message}`);
+      await cleanUpClone(name, path);
+      release();
       return send(res, 502, { error: "clone_failed", message });
     }
     const clone = { cloneId: randomUUID(), projectId: started.projectId, path, state: "running", error: null };
@@ -902,13 +934,11 @@ function createProjects(opts) {
     started.finished.catch((e) => ({ phase: "failed", error: e instanceof Error ? e.message : String(e) })).then(async (outcome) => {
       if (outcome.phase === "done") {
         excludeEnv(path, opts.log);
+        rmSync2(recordPath(name), { force: true });
         opts.log(`cloned ${name}`);
       } else {
         opts.log(`clone of ${name} failed: ${outcome.error}`);
-        await opts.t3.deleteProject(clone.projectId).catch((e) => {
-          opts.log(`removing T3's project for ${name} failed: ${e instanceof Error ? e.message : String(e)}`);
-        });
-        removeIfEmpty(path);
+        await cleanUpClone(name, path);
       }
       clone.error = outcome.phase === "failed" ? outcome.error : null;
       clone.state = outcome.phase;
@@ -1010,11 +1040,6 @@ function excludeEnv(path, log) {
     log(`adding .env to ${exclude} failed: ${e.code ?? String(e)}`);
   }
 }
-function removeIfEmpty(path) {
-  try {
-    rmdirSync(path);
-  } catch {}
-}
 var SEGMENT = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$/;
 function parseRepo(repo) {
   if (typeof repo !== "string")
@@ -1044,7 +1069,7 @@ function parseRepo(repo) {
 
 // apps/daemon/src/provision.ts
 import { execFile as execFile2, spawn } from "node:child_process";
-import { chmodSync, existsSync as existsSync2, mkdirSync as mkdirSync3, readFileSync as readFileSync4, renameSync as renameSync3, rmSync as rmSync3, statSync as statSync2, writeFileSync as writeFileSync3 } from "node:fs";
+import { chmodSync, existsSync as existsSync2, mkdirSync as mkdirSync3, readFileSync as readFileSync4, renameSync as renameSync3, rmSync as rmSync3, statSync as statSync2, writeFileSync as writeFileSync4 } from "node:fs";
 import { dirname as dirname2, join as join2 } from "node:path";
 var TOKEN_TTL = "3650d";
 var INSTALL_TIMEOUT_MS = 10 * 60000;
@@ -1078,7 +1103,7 @@ function createProvisioner(opts) {
     mkdirSync3(dirname2(installerPath), { recursive: true });
     rmSync3(installerPath, { force: true });
     try {
-      writeFileSync3(installerPath, script, { mode: 384 });
+      writeFileSync4(installerPath, script, { mode: 384 });
       await runInstaller(version);
     } finally {
       rmSync3(installerPath, { force: true });
@@ -1246,7 +1271,7 @@ function writeAtomic(path, text, mode) {
   const tmp = `${path}.${process.pid}.tmp`;
   rmSync3(tmp, { force: true });
   try {
-    writeFileSync3(tmp, text, { mode });
+    writeFileSync4(tmp, text, { mode });
     renameSync3(tmp, path);
   } catch (e) {
     rmSync3(tmp, { force: true });
@@ -1255,7 +1280,7 @@ function writeAtomic(path, text, mode) {
 }
 
 // apps/daemon/src/restart.ts
-import { mkdirSync as mkdirSync4, readFileSync as readFileSync5, rmSync as rmSync4, writeFileSync as writeFileSync4 } from "node:fs";
+import { mkdirSync as mkdirSync4, readFileSync as readFileSync5, rmSync as rmSync4, writeFileSync as writeFileSync5 } from "node:fs";
 import { join as join3 } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 var KILL_AFTER_MS = 1e4;
@@ -1351,7 +1376,7 @@ function createRestarter(opts) {
       if (abortSignal?.aborted)
         throw new Error("stop aborted");
       mkdirSync4(opts.stateDir, { recursive: true });
-      writeFileSync4(holdPath, "");
+      writeFileSync5(holdPath, "");
       try {
         await stop(abortSignal);
       } catch (e) {
@@ -1370,7 +1395,7 @@ function createRestarter(opts) {
   }
   async function restartOnce() {
     mkdirSync4(opts.stateDir, { recursive: true });
-    writeFileSync4(holdPath, "");
+    writeFileSync5(holdPath, "");
     try {
       await stop();
     } finally {
@@ -1389,13 +1414,13 @@ function createRestarter(opts) {
 // apps/daemon/src/sleep.ts
 import { execFile as execFile3 } from "node:child_process";
 import { randomBytes as randomBytes3 } from "node:crypto";
-import { existsSync as existsSync4, mkdirSync as mkdirSync6, readFileSync as readFileSync6, renameSync as renameSync5, rmSync as rmSync6, writeFileSync as writeFileSync6 } from "node:fs";
+import { existsSync as existsSync4, mkdirSync as mkdirSync6, readFileSync as readFileSync6, renameSync as renameSync5, rmSync as rmSync6, writeFileSync as writeFileSync7 } from "node:fs";
 import { dirname as dirname3 } from "node:path";
 import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 
 // apps/daemon/src/backup.ts
-import { chmodSync as chmodSync2, existsSync as existsSync3, mkdirSync as mkdirSync5, readdirSync, renameSync as renameSync4, rmSync as rmSync5, writeFileSync as writeFileSync5 } from "node:fs";
+import { chmodSync as chmodSync2, existsSync as existsSync3, mkdirSync as mkdirSync5, readdirSync, renameSync as renameSync4, rmSync as rmSync5, writeFileSync as writeFileSync6 } from "node:fs";
 import { join as join4 } from "node:path";
 import { backup, DatabaseSync as DatabaseSync2 } from "node:sqlite";
 var DB_BACKUP_NAME = "statev2.backup.sqlite";
@@ -1425,14 +1450,14 @@ async function backupDatabase(opts) {
   try {
     mkdirSync5(opts.stateDir, { recursive: true });
     removeWithSidecars(backupTmp);
-    writeFileSync5(backupTmp, "", { mode: 384, flag: "wx" });
+    writeFileSync6(backupTmp, "", { mode: 384, flag: "wx" });
     chmodSync2(backupTmp, 384);
     await runBackup(sourceDb, backupTmp);
     chmodSync2(backupTmp, 384);
     renameSync4(backupTmp, backupPath);
     renamed = true;
     rmSync5(markerTmp, { force: true });
-    writeFileSync5(markerTmp, `${DB_BACKUP_NAME}
+    writeFileSync6(markerTmp, `${DB_BACKUP_NAME}
 `, { mode: 384 });
     renameSync4(markerTmp, markerPath);
     return "backed_up";
@@ -1585,7 +1610,7 @@ function createSleeper(opts) {
       mkdirSync6(dirname3(opts.sequencePath), { recursive: true });
       const tmp = `${opts.sequencePath}.${process.pid}.tmp`;
       rmSync6(tmp, { force: true });
-      writeFileSync6(tmp, `${next}
+      writeFileSync7(tmp, `${next}
 `, { mode: 384 });
       renameSync5(tmp, opts.sequencePath);
     } catch (e) {

@@ -17,9 +17,10 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
-  rmdirSync,
   rmSync,
   statSync,
+  unlinkSync,
+  writeFileSync,
   writeSync,
 } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -64,8 +65,32 @@ export type ProjectsHandler = (req: IncomingMessage, res: ServerResponse, path: 
 
 export function createProjects(opts: ProjectsOptions): ProjectsHandler {
   const projectsDir = join(opts.home, "projects");
+  /**
+   * A file per clone the daemon has started and not yet seen finish. It is on disk, so a clone the
+   * sandbox's end cut off still has one after the wake, and the next add of that repo cleans up.
+   */
+  const recordsDir = join(opts.home, ".t3modal", "clones");
   const clones = new Map<string, Clone>();
   const running = new Map<string, Clone>();
+  const recordPath = (name: string) => join(recordsDir, name);
+
+  /**
+   * Removes everything a clone that didn't finish left: T3's project at path, the folder and then
+   * the clone's record. Every part of the folder came from that clone, since a clone never starts
+   * into a folder that exists. A step that fails keeps the record, so the next add tries again.
+   */
+  async function cleanUpClone(name: string, path: string): Promise<boolean> {
+    try {
+      const projectId = await opts.t3.findProject(path);
+      if (projectId !== null) await opts.t3.deleteProject(projectId);
+      rmSync(path, { recursive: true, force: true });
+      unlinkSync(recordPath(name));
+      return true;
+    } catch (e) {
+      opts.log(`cleaning up the clone of ${name} failed, so the next add of it tries again: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    }
+  }
 
   async function add(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const body = await readJson(req);
@@ -76,6 +101,11 @@ export function createProjects(opts: ProjectsOptions): ProjectsHandler {
     const path = join(projectsDir, name);
     const inFlight = running.get(path);
     if (inFlight) return send(res, 202, { cloneId: inFlight.cloneId, projectId: inFlight.projectId, path });
+    if (existsSync(recordPath(name))) {
+      // A clone this daemon started never finished, as when a rollover ended the sandbox during it.
+      opts.log(`clone of ${name} never finished, so its project and folder are removed before it starts again`);
+      if (!(await cleanUpClone(name, path))) return send(res, 502, { error: "clone_failed", message: `cleaning up an unfinished clone of ${name} failed` });
+    }
     if (existsSync(path)) {
       // A rerun after a good clone, such as after a failed .env write, finds the project and goes on.
       const projectId = (await originOf(path)) === remoteUrl ? await opts.t3.findProject(path) : null;
@@ -95,11 +125,22 @@ export function createProjects(opts: ProjectsOptions): ProjectsHandler {
     let started;
     try {
       mkdirSync(projectsDir, { recursive: true });
-      started = await opts.t3.startClone({ remoteUrl, destinationPath: path, title: name });
+      mkdirSync(recordsDir, { recursive: true });
+      writeFileSync(recordPath(name), `${remoteUrl}\n`);
     } catch (e) {
       release();
+      const message = `recording the clone of ${name} failed: ${(e as NodeJS.ErrnoException).code ?? String(e)}`;
+      opts.log(message);
+      return send(res, 500, { error: "clone_failed", message });
+    }
+    try {
+      started = await opts.t3.startClone({ remoteUrl, destinationPath: path, title: name });
+    } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       opts.log(`clone of ${name} failed to start: ${message}`);
+      // T3 may have added the project before it failed, as on a start that timed out.
+      await cleanUpClone(name, path);
+      release();
       return send(res, 502, { error: "clone_failed", message });
     }
     const clone: Clone = { cloneId: randomUUID(), projectId: started.projectId, path, state: "running", error: null };
@@ -117,13 +158,11 @@ export function createProjects(opts: ProjectsOptions): ProjectsHandler {
       .then(async (outcome) => {
         if (outcome.phase === "done") {
           excludeEnv(path, opts.log);
+          rmSync(recordPath(name), { force: true });
           opts.log(`cloned ${name}`);
         } else {
           opts.log(`clone of ${name} failed: ${outcome.error}`);
-          await opts.t3.deleteProject(clone.projectId).catch((e: unknown) => {
-            opts.log(`removing T3's project for ${name} failed: ${e instanceof Error ? e.message : String(e)}`);
-          });
-          removeIfEmpty(path);
+          await cleanUpClone(name, path);
         }
         clone.error = outcome.phase === "failed" ? outcome.error : null;
         clone.state = outcome.phase;
@@ -232,15 +271,6 @@ function excludeEnv(path: string, log: (line: string) => void): void {
     appendFileSync(exclude, `${current === "" || current.endsWith("\n") ? "" : "\n"}.env\n`);
   } catch (e) {
     log(`adding .env to ${exclude} failed: ${(e as NodeJS.ErrnoException).code ?? String(e)}`);
-  }
-}
-
-/** Removes the folder a failed clone left, only when it is empty, so a rerun can clone again. */
-function removeIfEmpty(path: string): void {
-  try {
-    rmdirSync(path);
-  } catch {
-    // Not empty, or already gone.
   }
 }
 
