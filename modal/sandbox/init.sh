@@ -114,6 +114,13 @@ restore_db_backup() {
   if [ ! -e "$DB_BACKUP_MARKER" ] && [ ! -L "$DB_BACKUP_MARKER" ]; then
     return 0
   fi
+  # A controller takeover that couldn't remove the marker sets this. Its backup may be a
+  # checkpoint's, older than the live database, which survives the snapshot as after a power cut.
+  if [ "${T3MODAL_DB_BACKUP_STALE:-}" = 1 ]; then
+    echo "$(date -u +%FT%TZ) ignoring the database backup, which the controller marked stale" >>"$LOGS/supervisor.log"
+    rm -f "$DB_BACKUP_MARKER"
+    return 0
+  fi
   if [ -L "$DB_BACKUP_MARKER" ] || [ ! -f "$DB_BACKUP_MARKER" ]; then
     echo "$(date -u +%FT%TZ) ignoring invalid database backup marker" >>"$LOGS/supervisor.log"
     rm -f "$DB_BACKUP_MARKER"

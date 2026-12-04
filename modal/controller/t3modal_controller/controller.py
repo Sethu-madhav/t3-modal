@@ -283,14 +283,17 @@ class Controller:
     def machine_secret(self, machine_id: str) -> str:
         return machine_secret(self.hmac_key, machine_id)
 
-    def sandbox_env(self, machine_id: str, *, started_at: int) -> dict[str, str]:
-        return {
+    def sandbox_env(self, machine_id: str, *, started_at: int, db_backup_stale: bool = False) -> dict[str, str]:
+        env = {
             "T3MODAL_MACHINE_ID": machine_id,
             "T3MODAL_MACHINE_SECRET": self.machine_secret(machine_id),
             "T3MODAL_CONTROLLER_URL": self.controller_url,
             # The daemon's rollover counts from it, so a daemon restart can't make the machine look younger (§9.6).
             "T3MODAL_STARTED_AT": str(started_at),
         }
+        if db_backup_stale:
+            env["T3MODAL_DB_BACKUP_STALE"] = "1"  # init.sh keeps the live database (§9.6)
+        return env
 
     def begin_create(self, *, name: str, size: str, t3_version: str, force: bool = False) -> tuple[str, str]:
         """Records a new machine and an operation to start it. Raises InvalidName, UnknownSize,
@@ -668,8 +671,8 @@ class Controller:
 
     def _roll_over_if_due(self, machine_id: str, *, now_ms: int, start: Callable[[str], None]) -> None:
         """Asks the daemon of a sandbox 23 hours 45 minutes old to roll over, in case it missed its own
-        rollover. From 23 hours 50 minutes, a daemon that doesn't answer 200 can't save the machine,
-        so the controller sleeps it to disk itself and wakes it (§9.6)."""
+        rollover. From 23 hours 50 minutes, a machine still running can't count on its daemon, so the
+        controller sleeps it to disk itself and wakes it (§9.6)."""
         m = self.machine(machine_id)
         if m is None or m.sandbox_id is None or m.endpoints is None or not rollover_is_due(m, now_ms=now_ms):
             return
@@ -678,11 +681,12 @@ class Controller:
         except Exception as e:
             # The message may hold a connect URL, so only the type is logged.
             answer = f"unreachable, {type(e).__name__}"
-        if answer == "started":
-            return
         if now_ms - m.started_at < ROLLOVER_TAKEOVER_MS:
-            print(f"machine {machine_id}: the daemon's rollover answered {answer}", flush=True)
+            if answer != "started":
+                print(f"machine {machine_id}: the daemon's rollover answered {answer}", flush=True)
             return
+        # A machine still running this late may have a daemon that answers 200 but can't finish, as
+        # with a full disk. The sleep's lease keeps the takeover from racing a sleep already begun.
         # The snapshot has no database backup. SQLite's WAL survives it as it survives a power cut.
         print(f"machine {machine_id}: the controller rolls it over, since the daemon's rollover answered {answer}", flush=True)
         try:
@@ -696,6 +700,16 @@ class Controller:
         except Exception as e:
             self.fail(begun[0], f"{type(e).__name__}: {e}")
             raise
+
+    def _clear_db_backup(self, op_id: str, m: Machine) -> bool:
+        """Removes the sandbox's database backup marker, trying twice. False if it may still be there."""
+        for _ in range(2):
+            try:
+                self.cloud.clear_db_backup(m.sandbox_id)
+                return True
+            except Exception as e:
+                print(f"machine {m.id}: sleep {op_id}: removing the database backup marker raised {type(e).__name__}", flush=True)
+        return False
 
     def begin_sleep_op(
         self,
@@ -737,6 +751,7 @@ class Controller:
                     op_id=op_id,
                     sequence=sequence,
                     is_running=self._op_is_running,
+                    takeover=takeover,
                 ),
             )
         except BaseException:
@@ -844,14 +859,13 @@ class Controller:
             # An earlier run of this memory sleep already recorded the disk image.
             self._sleep_in_memory(op_id, m, start=start)
             return
+        backup_stale = False
         if op.get("takeover"):
-            # A checkpoint's older backup would replace the live database at the next fresh boot.
-            try:
-                self.cloud.clear_db_backup(m.sandbox_id)
-            except Exception as e:
-                print(f"machine {m.id}: sleep {op_id}: removing the database backup marker raised {type(e).__name__}", flush=True)
+            # A checkpoint's older backup would replace the live database at the next fresh boot. If
+            # the marker stays, the image says so, and a fresh boot from it ignores the backup.
+            backup_stale = not self._clear_db_backup(op_id, m)
         try:
-            image = Image(self.cloud.snapshot(m.sandbox_id), "sleep", self.clock_ms())
+            image = Image(self.cloud.snapshot(m.sandbox_id), "sleep", self.clock_ms(), db_backup_stale=backup_stale)
         except Exception as e:
             # Nothing was saved, so the sandbox keeps running (§6.6).
             self._fail_sleep(op_id, f"{type(e).__name__}: {e}")
@@ -1069,7 +1083,7 @@ class Controller:
                     t3_version=m.t3_version,
                     image_id=None if image is None else image.id,
                     args=sandbox_args(m, res),
-                    env=self.sandbox_env(m.id, started_at=started_at),
+                    env=self.sandbox_env(m.id, started_at=started_at, db_backup_stale=image is not None and image.db_backup_stale),
                     credentials=credentials,
                 )
 

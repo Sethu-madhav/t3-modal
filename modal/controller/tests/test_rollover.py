@@ -121,7 +121,7 @@ def test_the_timer_asks_no_rollover_of_a_machine_that_is_checkpointing_or_sleepi
     c = Controllers(tmp_path)
     checkpointing, _, _, _ = a_running_machine(c.client)
     sleeping, _, _, _ = a_running_machine(c.client)
-    c.now_ms = NOW_MS + TAKEOVER - MINUTE
+    c.now_ms = NOW_MS + TIMER
     held = c.held()
     assert held.client.post(f"/machines/{checkpointing}/checkpoint", headers=AUTH).status_code == 202
     secret, sandbox_id = c.controller.machine_secret(sleeping), c.machine(sleeping)["sandboxId"]
@@ -154,10 +154,10 @@ def test_a_daemon_that_answers_busy_before_23_hours_50_minutes_is_asked_again_a_
     machine_id, _, sandbox_id, _ = a_running_machine(c.client)
     c.cloud.rollover_result = "busy"
 
-    c.now_ms = NOW_MS + TAKEOVER - MINUTE
+    c.now_ms = NOW_MS + TIMER
     c.tick()
     c.cloud.rollover_result = "started"
-    c.now_ms += MINUTE
+    c.now_ms = NOW_MS + TAKEOVER - 1
     c.tick()
 
     assert len(c.cloud.rollovers) == 2
@@ -189,15 +189,37 @@ def test_from_23_hours_50_minutes_the_controller_takes_over_when_the_daemon_does
     assert "token=" not in out and ".example" not in out
 
 
-def test_the_controller_takes_no_rollover_over_after_the_daemon_answers_200(tmp_path):
+@pytest.mark.parametrize("answer", ["started", "joined"])
+def test_the_controller_takes_over_from_23_hours_50_minutes_even_when_the_daemon_answers_200(tmp_path, answer):
+    # A daemon that answers 200 but can't finish, as with a full disk, would leave Modal to end the sandbox.
     c = Controllers(tmp_path)
     machine_id, _, sandbox_id, _ = a_running_machine(c.client)
+    c.cloud.rollover_result = answer
 
-    c.now_ms = NOW_MS + TAKEOVER + 5 * MINUTE
+    c.now_ms = NOW_MS + TAKEOVER - MINUTE
+    c.tick()
+    assert c.cloud.snapshots == []
+
+    c.now_ms += MINUTE
     c.tick()
 
-    assert c.cloud.snapshots == []
-    assert c.machine(machine_id)["sandboxId"] == sandbox_id
+    assert c.cloud.snapshots == [sandbox_id]
+    assert c.machine(machine_id)["sandboxId"] == "sb-2"
+
+
+def test_the_timer_leaves_a_sandbox_alone_from_25_hours_since_modal_has_ended_it(tmp_path):
+    c = Controllers(tmp_path)
+    _, _, sandbox_id, _ = a_running_machine(c.client)
+    c.cloud.rollover_result = "failed"
+
+    c.now_ms = NOW_MS + 25 * HOUR - 1
+    c.cloud.snapshot_error = RuntimeError("sandbox not found")
+    c.tick()
+    assert [r[0] for r in c.cloud.rollovers] == [sandbox_id]
+
+    c.now_ms = NOW_MS + 25 * HOUR
+    c.tick()
+    assert len(c.cloud.rollovers) == 1
 
 
 def test_the_controller_takes_no_rollover_over_before_23_hours_50_minutes(tmp_path):
@@ -212,18 +234,47 @@ def test_the_controller_takes_no_rollover_over_before_23_hours_50_minutes(tmp_pa
     assert c.machine(machine_id)["sandboxId"] == sandbox_id
 
 
-def test_the_controller_takes_no_rollover_over_while_a_checkpoint_runs(tmp_path):
+@pytest.mark.parametrize("begun", [23 * HOUR - MINUTE, TIMER + MINUTE])
+def test_a_checkpoint_whose_worker_dies_doesnt_stop_the_takeover(tmp_path, begun):
     c = Controllers(tmp_path)
     machine_id, _, sandbox_id, _ = a_running_machine(c.client)
     c.cloud.rollover_result = "failed"
-    c.now_ms = NOW_MS + TAKEOVER - MINUTE
+    c.now_ms = NOW_MS + begun
     assert c.held().client.post(f"/machines/{machine_id}/checkpoint", headers=AUTH).status_code == 202
 
-    c.now_ms += MINUTE
+    c.now_ms = NOW_MS + TAKEOVER
     c.tick()
 
-    assert c.cloud.snapshots == []
-    assert c.machine(machine_id)["sandboxId"] == sandbox_id
+    assert c.cloud.snapshots == [sandbox_id]
+    m = c.machine(machine_id)
+    assert (m["power"], m["sandboxId"]) == ("running", "sb-2")
+
+
+def test_only_the_takeover_goes_ahead_over_a_running_checkpoint_from_23_hours_50_minutes(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id, secret, sandbox_id, _ = a_running_machine(c.client)
+    c.now_ms = NOW_MS + TIMER + MINUTE
+    assert c.held().client.post(f"/machines/{machine_id}/checkpoint", headers=AUTH).status_code == 202
+
+    c.now_ms = NOW_MS + TAKEOVER
+    r = sleep(c.client, machine_id, secret, sandbox_id, now_ms=c.now_ms)
+
+    assert (r.status_code, r.json()["error"]) == (409, "busy")
+    assert c.machine(machine_id)["power"] == "running"
+
+
+def test_the_timer_checkpoints_no_machine_from_23_hours(tmp_path):
+    c = Controllers(tmp_path)
+    before, _, before_sandbox, _ = a_running_machine(c.client)
+    c.now_ms = NOW_MS + 23 * HOUR - 1
+    c.tick()
+    assert c.cloud.snapshots == [before_sandbox]
+
+    d = Controllers(tmp_path / "other")
+    a_running_machine(d.client)
+    d.now_ms = NOW_MS + 23 * HOUR
+    d.tick()
+    assert d.cloud.snapshots == []
 
 
 def test_a_takeover_whose_snapshot_fails_leaves_the_sandbox_running_and_tries_again_a_minute_later(tmp_path):
@@ -294,7 +345,7 @@ def test_a_mark_whose_worker_died_doesnt_hold_off_the_rollover(tmp_path, mark):
     assert [r[0] for r in c.cloud.rollovers] == [sandbox_id]
 
 
-def test_a_machine_deleted_during_the_rollover_call_gets_no_takeover(tmp_path):
+def test_a_machine_deleted_during_the_rollover_call_gets_no_takeover(tmp_path, capsys):
     c = Controllers(tmp_path)
     machine_id, _, _, _ = a_running_machine(c.client)
 
@@ -304,9 +355,10 @@ def test_a_machine_deleted_during_the_rollover_call_gets_no_takeover(tmp_path):
 
     c.cloud.rollover = rollover
     c.now_ms = NOW_MS + TAKEOVER
-    c.controller._roll_over_if_due(machine_id, now_ms=c.now_ms, start=c.controller.perform)
+    c.tick()
 
     assert c.cloud.snapshots == []
+    assert "Traceback" not in capsys.readouterr().err
     assert c.client.get(f"/machines/{machine_id}", headers=AUTH).status_code == 404
 
 
@@ -319,25 +371,54 @@ def test_a_takeover_whose_worker_fails_to_start_returns_the_machine_to_running(t
     def start(op_id):
         raise RuntimeError("spawn failed")
 
-    with pytest.raises(RuntimeError):
-        c.controller._roll_over_if_due(machine_id, now_ms=c.now_ms, start=start)
+    c.controller.tick(start=start)
 
     m = c.machine(machine_id)
     assert (m["power"], m["sandboxId"]) == ("running", sandbox_id)
 
 
-def test_a_takeover_goes_on_when_removing_the_backup_marker_fails(tmp_path, capsys):
+def test_a_takeover_retries_a_failed_marker_removal_once(tmp_path):
     c = Controllers(tmp_path)
     machine_id, _, sandbox_id, _ = a_running_machine(c.client)
     c.cloud.rollover_result = "failed"
-    c.cloud.clear_backup_error = RuntimeError("exec failed at https://x.example")
+    c.cloud.clear_backup_errors = [RuntimeError("exec failed")]
+
+    c.now_ms = NOW_MS + TAKEOVER
+    c.tick()
+
+    assert c.cloud.cleared_backups == [sandbox_id, sandbox_id]
+    assert c.store.get(machine_id).images[0].db_backup_stale is False
+    assert "T3MODAL_DB_BACKUP_STALE" not in c.cloud.created[-1]["env"]
+
+
+def test_a_takeover_whose_marker_stays_marks_its_image_so_the_next_boot_ignores_the_backup(tmp_path, capsys):
+    c = Controllers(tmp_path)
+    machine_id, _, sandbox_id, _ = a_running_machine(c.client)
+    c.cloud.rollover_result = "failed"
+    c.cloud.clear_backup_errors = [RuntimeError("exec failed at https://x.example")] * 2
 
     c.now_ms = NOW_MS + TAKEOVER
     c.tick()
 
     assert c.cloud.snapshots == [sandbox_id]
-    assert c.machine(machine_id)["sandboxId"] == "sb-2"
+    m = c.store.get(machine_id)
+    assert (m.sandbox_id, m.images[0].kind, m.images[0].db_backup_stale) == ("sb-2", "sleep", True)
+    assert c.cloud.created[-1]["env"]["T3MODAL_DB_BACKUP_STALE"] == "1"
     out = capsys.readouterr().out
     assert f"machine {machine_id}: sleep " in out
     assert "removing the database backup marker raised RuntimeError" in out
     assert ".example" not in out
+
+    # The next sleep's image has a backup it can trust, so the boot after it restores as usual.
+    sleep(c.client, machine_id, c.controller.machine_secret(machine_id), "sb-2", now_ms=c.now_ms)
+    c.client.post(f"/machines/{machine_id}/wake", headers=AUTH, json={})
+    assert "T3MODAL_DB_BACKUP_STALE" not in c.cloud.created[-1]["env"]
+
+
+def test_an_image_keeps_its_stale_backup_flag_in_the_state_file():
+    from t3modal_controller.machines import Image
+
+    stale = Image("im-1", "sleep", 5, db_backup_stale=True)
+    assert Image.from_json(stale.to_json()) == stale
+    assert Image.from_json({"id": "im-2", "kind": "sleep", "takenAt": 5}).db_backup_stale is False
+    assert "dbBackupStale" not in Image("im-2", "sleep", 5).to_json()

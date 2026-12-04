@@ -419,7 +419,7 @@ def test_supervise_writes_pid_files_atomically_through_a_temp_file_and_rename():
     assert "LOG_MAX_BYTES=1048576" in src
 
 
-def run_restore_db_backup(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+def run_restore_db_backup(tmp_path: Path, env: dict[str, str] | None = None) -> tuple[Path, Path, Path, Path]:
     """Runs init.sh's restore_db_backup against temporary home, state, db, and logs paths with a
     stand-in chown that records its calls without needing root."""
     src = INIT_SH.read_text()
@@ -445,7 +445,7 @@ def run_restore_db_backup(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
         f"{restore_fn}\n"
         f"restore_db_backup\n"
     )
-    subprocess.run([DASH, "-c", script], env={"PATH": f"{bin_dir}:/usr/bin:/bin"}, check=True)
+    subprocess.run([DASH, "-c", script], env={"PATH": f"{bin_dir}:/usr/bin:/bin", **(env or {})}, check=True)
     return state, db, logs, tmp_path / "chown.calls"
 
 
@@ -510,6 +510,36 @@ def test_restore_db_backup_replaces_database_removes_sidecars_and_passes_integri
         assert con.execute("SELECT v FROM items").fetchall() == [("clean-backup",)]
     finally:
         con.close()
+
+
+@pytest.mark.parametrize("flag", ["1", "0", ""])
+def test_restore_db_backup_keeps_the_live_database_when_the_controller_marked_the_backup_stale(tmp_path, flag):
+    # A controller takeover that couldn't remove the marker took its snapshot anyway (§9.6). The
+    # backup may be a checkpoint's, up to 2 hours older than the live database.
+    home = tmp_path / "home"
+    state = home / ".t3modal"
+    db = home / ".t3" / "userdata" / "statev2.sqlite"
+    state.mkdir(parents=True)
+    make_sqlite(db, "live", wal=True)
+    make_sqlite(state / "statev2.backup.sqlite", "old-backup")
+    marker = state / "db-backup.marker"
+    marker.write_text("statev2.backup.sqlite\n")
+
+    _, _, logs, _ = run_restore_db_backup(tmp_path, {"T3MODAL_DB_BACKUP_STALE": flag})
+
+    assert not marker.exists()
+    con = sqlite3.connect(db)
+    try:
+        got = con.execute("SELECT v FROM items").fetchall()
+    finally:
+        con.close()
+    [line] = (logs / "supervisor.log").read_text().splitlines()
+    if flag == "1":
+        assert got == [("live",)]
+        assert line.endswith(" ignoring the database backup, which the controller marked stale")
+    else:
+        assert got == [("old-backup",)]
+        assert line.endswith(" restored database from statev2.backup.sqlite")
 
 
 def test_restore_db_backup_runs_before_supervise_t3_in_init_sh():

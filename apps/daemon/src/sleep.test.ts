@@ -1226,9 +1226,23 @@ test("an agent starting during a rollover's drain cancels it", async () => {
 
 const FORCED = 23 * HOUR + 40 * 60_000;
 
-test("at 23 hours 40 minutes an idle sleep's drain under way becomes a forced rollover with wakeAfter", async () => {
+test("at 23 hours 40 minutes a person's sleep under way keeps its wakeAfter and nothing cancels it", async () => {
   const s = await setup({ startedAt: T0 - FORCED + 3_000, timers: { drainTimeoutMs: 60_000 } });
   assert.deepEqual(s.sleeper.drain({}), { ok: true });
+
+  await s.advance(5_000);
+  s.tr.t3.threads = [runningThread("t1")];
+  await s.advance(5_000);
+
+  assert.equal(s.sleeper.status().phase, "draining");
+  assert.equal(s.sleeper.status().drain?.sequence, 1);
+  assert.equal(s.sleeper.status().drain?.wakeAfter, false);
+});
+
+test("at 23 hours 40 minutes a rollover's drain under way becomes a forced rollover with wakeAfter", async () => {
+  const s = await setup({ startedAt: T0 - FORCED + 10 * 60_000, timers: { drainTimeoutMs: 60 * 60_000 } });
+  await s.advance(10 * 60_000 - 5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
   assert.equal(s.sleeper.status().drain?.wakeAfter, false);
 
   await s.advance(5_000);

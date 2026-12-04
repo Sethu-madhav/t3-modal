@@ -16,9 +16,13 @@ WAKE_AFTER_GAP_MS = 10 * 60_000  # a sleep with wakeAfter wakes a machine at mos
 MEMORY_CHAIN_MS = 6 * 24 * 3600_000  # Modal keeps a chain's memory snapshots 7 days from its first, so stop at 6 (§4.4)
 CHECKPOINT_AFTER_MS = 2 * 3600_000  # a machine running this long since its last snapshot gets a checkpoint (§9.7)
 CHECKPOINT_RETRY_MS = 15 * 60_000  # the timer tries a failed checkpoint again this long after it began (§9.7)
+ROLLOVER_SOFT_MS = 23 * 60 * 60_000  # from this age the daemon sleeps an idle machine, and checkpoints stop (§9.6)
 ROLLOVER_FORCED_MS = (23 * 60 + 40) * 60_000  # the daemon rolls a sandbox this old over even if an agent works (§9.6)
 ROLLOVER_CALL_MS = (23 * 60 + 45) * 60_000  # the timer asks the daemon of a sandbox this old to roll over (§9.6)
 ROLLOVER_TAKEOVER_MS = (23 * 60 + 50) * 60_000  # from this age the controller rolls over a sandbox its daemon won't (§9.6)
+# Modal has ended a sandbox this old, so there is nothing left to save. startedAt comes before the
+# sandbox started, so this leaves an hour for the boot.
+ROLLOVER_GIVE_UP_MS = 25 * 60 * 60_000
 DEAD_MARK_MS = 20 * 60_000  # a stopping or checkpointing mark this old means its worker died (§6.2)
 
 Power = Literal["starting", "running", "stopping", "stopped"]  # stopping while a sleep's snapshot runs
@@ -77,13 +81,19 @@ class Image:
     id: str
     kind: Literal["sleep", "checkpoint"]
     taken_at: int
+    # A takeover's image whose database backup marker couldn't be removed. The backup may be a
+    # checkpoint's, older than the live database, so a fresh boot from it ignores the backup (§9.6).
+    db_backup_stale: bool = False
 
     def to_json(self) -> dict[str, Any]:
-        return {"id": self.id, "kind": self.kind, "takenAt": self.taken_at}
+        doc: dict[str, Any] = {"id": self.id, "kind": self.kind, "takenAt": self.taken_at}
+        if self.db_backup_stale:
+            doc["dbBackupStale"] = True
+        return doc
 
     @classmethod
     def from_json(cls, doc: dict[str, Any]) -> "Image":
-        return cls(id=doc["id"], kind=doc["kind"], taken_at=doc["takenAt"])
+        return cls(id=doc["id"], kind=doc["kind"], taken_at=doc["takenAt"], db_backup_stale=doc.get("dbBackupStale") is True)
 
 
 @dataclass(frozen=True)
@@ -316,10 +326,15 @@ def stopping(
     op_id: str | None = None,
     sequence: int | None = None,
     is_running: Callable[[str], bool] | None = None,
+    takeover: bool = False,
 ) -> Machine:
     """A sleep has begun. Only the machine's current sandbox can ask for one. A retry for the same
-    sandbox and non-null sequence while the sleep operation is still running joins that operation."""
+    sandbox and non-null sequence while the sleep operation is still running joins that operation.
+    A takeover, which begins only from 23 hours 50 minutes, goes ahead over a checkpoint's mark,
+    since Modal ends the sandbox at 24 hours whatever the checkpoint does (§9.6)."""
     m = without_dead_marks(m, now_ms=now_ms)
+    if takeover:
+        m = replace(m, checkpointing_since=None)
     if (
         sequence is not None
         and m.power == "stopping"
@@ -482,17 +497,22 @@ def rollover_at(m: Machine) -> int | None:
 
 def rollover_is_due(m: Machine, *, now_ms: int) -> bool:
     """Whether the timer asks the machine's daemon to roll over: its sandbox runs, is 23 hours 45
-    minutes old, and no sleep or checkpoint is under way (§9.6). The caller drops dead marks first."""
-    return m.power == "running" and m.checkpointing_since is None and now_ms - m.started_at >= ROLLOVER_CALL_MS
+    minutes old, and no sleep is under way. A checkpoint holds it off only until the takeover at 23
+    hours 50 minutes (§9.6). From 25 hours Modal has ended the sandbox, so the timer leaves it to the
+    reconcile. The caller drops dead marks first."""
+    age = now_ms - m.started_at
+    if m.power != "running" or not ROLLOVER_CALL_MS <= age < ROLLOVER_GIVE_UP_MS:
+        return False
+    return m.checkpointing_since is None or age >= ROLLOVER_TAKEOVER_MS
 
 
 def checkpoint_is_due(m: Machine, *, now_ms: int) -> bool:
     """Whether the machine has run for more than 2 hours since its sandbox started or its newest image
     was taken (§9.7). An idle machine sleeps within about an hour, so this long awake counts as busy.
-    A machine due a rollover gets none, since the rollover saves the disk."""
+    From 23 hours a machine gets none, so no checkpoint can hold off its rollover (§9.6)."""
     if m.power != "running" or m.checkpointing_since is not None:
         return False
-    if now_ms - m.started_at >= ROLLOVER_CALL_MS:
+    if now_ms - m.started_at >= ROLLOVER_SOFT_MS:
         return False
     if m.checkpoint_tried_at is not None and now_ms - m.checkpoint_tried_at < CHECKPOINT_RETRY_MS:
         return False

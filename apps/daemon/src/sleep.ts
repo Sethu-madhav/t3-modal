@@ -535,8 +535,14 @@ export function createSleeper(opts: SleepOptions) {
     const defaultMode: SleepMode = cfg.memorySleep ? "memory" : "disk";
     const age = opts.clock() - opts.idle.startedAt();
     if (age >= ROLLOVER_FORCED_MS && maintenanceDepth === 0 && !checkpointHeld()) {
-      if (phase === "draining" && drainKind !== "forced") {
+      if (phase === "draining" && drainKind === "rollover") {
         forceDrain();
+        return;
+      }
+      if (phase === "draining" && drainKind === "sleep" && activeDrain !== null) {
+        // A person's sleep keeps its wakeAfter. It ends the sandbox anyway, so nothing may cancel it.
+        drainKind = "forced";
+        opts.log(`keeping sleep sequence ${activeDrain.sequence} going even if the machine gets busy, since the sandbox is near its limit`);
         return;
       }
       if (phase === "active" || phase === "standby") {

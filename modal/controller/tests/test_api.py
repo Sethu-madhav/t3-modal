@@ -102,7 +102,7 @@ class FakeCloud:
         self.rollover_result = "started"  # "busy" for a 409, "too_old" for a 404, "failed" for another answer
         self.rollover_error: Exception | None = None  # raised as when the daemon can't be reached
         self.cleared_backups: list[str] = []  # each sandbox whose database backup marker was removed
-        self.clear_backup_error: Exception | None = None  # raised when removing the backup marker fails
+        self.clear_backup_errors: list[Exception] = []  # raised in turn by the next removals of the backup marker
 
     def restore(self, snapshot_id: str, *, args: dict) -> str:
         """As Modal's _experimental_from_snapshot under the machine's name, which keeps the same size."""
@@ -136,8 +136,8 @@ class FakeCloud:
     def clear_db_backup(self, sandbox_id: str) -> None:
         """Removes the database backup marker from the running sandbox's disk."""
         self.cleared_backups.append(sandbox_id)
-        if self.clear_backup_error:
-            raise self.clear_backup_error
+        if self.clear_backup_errors:
+            raise self.clear_backup_errors.pop(0)
 
     def backup_done(self, sandbox_id: str, daemon: Endpoint, machine_secret: str) -> None:
         """As the daemon's POST /backup/done, which ends the hold a backup took."""
