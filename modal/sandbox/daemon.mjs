@@ -1,7 +1,7 @@
 // apps/daemon/src/main.ts
-import { readFileSync as readFileSync6 } from "node:fs";
+import { readFileSync as readFileSync7 } from "node:fs";
 import { availableParallelism, homedir } from "node:os";
-import { join as join4 } from "node:path";
+import { join as join5 } from "node:path";
 
 // apps/daemon/src/heartbeat.ts
 import { randomBytes } from "node:crypto";
@@ -469,239 +469,54 @@ function createIdle(opts) {
   return { tick, status, activity, keepAwake, schedule, restored, idleMs, activitySeq, resetIdle: hold, startedAt: () => startedAt, personIdleMs };
 }
 
-// apps/daemon/src/provision.ts
-import { execFile, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync as readFileSync2, renameSync, rmSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
-import { dirname, join } from "node:path";
-var TOKEN_TTL = "3650d";
-var INSTALL_TIMEOUT_MS = 10 * 60000;
-var MAX_INSTALLER_BYTES = 1024 * 1024;
-function createProvisioner(opts) {
-  const settingsPath = join(opts.home, ".t3", "userdata", "settings.json");
-  const configPath = join(opts.home, ".t3modal", "config.json");
-  const daemonPath = join(opts.home, ".t3modal", "daemon.mjs");
-  const installerPath = join(opts.home, ".t3modal", "t3-install.sh");
-  const restartPendingPath = join(opts.home, ".t3modal", "t3-restart-pending");
-  const writeConfig = (config) => writeAtomic(configPath, JSON.stringify(config, null, 2) + `
-`, 384);
-  const baseEnv = () => ({ HOME: opts.home, PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" });
-  function t3(args) {
-    return new Promise((resolve, reject) => {
-      execFile(opts.t3Bin, args, { env: baseEnv(), timeout: 60000 }, (error, stdout) => {
-        if (error)
-          reject(new Error(`t3 ${args.slice(0, 3).join(" ")} failed: ${error.code ?? error.signal}`));
-        else
-          resolve(stdout);
-      });
-    });
-  }
-  async function installT3(version) {
-    const got = await fetch(opts.installUrl, { signal: AbortSignal.timeout(60000) });
-    if (!got.ok)
-      throw new Error(`downloading install.sh failed: HTTP ${got.status}`);
-    const script = await readBounded(got, MAX_INSTALLER_BYTES);
-    if (script.length === 0)
-      throw new Error("downloading install.sh returned an empty script");
-    mkdirSync(dirname(installerPath), { recursive: true });
-    rmSync(installerPath, { force: true });
-    try {
-      writeFileSync2(installerPath, script, { mode: 384 });
-      await runInstaller(version);
-    } finally {
-      rmSync(installerPath, { force: true });
-    }
-  }
-  function runInstaller(version) {
-    return new Promise((resolve, reject) => {
-      const child = spawn("sh", [installerPath], {
-        env: { ...baseEnv(), T3CODE_VERSION: version },
-        cwd: opts.home,
-        stdio: "ignore",
-        detached: true
-      });
-      let timedOut = false;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          child.kill("SIGKILL");
-        }
-      }, opts.installTimeoutMs ?? INSTALL_TIMEOUT_MS);
-      child.once("error", (error) => {
-        clearTimeout(timer);
-        reject(new Error(`installing T3 ${version} failed: ${error.code ?? error.message}`));
-      });
-      child.once("close", (code, signal) => {
-        clearTimeout(timer);
-        if (timedOut)
-          reject(new Error(`installing T3 ${version} timed out`));
-        else if (code === 0)
-          resolve();
-        else
-          reject(new Error(`installing T3 ${version} failed: ${code ?? signal}`));
-      });
-    });
-  }
-  async function mint(scopes, label) {
-    const scopeArgs = scopes.flatMap((s) => ["--scope", s]);
-    const token = (await t3(["auth", "session", "issue", ...scopeArgs, "--ttl", TOKEN_TTL, "--label", label, "--token-only"])).trim();
-    if (!/^\S+$/.test(token))
-      throw new Error(`t3 auth session issue printed no token`);
-    return token;
-  }
-  async function provision(req) {
-    const installed = await installedT3Version();
-    if (installed !== req.t3Version) {
-      opts.log(`installing T3 ${req.t3Version} over ${installed}`);
-      await installT3(req.t3Version);
-      const now = await installedT3Version();
-      if (now !== req.t3Version)
-        throw new Error(`t3 --version reports ${now} after installing ${req.t3Version}`);
-      writeAtomic(restartPendingPath, "", 384);
-    }
-    if (existsSync(restartPendingPath)) {
-      await opts.restartT3();
-      rmSync(restartPendingPath, { force: true });
-    }
-    const settings = readJsonFile(settingsPath);
-    if (settings.linkedEnvironmentsEnabled !== true) {
-      settings.linkedEnvironmentsEnabled = true;
-      writeAtomic(settingsPath, JSON.stringify(settings, null, 2) + `
-`, 384);
-    }
-    const config = readJsonFile(configPath);
-    if (typeof config.t3Token !== "string" || config.t3Token === "") {
-      config.t3Token = await mint(["orchestration:read"], "t3modal-daemon");
-      writeConfig(config);
-    } else if ((statSync(configPath).mode & 511) !== 384) {
-      chmodSync(configPath, 384);
-    }
-    const bundle = readFileSync2(join(opts.sourceDir, "daemon.mjs"));
-    const restartDaemon = !opts.runningBundle.equals(bundle);
-    if (!readOrNull(daemonPath)?.equals(bundle))
-      writeAtomic(daemonPath, bundle, 420);
-    const environmentId = readFileSync2(join(opts.home, ".t3", "userdata", "environment-id"), "utf8").trim();
-    if (environmentId === "")
-      throw new Error("environment-id is empty");
-    const answer = { environmentId };
-    if (req.mintUpstream)
-      answer.upstreamToken = await mint([], "t3modal-proxy");
-    if (restartDaemon)
-      return { answer, restartDaemon };
-    const revision = readFileSync2(join(opts.sourceDir, "revision"), "utf8").trim();
-    if (revision === "")
-      throw new Error("revision is empty");
-    const done = { t3Version: req.t3Version, revision };
-    const latest = readJsonFile(configPath);
-    const prev = latest.provisioned;
-    if (prev?.t3Version !== done.t3Version || prev?.revision !== done.revision) {
-      latest.provisioned = done;
-      writeConfig(latest);
-    }
-    return { answer, restartDaemon };
-  }
-  async function installedT3Version() {
-    const version = /[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?/.exec(await t3(["--version"]))?.[0];
-    if (version === undefined)
-      throw new Error("t3 --version printed no version");
-    return version;
-  }
-  function provisioned() {
-    try {
-      const p = readJsonFile(configPath).provisioned ?? null;
-      return p !== null && typeof p.t3Version === "string" && p.t3Version !== "" && typeof p.revision === "string" && p.revision !== "" ? { t3Version: p.t3Version, revision: p.revision } : null;
-    } catch {
-      return null;
-    }
-  }
-  return { provision, provisioned };
-}
-function readJsonFile(path) {
-  let text;
-  try {
-    text = readFileSync2(path, "utf8");
-  } catch (e) {
-    if (e.code === "ENOENT")
-      return {};
-    throw e;
-  }
-  let value;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    value = undefined;
-  }
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    throw new Error(`${path} is not a JSON object`);
-  return value;
-}
-function readOrNull(path) {
-  try {
-    return readFileSync2(path);
-  } catch (e) {
-    if (e.code === "ENOENT")
-      return null;
-    throw e;
-  }
-}
-async function readBounded(res, maxBytes) {
-  if (!res.body)
-    return Buffer.alloc(0);
-  const reader = res.body.getReader();
-  const chunks = [];
-  let total = 0;
-  try {
-    for (;; ) {
-      const { done, value } = await reader.read();
-      if (done)
-        break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel();
-        throw new Error(`downloading install.sh failed: response over ${maxBytes} bytes`);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks);
-}
-function writeAtomic(path, text, mode) {
+// apps/daemon/src/projects.ts
+import { execFile } from "node:child_process";
+import { randomBytes as randomBytes2, randomUUID } from "node:crypto";
+import {
+  appendFileSync,
+  closeSync,
+  constants,
+  existsSync,
+  fchmodSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync as mkdirSync2,
+  openSync,
+  readFileSync as readFileSync3,
+  realpathSync,
+  renameSync as renameSync2,
+  rmdirSync,
+  rmSync as rmSync2,
+  statSync,
+  writeSync
+} from "node:fs";
+import { join, normalize, relative } from "node:path";
+
+// apps/daemon/src/server.ts
+import { createHash as createHash2, timingSafeEqual } from "node:crypto";
+import { createServer } from "node:http";
+
+// apps/daemon/src/restored.ts
+import { mkdirSync, readFileSync as readFileSync2, renameSync, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { dirname } from "node:path";
+var SANDBOX_ID = /^sb-[0-9A-Za-z]{1,61}$/;
+function saveRestored(path, state) {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
   rmSync(tmp, { force: true });
   try {
-    writeFileSync2(tmp, text, { mode });
+    writeFileSync2(tmp, JSON.stringify(state) + `
+`, { mode: 384 });
     renameSync(tmp, path);
   } catch (e) {
     rmSync(tmp, { force: true });
     throw e;
   }
 }
-
-// apps/daemon/src/restored.ts
-import { mkdirSync as mkdirSync2, readFileSync as readFileSync3, renameSync as renameSync2, rmSync as rmSync2, writeFileSync as writeFileSync3 } from "node:fs";
-import { dirname as dirname2 } from "node:path";
-var SANDBOX_ID = /^sb-[0-9A-Za-z]{1,61}$/;
-function saveRestored(path, state) {
-  mkdirSync2(dirname2(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  rmSync2(tmp, { force: true });
-  try {
-    writeFileSync3(tmp, JSON.stringify(state) + `
-`, { mode: 384 });
-    renameSync2(tmp, path);
-  } catch (e) {
-    rmSync2(tmp, { force: true });
-    throw e;
-  }
-}
 function loadRestored(path, bootId) {
   let text;
   try {
-    text = readFileSync3(path, "utf8");
+    text = readFileSync2(path, "utf8");
   } catch {
     return null;
   }
@@ -729,141 +544,7 @@ function sandboxStart(input) {
   return Number.isFinite(input.uptimeMs) ? input.now - input.uptimeMs : input.now;
 }
 
-// apps/daemon/src/restart.ts
-import { mkdirSync as mkdirSync3, readFileSync as readFileSync4, rmSync as rmSync3, writeFileSync as writeFileSync4 } from "node:fs";
-import { join as join2 } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
-var KILL_AFTER_MS = 1e4;
-var START_TIMEOUT_MS = 65000;
-var MAX_PID = 2147483647;
-function createRestarter(opts) {
-  const pidPath = join2(opts.stateDir, "t3.pid");
-  const holdPath = join2(opts.stateDir, "t3.hold");
-  const kill = opts.kill ?? ((pid, sig) => process.kill(pid, sig));
-  let restarting = Promise.resolve();
-  function readPid() {
-    let text;
-    try {
-      text = readFileSync4(pidPath, "utf8");
-    } catch (e) {
-      if (e.code === "ENOENT")
-        return null;
-      throw e;
-    }
-    if (!/^[1-9][0-9]*\n?$/.test(text))
-      return "unknown";
-    const n = Number(text.trim());
-    return Number.isSafeInteger(n) && n > 1 && n <= MAX_PID && n !== process.pid ? n : "unknown";
-  }
-  function signal(pid, sig) {
-    try {
-      kill(pid, sig);
-      return true;
-    } catch (e) {
-      const code = e.code;
-      if (code === "ESRCH")
-        return true;
-      if (code === "EPERM")
-        return false;
-      throw e;
-    }
-  }
-  async function stop(abortSignal) {
-    const termAt = new Map;
-    const killed = new Set;
-    let lastNew = performance.now();
-    let goneSince = null;
-    for (;; ) {
-      const now = performance.now();
-      const pid = readPid();
-      if (pid === null) {
-        goneSince ??= now;
-        if (now - goneSince >= opts.settleMs)
-          return;
-      } else {
-        goneSince = null;
-        if (typeof pid === "number" && !termAt.has(pid)) {
-          if (signal(pid, "SIGTERM")) {
-            termAt.set(pid, now);
-            lastNew = now;
-          }
-        } else if (typeof pid === "number" && !killed.has(pid) && now - termAt.get(pid) >= opts.killAfterMs) {
-          if (signal(pid, "SIGKILL")) {
-            killed.add(pid);
-            opts.log(`T3 (pid ${pid}) ignored SIGTERM for ${opts.killAfterMs / 1000} s, sending SIGKILL`);
-          }
-        }
-        if (now - lastNew >= opts.killAfterMs + opts.giveUpMs)
-          throw new Error(`T3 did not stop within ${(opts.killAfterMs + opts.giveUpMs) / 1000} s`);
-      }
-      try {
-        await sleep(opts.pollMs, undefined, abortSignal ? { signal: abortSignal } : undefined);
-      } catch (e) {
-        if (abortSignal?.aborted)
-          throw new Error("stop aborted");
-        throw e;
-      }
-    }
-  }
-  async function started() {
-    const begun = performance.now();
-    for (;; ) {
-      const pid = readPid();
-      if (typeof pid === "number")
-        return pid;
-      if (performance.now() - begun >= opts.startTimeoutMs)
-        throw new Error(`T3 didn't start again within ${opts.startTimeoutMs / 1000} s`);
-      await sleep(opts.pollMs);
-    }
-  }
-  function enqueue(fn) {
-    const run = restarting.then(fn);
-    restarting = run.catch(() => {});
-    return run;
-  }
-  function stopAndHold(abortSignal) {
-    return enqueue(async () => {
-      if (abortSignal?.aborted)
-        throw new Error("stop aborted");
-      mkdirSync3(opts.stateDir, { recursive: true });
-      writeFileSync4(holdPath, "");
-      try {
-        await stop(abortSignal);
-      } catch (e) {
-        rmSync3(holdPath, { force: true });
-        throw e;
-      }
-    });
-  }
-  function releaseAndStart() {
-    return enqueue(async () => {
-      rmSync3(holdPath, { force: true });
-      const pid = await started();
-      opts.log(`restarted T3, now pid ${pid}`);
-      return pid;
-    });
-  }
-  async function restartOnce() {
-    mkdirSync3(opts.stateDir, { recursive: true });
-    writeFileSync4(holdPath, "");
-    try {
-      await stop();
-    } finally {
-      rmSync3(holdPath, { force: true });
-    }
-    const pid = await started();
-    opts.log(`restarted T3, now pid ${pid}`);
-    return pid;
-  }
-  function restart() {
-    return enqueue(restartOnce);
-  }
-  return { restart, stopAndHold, releaseAndStart };
-}
-
 // apps/daemon/src/server.ts
-import { createHash as createHash2, timingSafeEqual } from "node:crypto";
-import { createServer } from "node:http";
 var MAX_FAILURES = 20;
 var FAILURE_WINDOW_MS = 60000;
 var LOCKOUT_MS = 5 * 60000;
@@ -974,6 +655,8 @@ function createDaemon(opts) {
     }
     if (req.method === "POST" && path === "/backup/done")
       return send(res, 200, { released: sleeper.checkpointDone() });
+    if (opts.projects && (path === "/projects" || path.startsWith("/projects/")))
+      return opts.projects(req, res, path);
     return send(res, 404, { error: "not_found" });
   });
 }
@@ -1157,26 +840,572 @@ function send(res, status, body, headers = {}) {
   res.end(JSON.stringify(body));
 }
 
+// apps/daemon/src/projects.ts
+var HOLD_CAP_MS = 30 * 60000;
+var MAX_ENV_BYTES = 16 * 1024;
+var CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+function createProjects(opts) {
+  const projectsDir = join(opts.home, "projects");
+  const clones = new Map;
+  const running = new Map;
+  async function add(req, res) {
+    const body = await readJson(req);
+    if (body === undefined)
+      return send(res, 400, { error: "bad_request" }, { connection: "close" });
+    const repo = parseRepo(typeof body === "object" && body !== null ? body.repo : undefined);
+    if (repo === null)
+      return send(res, 400, { error: "invalid_repo" });
+    const { remoteUrl, name } = repo;
+    const path = join(projectsDir, name);
+    const inFlight = running.get(path);
+    if (inFlight)
+      return send(res, 202, { cloneId: inFlight.cloneId, projectId: inFlight.projectId, path });
+    if (existsSync(path)) {
+      const projectId = await originOf(path) === remoteUrl ? await opts.t3.findProject(path) : null;
+      if (projectId === null)
+        return send(res, 409, { error: "project_exists", message: `${path} already exists` });
+      return send(res, 200, { existing: true, projectId, path });
+    }
+    const untilRollover = opts.untilForcedRollover();
+    if (untilRollover <= 0)
+      return send(res, 409, { error: "busy", message: "the machine is about to roll over" });
+    const capMs = Math.min(opts.holdCapMs ?? HOLD_CAP_MS, untilRollover);
+    const hold = opts.beginMaintenance();
+    if (hold === null)
+      return send(res, 409, { error: "busy" });
+    let held = true;
+    const release = () => {
+      if (held)
+        hold();
+      held = false;
+    };
+    let started;
+    try {
+      mkdirSync2(projectsDir, { recursive: true });
+      started = await opts.t3.startClone({ remoteUrl, destinationPath: path, title: name });
+    } catch (e) {
+      release();
+      const message = e instanceof Error ? e.message : String(e);
+      opts.log(`clone of ${name} failed to start: ${message}`);
+      return send(res, 502, { error: "clone_failed", message });
+    }
+    const clone = { cloneId: randomUUID(), projectId: started.projectId, path, state: "running", error: null };
+    clones.set(clone.cloneId, clone);
+    running.set(path, clone);
+    opts.log(`cloning ${name}`);
+    const cap = setTimeout(() => {
+      const why = capMs === untilRollover ? "at the forced rollover" : `after ${capMs / 60000} min`;
+      opts.log(`clone of ${name} still running ${why}, so it no longer holds off sleep`);
+      release();
+    }, capMs);
+    cap.unref();
+    started.finished.catch((e) => ({ phase: "failed", error: e instanceof Error ? e.message : String(e) })).then(async (outcome) => {
+      if (outcome.phase === "done") {
+        excludeEnv(path, opts.log);
+        opts.log(`cloned ${name}`);
+      } else {
+        opts.log(`clone of ${name} failed: ${outcome.error}`);
+        await opts.t3.deleteProject(clone.projectId).catch((e) => {
+          opts.log(`removing T3's project for ${name} failed: ${e instanceof Error ? e.message : String(e)}`);
+        });
+        removeIfEmpty(path);
+      }
+      clone.error = outcome.phase === "failed" ? outcome.error : null;
+      clone.state = outcome.phase;
+    }).finally(() => {
+      clearTimeout(cap);
+      running.delete(path);
+      release();
+    });
+    send(res, 202, { cloneId: clone.cloneId, projectId: clone.projectId, path });
+  }
+  async function writeEnv(req, res) {
+    const body = await readJson(req);
+    if (body === undefined)
+      return send(res, 400, { error: "bad_request" }, { connection: "close" });
+    const { projectPath, contents } = typeof body === "object" && body !== null ? body : {};
+    const folder = projectFolder(projectsDir, projectPath);
+    if (folder === null)
+      return send(res, 400, { error: "invalid_project_path" });
+    if (typeof contents !== "string" || Buffer.byteLength(contents) > MAX_ENV_BYTES || CONTROL.test(contents)) {
+      return send(res, 400, { error: "invalid_env", message: `contents must be text of at most ${MAX_ENV_BYTES} bytes, with no control characters but tab, LF and CR` });
+    }
+    const target = join(folder, ".env");
+    const existing = lstatSync(target, { throwIfNoEntry: false });
+    if (existing && !existing.isFile())
+      return send(res, 409, { error: "env_not_a_file", message: `${target} is not a regular file` });
+    const name = relative(projectsDir, folder);
+    const temp = join(folder, `.env.t3modal-${randomBytes2(6).toString("hex")}`);
+    try {
+      const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 384);
+      try {
+        writeSync(fd, contents);
+        fchmodSync(fd, 384);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync2(temp, target);
+    } catch (e) {
+      rmSync2(temp, { force: true });
+      const message = `writing .env for ${name} failed: ${e.code ?? "error"}`;
+      opts.log(message);
+      return send(res, 500, { error: "env_write_failed", message });
+    }
+    const bytes = Buffer.byteLength(contents);
+    opts.log(`wrote .env for ${name} (${bytes} bytes)`);
+    send(res, 200, { path: target, bytes });
+  }
+  return (req, res, path) => {
+    if (req.method === "POST" && path === "/projects")
+      return void add(req, res);
+    if (req.method === "POST" && path === "/projects/env")
+      return void writeEnv(req, res);
+    const cloneMatch = /^\/projects\/clones\/([^/]+)$/.exec(path);
+    if (req.method === "GET" && cloneMatch) {
+      const clone = clones.get(cloneMatch[1]);
+      if (!clone)
+        return send(res, 404, { error: "unknown_clone" });
+      return send(res, 200, { ...clone });
+    }
+    send(res, 404, { error: "not_found" });
+  };
+}
+function projectFolder(projectsDir, projectPath) {
+  if (typeof projectPath !== "string" || normalize(projectPath) !== projectPath)
+    return null;
+  if (projectPath.endsWith("/") || !projectPath.startsWith(`${projectsDir}/`))
+    return null;
+  try {
+    const expected = join(realpathSync(projectsDir), relative(projectsDir, projectPath));
+    if (realpathSync(projectPath) !== expected || !statSync(expected).isDirectory())
+      return null;
+  } catch {
+    return null;
+  }
+  return projectPath;
+}
+function originOf(dir) {
+  return new Promise((resolve) => {
+    execFile("git", ["-C", dir, "config", "--get", "remote.origin.url"], { env: { HOME: process.env.HOME ?? "/", PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" }, timeout: 1e4 }, (error, stdout) => {
+      if (error || !lstatSync(join(dir, ".git"), { throwIfNoEntry: false }))
+        return resolve(null);
+      resolve(stdout.trim().replace(/\/$/, "").replace(/\.git$/, ""));
+    });
+  });
+}
+function excludeEnv(path, log) {
+  const exclude = join(path, ".git", "info", "exclude");
+  try {
+    const current = existsSync(exclude) ? readFileSync3(exclude, "utf8") : "";
+    if (current.split(`
+`).includes(".env"))
+      return;
+    mkdirSync2(join(path, ".git", "info"), { recursive: true });
+    appendFileSync(exclude, `${current === "" || current.endsWith(`
+`) ? "" : `
+`}.env
+`);
+  } catch (e) {
+    log(`adding .env to ${exclude} failed: ${e.code ?? String(e)}`);
+  }
+}
+function removeIfEmpty(path) {
+  try {
+    rmdirSync(path);
+  } catch {}
+}
+var SEGMENT = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$/;
+function parseRepo(repo) {
+  if (typeof repo !== "string")
+    return null;
+  if (!repo.includes(":")) {
+    const parts = repo.split("/");
+    if (parts.length !== 2 || !parts.every((p) => SEGMENT.test(p)))
+      return null;
+    const name = parts[1].replace(/\.git$/, "");
+    return { remoteUrl: `https://github.com/${parts[0]}/${name}`, name };
+  }
+  let url;
+  try {
+    url = new URL(repo);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "")
+    return null;
+  const parts = url.pathname.replace(/\/$/, "").split("/").slice(1);
+  if (parts.length < 2 || !parts.every((p) => SEGMENT.test(p)))
+    return null;
+  const last = parts.at(-1).replace(/\.git$/, "");
+  parts[parts.length - 1] = last;
+  return { remoteUrl: `https://${url.host}/${parts.join("/")}`, name: last };
+}
+
+// apps/daemon/src/provision.ts
+import { execFile as execFile2, spawn } from "node:child_process";
+import { chmodSync, existsSync as existsSync2, mkdirSync as mkdirSync3, readFileSync as readFileSync4, renameSync as renameSync3, rmSync as rmSync3, statSync as statSync2, writeFileSync as writeFileSync3 } from "node:fs";
+import { dirname as dirname2, join as join2 } from "node:path";
+var TOKEN_TTL = "3650d";
+var INSTALL_TIMEOUT_MS = 10 * 60000;
+var MAX_INSTALLER_BYTES = 1024 * 1024;
+function createProvisioner(opts) {
+  const settingsPath = join2(opts.home, ".t3", "userdata", "settings.json");
+  const configPath = join2(opts.home, ".t3modal", "config.json");
+  const daemonPath = join2(opts.home, ".t3modal", "daemon.mjs");
+  const installerPath = join2(opts.home, ".t3modal", "t3-install.sh");
+  const restartPendingPath = join2(opts.home, ".t3modal", "t3-restart-pending");
+  const writeConfig = (config) => writeAtomic(configPath, JSON.stringify(config, null, 2) + `
+`, 384);
+  const baseEnv = () => ({ HOME: opts.home, PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" });
+  function t3(args) {
+    return new Promise((resolve, reject) => {
+      execFile2(opts.t3Bin, args, { env: baseEnv(), timeout: 60000 }, (error, stdout) => {
+        if (error)
+          reject(new Error(`t3 ${args.slice(0, 3).join(" ")} failed: ${error.code ?? error.signal}`));
+        else
+          resolve(stdout);
+      });
+    });
+  }
+  async function installT3(version) {
+    const got = await fetch(opts.installUrl, { signal: AbortSignal.timeout(60000) });
+    if (!got.ok)
+      throw new Error(`downloading install.sh failed: HTTP ${got.status}`);
+    const script = await readBounded(got, MAX_INSTALLER_BYTES);
+    if (script.length === 0)
+      throw new Error("downloading install.sh returned an empty script");
+    mkdirSync3(dirname2(installerPath), { recursive: true });
+    rmSync3(installerPath, { force: true });
+    try {
+      writeFileSync3(installerPath, script, { mode: 384 });
+      await runInstaller(version);
+    } finally {
+      rmSync3(installerPath, { force: true });
+    }
+  }
+  function runInstaller(version) {
+    return new Promise((resolve, reject) => {
+      const child = spawn("sh", [installerPath], {
+        env: { ...baseEnv(), T3CODE_VERSION: version },
+        cwd: opts.home,
+        stdio: "ignore",
+        detached: true
+      });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      }, opts.installTimeoutMs ?? INSTALL_TIMEOUT_MS);
+      child.once("error", (error) => {
+        clearTimeout(timer);
+        reject(new Error(`installing T3 ${version} failed: ${error.code ?? error.message}`));
+      });
+      child.once("close", (code, signal) => {
+        clearTimeout(timer);
+        if (timedOut)
+          reject(new Error(`installing T3 ${version} timed out`));
+        else if (code === 0)
+          resolve();
+        else
+          reject(new Error(`installing T3 ${version} failed: ${code ?? signal}`));
+      });
+    });
+  }
+  async function mint(scopes, label) {
+    const scopeArgs = scopes.flatMap((s) => ["--scope", s]);
+    const token = (await t3(["auth", "session", "issue", ...scopeArgs, "--ttl", TOKEN_TTL, "--label", label, "--token-only"])).trim();
+    if (!/^\S+$/.test(token))
+      throw new Error(`t3 auth session issue printed no token`);
+    return token;
+  }
+  async function provision(req) {
+    const installed = await installedT3Version();
+    if (installed !== req.t3Version) {
+      opts.log(`installing T3 ${req.t3Version} over ${installed}`);
+      await installT3(req.t3Version);
+      const now = await installedT3Version();
+      if (now !== req.t3Version)
+        throw new Error(`t3 --version reports ${now} after installing ${req.t3Version}`);
+      writeAtomic(restartPendingPath, "", 384);
+    }
+    if (existsSync2(restartPendingPath)) {
+      await opts.restartT3();
+      rmSync3(restartPendingPath, { force: true });
+    }
+    const settings = readJsonFile(settingsPath);
+    if (settings.linkedEnvironmentsEnabled !== true) {
+      settings.linkedEnvironmentsEnabled = true;
+      writeAtomic(settingsPath, JSON.stringify(settings, null, 2) + `
+`, 384);
+    }
+    const config = readJsonFile(configPath);
+    if (typeof config.t3Token !== "string" || config.t3Token === "") {
+      config.t3Token = await mint(["orchestration:read"], "t3modal-daemon");
+      writeConfig(config);
+    } else if ((statSync2(configPath).mode & 511) !== 384) {
+      chmodSync(configPath, 384);
+    }
+    const bundle = readFileSync4(join2(opts.sourceDir, "daemon.mjs"));
+    const restartDaemon = !opts.runningBundle.equals(bundle);
+    if (!readOrNull(daemonPath)?.equals(bundle))
+      writeAtomic(daemonPath, bundle, 420);
+    const environmentId = readFileSync4(join2(opts.home, ".t3", "userdata", "environment-id"), "utf8").trim();
+    if (environmentId === "")
+      throw new Error("environment-id is empty");
+    const answer = { environmentId };
+    if (req.mintUpstream)
+      answer.upstreamToken = await mint([], "t3modal-proxy");
+    if (restartDaemon)
+      return { answer, restartDaemon };
+    const revision = readFileSync4(join2(opts.sourceDir, "revision"), "utf8").trim();
+    if (revision === "")
+      throw new Error("revision is empty");
+    const done = { t3Version: req.t3Version, revision };
+    const latest = readJsonFile(configPath);
+    const prev = latest.provisioned;
+    if (prev?.t3Version !== done.t3Version || prev?.revision !== done.revision) {
+      latest.provisioned = done;
+      writeConfig(latest);
+    }
+    return { answer, restartDaemon };
+  }
+  async function installedT3Version() {
+    const version = /[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?/.exec(await t3(["--version"]))?.[0];
+    if (version === undefined)
+      throw new Error("t3 --version printed no version");
+    return version;
+  }
+  function provisioned() {
+    try {
+      const p = readJsonFile(configPath).provisioned ?? null;
+      return p !== null && typeof p.t3Version === "string" && p.t3Version !== "" && typeof p.revision === "string" && p.revision !== "" ? { t3Version: p.t3Version, revision: p.revision } : null;
+    } catch {
+      return null;
+    }
+  }
+  return { provision, provisioned };
+}
+function readJsonFile(path) {
+  let text;
+  try {
+    text = readFileSync4(path, "utf8");
+  } catch (e) {
+    if (e.code === "ENOENT")
+      return {};
+    throw e;
+  }
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    value = undefined;
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    throw new Error(`${path} is not a JSON object`);
+  return value;
+}
+function readOrNull(path) {
+  try {
+    return readFileSync4(path);
+  } catch (e) {
+    if (e.code === "ENOENT")
+      return null;
+    throw e;
+  }
+}
+async function readBounded(res, maxBytes) {
+  if (!res.body)
+    return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;; ) {
+      const { done, value } = await reader.read();
+      if (done)
+        break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error(`downloading install.sh failed: response over ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks);
+}
+function writeAtomic(path, text, mode) {
+  mkdirSync3(dirname2(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.tmp`;
+  rmSync3(tmp, { force: true });
+  try {
+    writeFileSync3(tmp, text, { mode });
+    renameSync3(tmp, path);
+  } catch (e) {
+    rmSync3(tmp, { force: true });
+    throw e;
+  }
+}
+
+// apps/daemon/src/restart.ts
+import { mkdirSync as mkdirSync4, readFileSync as readFileSync5, rmSync as rmSync4, writeFileSync as writeFileSync4 } from "node:fs";
+import { join as join3 } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+var KILL_AFTER_MS = 1e4;
+var START_TIMEOUT_MS = 65000;
+var MAX_PID = 2147483647;
+function createRestarter(opts) {
+  const pidPath = join3(opts.stateDir, "t3.pid");
+  const holdPath = join3(opts.stateDir, "t3.hold");
+  const kill = opts.kill ?? ((pid, sig) => process.kill(pid, sig));
+  let restarting = Promise.resolve();
+  function readPid() {
+    let text;
+    try {
+      text = readFileSync5(pidPath, "utf8");
+    } catch (e) {
+      if (e.code === "ENOENT")
+        return null;
+      throw e;
+    }
+    if (!/^[1-9][0-9]*\n?$/.test(text))
+      return "unknown";
+    const n = Number(text.trim());
+    return Number.isSafeInteger(n) && n > 1 && n <= MAX_PID && n !== process.pid ? n : "unknown";
+  }
+  function signal(pid, sig) {
+    try {
+      kill(pid, sig);
+      return true;
+    } catch (e) {
+      const code = e.code;
+      if (code === "ESRCH")
+        return true;
+      if (code === "EPERM")
+        return false;
+      throw e;
+    }
+  }
+  async function stop(abortSignal) {
+    const termAt = new Map;
+    const killed = new Set;
+    let lastNew = performance.now();
+    let goneSince = null;
+    for (;; ) {
+      const now = performance.now();
+      const pid = readPid();
+      if (pid === null) {
+        goneSince ??= now;
+        if (now - goneSince >= opts.settleMs)
+          return;
+      } else {
+        goneSince = null;
+        if (typeof pid === "number" && !termAt.has(pid)) {
+          if (signal(pid, "SIGTERM")) {
+            termAt.set(pid, now);
+            lastNew = now;
+          }
+        } else if (typeof pid === "number" && !killed.has(pid) && now - termAt.get(pid) >= opts.killAfterMs) {
+          if (signal(pid, "SIGKILL")) {
+            killed.add(pid);
+            opts.log(`T3 (pid ${pid}) ignored SIGTERM for ${opts.killAfterMs / 1000} s, sending SIGKILL`);
+          }
+        }
+        if (now - lastNew >= opts.killAfterMs + opts.giveUpMs)
+          throw new Error(`T3 did not stop within ${(opts.killAfterMs + opts.giveUpMs) / 1000} s`);
+      }
+      try {
+        await sleep(opts.pollMs, undefined, abortSignal ? { signal: abortSignal } : undefined);
+      } catch (e) {
+        if (abortSignal?.aborted)
+          throw new Error("stop aborted");
+        throw e;
+      }
+    }
+  }
+  async function started() {
+    const begun = performance.now();
+    for (;; ) {
+      const pid = readPid();
+      if (typeof pid === "number")
+        return pid;
+      if (performance.now() - begun >= opts.startTimeoutMs)
+        throw new Error(`T3 didn't start again within ${opts.startTimeoutMs / 1000} s`);
+      await sleep(opts.pollMs);
+    }
+  }
+  function enqueue(fn) {
+    const run = restarting.then(fn);
+    restarting = run.catch(() => {});
+    return run;
+  }
+  function stopAndHold(abortSignal) {
+    return enqueue(async () => {
+      if (abortSignal?.aborted)
+        throw new Error("stop aborted");
+      mkdirSync4(opts.stateDir, { recursive: true });
+      writeFileSync4(holdPath, "");
+      try {
+        await stop(abortSignal);
+      } catch (e) {
+        rmSync4(holdPath, { force: true });
+        throw e;
+      }
+    });
+  }
+  function releaseAndStart() {
+    return enqueue(async () => {
+      rmSync4(holdPath, { force: true });
+      const pid = await started();
+      opts.log(`restarted T3, now pid ${pid}`);
+      return pid;
+    });
+  }
+  async function restartOnce() {
+    mkdirSync4(opts.stateDir, { recursive: true });
+    writeFileSync4(holdPath, "");
+    try {
+      await stop();
+    } finally {
+      rmSync4(holdPath, { force: true });
+    }
+    const pid = await started();
+    opts.log(`restarted T3, now pid ${pid}`);
+    return pid;
+  }
+  function restart() {
+    return enqueue(restartOnce);
+  }
+  return { restart, stopAndHold, releaseAndStart };
+}
+
 // apps/daemon/src/sleep.ts
-import { execFile as execFile2 } from "node:child_process";
-import { randomBytes as randomBytes2 } from "node:crypto";
-import { existsSync as existsSync3, mkdirSync as mkdirSync5, readFileSync as readFileSync5, renameSync as renameSync4, rmSync as rmSync5, writeFileSync as writeFileSync6 } from "node:fs";
+import { execFile as execFile3 } from "node:child_process";
+import { randomBytes as randomBytes3 } from "node:crypto";
+import { existsSync as existsSync4, mkdirSync as mkdirSync6, readFileSync as readFileSync6, renameSync as renameSync5, rmSync as rmSync6, writeFileSync as writeFileSync6 } from "node:fs";
 import { dirname as dirname3 } from "node:path";
 import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 
 // apps/daemon/src/backup.ts
-import { chmodSync as chmodSync2, existsSync as existsSync2, mkdirSync as mkdirSync4, readdirSync, renameSync as renameSync3, rmSync as rmSync4, writeFileSync as writeFileSync5 } from "node:fs";
-import { join as join3 } from "node:path";
+import { chmodSync as chmodSync2, existsSync as existsSync3, mkdirSync as mkdirSync5, readdirSync, renameSync as renameSync4, rmSync as rmSync5, writeFileSync as writeFileSync5 } from "node:fs";
+import { join as join4 } from "node:path";
 import { backup, DatabaseSync as DatabaseSync2 } from "node:sqlite";
 var DB_BACKUP_NAME = "statev2.backup.sqlite";
 var DB_BACKUP_MARKER_NAME = "db-backup.marker";
 var DEFAULT_BACKUP_TIMEOUT_MS = 5000;
 var TEMP_SUFFIX = /\.tmp(-journal|-wal|-shm)?$/;
 async function backupDatabase(opts) {
-  const backupPath = join3(opts.stateDir, DB_BACKUP_NAME);
-  const markerPath = join3(opts.stateDir, DB_BACKUP_MARKER_NAME);
-  rmSync4(markerPath, { force: true });
+  const backupPath = join4(opts.stateDir, DB_BACKUP_NAME);
+  const markerPath = join4(opts.stateDir, DB_BACKUP_MARKER_NAME);
+  rmSync5(markerPath, { force: true });
   let sourceDb;
   try {
     sourceDb = new DatabaseSync2(opts.dbPath, {
@@ -1184,35 +1413,35 @@ async function backupDatabase(opts) {
       timeout: opts.timeoutMs ?? DEFAULT_BACKUP_TIMEOUT_MS
     });
   } catch (e) {
-    if (existsSync2(opts.dbPath))
+    if (existsSync3(opts.dbPath))
       throw e;
     clearDatabaseBackup(opts.stateDir);
     return "missing";
   }
-  const backupTmp = join3(opts.stateDir, `${DB_BACKUP_NAME}.${process.pid}.tmp`);
-  const markerTmp = join3(opts.stateDir, `${DB_BACKUP_MARKER_NAME}.${process.pid}.tmp`);
+  const backupTmp = join4(opts.stateDir, `${DB_BACKUP_NAME}.${process.pid}.tmp`);
+  const markerTmp = join4(opts.stateDir, `${DB_BACKUP_MARKER_NAME}.${process.pid}.tmp`);
   const runBackup = opts.backupFn ?? ((db, destPath) => backup(db, destPath));
   let renamed = false;
   try {
-    mkdirSync4(opts.stateDir, { recursive: true });
+    mkdirSync5(opts.stateDir, { recursive: true });
     removeWithSidecars(backupTmp);
     writeFileSync5(backupTmp, "", { mode: 384, flag: "wx" });
     chmodSync2(backupTmp, 384);
     await runBackup(sourceDb, backupTmp);
     chmodSync2(backupTmp, 384);
-    renameSync3(backupTmp, backupPath);
+    renameSync4(backupTmp, backupPath);
     renamed = true;
-    rmSync4(markerTmp, { force: true });
+    rmSync5(markerTmp, { force: true });
     writeFileSync5(markerTmp, `${DB_BACKUP_NAME}
 `, { mode: 384 });
-    renameSync3(markerTmp, markerPath);
+    renameSync4(markerTmp, markerPath);
     return "backed_up";
   } catch (e) {
     bestEffort(() => removeWithSidecars(backupTmp));
     if (renamed)
       bestEffort(() => removeWithSidecars(backupPath));
-    bestEffort(() => rmSync4(markerTmp, { force: true }));
-    bestEffort(() => rmSync4(markerPath, { force: true }));
+    bestEffort(() => rmSync5(markerTmp, { force: true }));
+    bestEffort(() => rmSync5(markerPath, { force: true }));
     throw e;
   } finally {
     sourceDb.close();
@@ -1220,7 +1449,7 @@ async function backupDatabase(opts) {
 }
 function removeWithSidecars(path) {
   for (const suffix of ["", "-journal", "-wal", "-shm"])
-    rmSync4(`${path}${suffix}`, { force: true });
+    rmSync5(`${path}${suffix}`, { force: true });
 }
 function bestEffort(fn) {
   try {
@@ -1228,8 +1457,8 @@ function bestEffort(fn) {
   } catch {}
 }
 function clearDatabaseBackup(stateDir) {
-  rmSync4(join3(stateDir, DB_BACKUP_MARKER_NAME), { force: true });
-  rmSync4(join3(stateDir, DB_BACKUP_NAME), { force: true });
+  rmSync5(join4(stateDir, DB_BACKUP_MARKER_NAME), { force: true });
+  rmSync5(join4(stateDir, DB_BACKUP_NAME), { force: true });
   let entries;
   try {
     entries = readdirSync(stateDir);
@@ -1240,7 +1469,7 @@ function clearDatabaseBackup(stateDir) {
   const markerPrefix = `${DB_BACKUP_MARKER_NAME}.`;
   for (const name of entries) {
     if (TEMP_SUFFIX.test(name) && (name.startsWith(backupPrefix) || name.startsWith(markerPrefix))) {
-      rmSync4(join3(stateDir, name), { force: true });
+      rmSync5(join4(stateDir, name), { force: true });
     }
   }
 }
@@ -1259,7 +1488,7 @@ var ROLLOVER_FORCED_MS = (23 * 60 + 40) * 60000;
 var DEFAULT_POST_RETRY_DELAYS_MS = [2000, 4000];
 function defaultSync() {
   return new Promise((resolve, reject) => {
-    execFile2("sync", [], { timeout: 60000 }, (error) => {
+    execFile3("sync", [], { timeout: 60000 }, (error) => {
       if (error)
         reject(error);
       else
@@ -1268,7 +1497,7 @@ function defaultSync() {
   });
 }
 function defaultWalCheckpoint(dbPath, log) {
-  if (!existsSync3(dbPath))
+  if (!existsSync4(dbPath))
     return;
   const db = new DatabaseSync3(dbPath, { timeout: 5000 });
   try {
@@ -1321,7 +1550,7 @@ function createSleeper(opts) {
     let drainTimeoutMs = opts.timers?.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
     let memorySleep = opts.memorySleep ?? true;
     try {
-      const parsed = JSON.parse(readFileSync5(opts.configPath, "utf8"));
+      const parsed = JSON.parse(readFileSync6(opts.configPath, "utf8"));
       if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
         const cfg = parsed;
         if (typeof cfg.idleBeforeStandbySecs === "number" && Number.isFinite(cfg.idleBeforeStandbySecs) && cfg.idleBeforeStandbySecs > 0) {
@@ -1343,7 +1572,7 @@ function createSleeper(opts) {
   function nextSequence() {
     let stored = 0;
     try {
-      const text = readFileSync5(opts.sequencePath, "utf8").trim();
+      const text = readFileSync6(opts.sequencePath, "utf8").trim();
       if (/^[1-9][0-9]*$/.test(text)) {
         const parsed = Number(text);
         if (Number.isSafeInteger(parsed))
@@ -1353,12 +1582,12 @@ function createSleeper(opts) {
     const next = Math.max(stored, lastSequence) + 1;
     lastSequence = next;
     try {
-      mkdirSync5(dirname3(opts.sequencePath), { recursive: true });
+      mkdirSync6(dirname3(opts.sequencePath), { recursive: true });
       const tmp = `${opts.sequencePath}.${process.pid}.tmp`;
-      rmSync5(tmp, { force: true });
+      rmSync6(tmp, { force: true });
       writeFileSync6(tmp, `${next}
 `, { mode: 384 });
-      renameSync4(tmp, opts.sequencePath);
+      renameSync5(tmp, opts.sequencePath);
     } catch (e) {
       opts.log(`sleep sequence not saved: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -1378,7 +1607,7 @@ function createSleeper(opts) {
   async function signedFetch(method, path, payload, signal) {
     const body = payload === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(payload));
     const timestamp = Math.floor(opts.clock() / 1000);
-    const nonce = randomBytes2(16).toString("hex");
+    const nonce = randomBytes3(16).toString("hex");
     const headers = {
       "x-t3modal-machine": opts.machineId,
       "x-t3modal-timestamp": String(timestamp),
@@ -1843,6 +2072,189 @@ function createSleeper(opts) {
   return { tick, drain, rollover, sleepAck, notifyUse, beginMaintenance, checkpointBackup, checkpointDone, restored, status, close };
 }
 
+// apps/daemon/src/t3projects.ts
+import { execFile as execFile4 } from "node:child_process";
+import { randomUUID as randomUUID2 } from "node:crypto";
+var START_TIMEOUT_MS2 = 60000;
+var SESSION_TTL = "1h";
+var ORCHESTRATION_PROTOCOL = "2";
+function createT3Projects(opts) {
+  const env = () => ({ HOME: opts.home, PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" });
+  function t3(args) {
+    return new Promise((resolve, reject) => {
+      execFile4(opts.t3Bin, args, { env: env(), timeout: 60000 }, (error, stdout) => {
+        if (error)
+          reject(new Error(`t3 ${args.slice(0, 3).join(" ")} failed: ${error.code ?? error.signal}`));
+        else
+          resolve(stdout);
+      });
+    });
+  }
+  async function mint(scopes) {
+    const scopeArgs = scopes.flatMap((s) => ["--scope", s]);
+    const out = await t3(["auth", "session", "issue", ...scopeArgs, "--ttl", SESSION_TTL, "--label", "t3modal-projects", "--json"]);
+    let parsed;
+    try {
+      parsed = JSON.parse(out);
+    } catch {
+      throw new Error("t3 auth session issue printed no JSON");
+    }
+    const { sessionId, token } = parsed ?? {};
+    if (typeof sessionId !== "string" || typeof token !== "string")
+      throw new Error("t3 auth session issue printed no session");
+    return { sessionId, token };
+  }
+  function revoke(session) {
+    return t3(["auth", "session", "revoke", session.sessionId]).then(() => {}, (e) => opts.log(`revoking a T3 token failed: ${e instanceof Error ? e.message : String(e)}`));
+  }
+  async function withSession(scopes, fn) {
+    const session = await mint(scopes);
+    try {
+      return await fn(session.token);
+    } finally {
+      await revoke(session);
+    }
+  }
+  async function http(token, method, path, body) {
+    const res = await fetch(new URL(path, opts.t3Url), {
+      method,
+      headers: { authorization: `Bearer ${token}`, ...body === undefined ? {} : { "content-type": "application/json" } },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(30000)
+    });
+    const text = await res.text();
+    if (!res.ok)
+      throw new Error(`T3 ${method} ${path} answered ${res.status}`);
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error(`T3 ${method} ${path} answered with no JSON`);
+    }
+  }
+  async function startClone(req) {
+    const session = await mint(["orchestration:read", "source-control:write"]);
+    try {
+      const ticketRes = await fetch(new URL("/api/auth/websocket-ticket", opts.t3Url), {
+        method: "POST",
+        headers: { authorization: `Bearer ${session.token}` },
+        signal: AbortSignal.timeout(30000)
+      });
+      const ticketBody = await ticketRes.json().catch(() => ({}));
+      if (!ticketRes.ok || typeof ticketBody.ticket !== "string")
+        throw new Error(`T3's websocket ticket request answered ${ticketRes.status}`);
+      const url = new URL("/ws", opts.t3Url);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      url.searchParams.set("orchestrationProtocol", ORCHESTRATION_PROTOCOL);
+      url.searchParams.set("wsTicket", ticketBody.ticket);
+      return await followClone(new WebSocket(url), req, () => void revoke(session));
+    } catch (e) {
+      await revoke(session);
+      throw e;
+    }
+  }
+  function followClone(ws, req, onEnd) {
+    return new Promise((resolveStart, rejectStart) => {
+      let projectId = null;
+      let latest = [];
+      let settle = null;
+      const finished = new Promise((resolve) => settle = resolve);
+      let done = false;
+      const finish = (outcome) => {
+        if (done)
+          return;
+        done = true;
+        clearTimeout(timer);
+        settle(outcome);
+        ws.close();
+        onEnd();
+      };
+      const timer = setTimeout(() => fail(new Error(`T3 timed out starting the clone after ${(opts.startTimeoutMs ?? START_TIMEOUT_MS2) / 1000} s`)), opts.startTimeoutMs ?? START_TIMEOUT_MS2);
+      const fail = (error) => {
+        if (projectId !== null)
+          return finish({ phase: "failed", error: error.message });
+        done = true;
+        clearTimeout(timer);
+        ws.close();
+        rejectStart(error);
+      };
+      const check = () => {
+        const snapshot = latest.find((s) => s.projectId === projectId);
+        if (snapshot?.phase === "done")
+          finish({ phase: "done" });
+        else if (snapshot?.phase === "failed")
+          finish({ phase: "failed", error: typeof snapshot.error === "string" ? snapshot.error : "the clone failed" });
+        else if (snapshot?.phase === "cancelled")
+          finish({ phase: "failed", error: "the clone was cancelled in T3" });
+      };
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ _tag: "Request", id: "1", tag: "subscribeProjectClones", payload: {}, headers: [] }));
+        ws.send(JSON.stringify({
+          _tag: "Request",
+          id: "2",
+          tag: "projectClone.start",
+          payload: { projectId: randomUUID2(), title: req.title, createdAt: new Date().toISOString(), remoteUrl: req.remoteUrl, destinationPath: req.destinationPath },
+          headers: []
+        }));
+      };
+      ws.onmessage = (event) => {
+        let message;
+        try {
+          message = JSON.parse(String(event.data));
+        } catch {
+          return;
+        }
+        if (message._tag === "Ping")
+          return ws.send(JSON.stringify({ _tag: "Pong" }));
+        if (message._tag === "Chunk" && message.requestId === "1") {
+          ws.send(JSON.stringify({ _tag: "Ack", requestId: "1" }));
+          const values = Array.isArray(message.values) ? message.values : [];
+          const last = values.at(-1);
+          if (Array.isArray(last))
+            latest = last;
+          return check();
+        }
+        if (message._tag === "Exit" && message.requestId === "2") {
+          const exit = message.exit;
+          if (exit?._tag === "Success") {
+            const id = exit.value?.projectId;
+            if (typeof id !== "string")
+              return fail(new Error("T3 started the clone without a project id"));
+            projectId = id;
+            clearTimeout(timer);
+            resolveStart({ projectId: id, finished });
+            return check();
+          }
+          return fail(new Error(`T3 refused the clone: ${failureDetail(exit)}`));
+        }
+        if (message._tag === "Exit" && message.requestId === "1")
+          fail(new Error("T3 ended the clone events"));
+      };
+      ws.onclose = () => fail(new Error("the connection to T3 closed before the clone ended"));
+      ws.onerror = () => fail(new Error("the connection to T3 failed"));
+    });
+  }
+  return {
+    startClone,
+    findProject: (workspaceRoot) => withSession(["orchestration:read"], async (token) => {
+      const body = await http(token, "GET", "/api/projects");
+      const found = (body.projects ?? []).find((p) => p.workspaceRoot === workspaceRoot && p.deletedAt == null && typeof p.id === "string");
+      return found?.id ?? null;
+    }),
+    deleteProject: (projectId) => withSession(["orchestration:read", "orchestration:operate"], async (token) => {
+      await http(token, "POST", "/api/projects/mutate", { type: "project.delete", commandId: randomUUID2(), projectId });
+    })
+  };
+}
+function failureDetail(exit) {
+  const cause = exit && exit._tag === "Failure" && Array.isArray(exit.cause) ? exit.cause[0] : undefined;
+  const error = cause?.error;
+  if (typeof error?.detail === "string")
+    return error.detail;
+  if (typeof error?.message === "string")
+    return error.message;
+  return typeof error?._tag === "string" ? error._tag : "unknown error";
+}
+
 // apps/daemon/src/main.ts
 var PORT = 3774;
 var TICK_MS = 5000;
@@ -1857,33 +2269,33 @@ if (missing.length > 0) {
 }
 var env = Object.fromEntries(NAMES.map((name) => [name, process.env[name]]));
 var home = homedir();
-var bootId = readFileSync6("/proc/sys/kernel/random/boot_id", "utf8").trim();
-var restoredPath = join4(home, ".t3modal", "restored.json");
+var bootId = readFileSync7("/proc/sys/kernel/random/boot_id", "utf8").trim();
+var restoredPath = join5(home, ".t3modal", "restored.json");
 var savedRestore = loadRestored(restoredPath, bootId);
 var sandboxId = savedRestore?.sandboxId ?? env.MODAL_SANDBOX_ID;
 var startedAt = sandboxStart({
   saved: savedRestore,
   env: process.env.T3MODAL_STARTED_AT,
   now: Date.now(),
-  uptimeMs: Number(readFileSync6("/proc/uptime", "utf8").split(" ")[0]) * 1000
+  uptimeMs: Number(readFileSync7("/proc/uptime", "utf8").split(" ")[0]) * 1000
 });
-var configPath = join4(home, ".t3modal", "config.json");
-var dbPath = join4(home, ".t3", "userdata", "statev2.sqlite");
+var configPath = join5(home, ".t3modal", "config.json");
+var dbPath = join5(home, ".t3", "userdata", "statev2.sqlite");
 var idle = createIdle({
   clock: Date.now,
   monotonic: () => performance.now(),
   t3Url: "http://127.0.0.1:3773",
   configPath,
   dbPath,
-  readProcStat: () => readFileSync6("/proc/stat", "utf8"),
+  readProcStat: () => readFileSync7("/proc/stat", "utf8"),
   cpuCount: availableParallelism(),
-  keepAwakePath: join4(home, ".t3modal", "keep-awake-until"),
+  keepAwakePath: join5(home, ".t3modal", "keep-awake-until"),
   bootId,
   startedAt,
   log
 });
 var restarter = createRestarter({
-  stateDir: join4(home, ".t3modal"),
+  stateDir: join5(home, ".t3modal"),
   pollMs: 100,
   settleMs: 500,
   killAfterMs: KILL_AFTER_MS,
@@ -1899,8 +2311,8 @@ var sleeper = createSleeper({
   clock: Date.now,
   monotonic: () => performance.now(),
   configPath,
-  stateDir: join4(home, ".t3modal"),
-  sequencePath: join4(home, ".t3modal", "sleep-sequence"),
+  stateDir: join5(home, ".t3modal"),
+  sequencePath: join5(home, ".t3modal", "sleep-sequence"),
   dbPath,
   idle,
   stopAndHold: restarter.stopAndHold,
@@ -1910,10 +2322,17 @@ var sleeper = createSleeper({
 var provisioner = createProvisioner({
   home,
   sourceDir: "/opt/t3modal",
-  t3Bin: join4(home, ".local", "bin", "t3"),
-  runningBundle: readFileSync6(process.argv[1]),
+  t3Bin: join5(home, ".local", "bin", "t3"),
+  runningBundle: readFileSync7(process.argv[1]),
   installUrl: "https://t3.codes/install.sh",
   restartT3: restarter.restart,
+  log
+});
+var projects = createProjects({
+  home,
+  t3: createT3Projects({ t3Url: "http://127.0.0.1:3773", t3Bin: join5(home, ".local", "bin", "t3"), home, log }),
+  beginMaintenance: sleeper.beginMaintenance,
+  untilForcedRollover: () => idle.startedAt() + ROLLOVER_FORCED_MS - Date.now(),
   log
 });
 var server = createDaemon({
@@ -1929,6 +2348,7 @@ var server = createDaemon({
   sleeper,
   provisioner,
   restartT3: restarter.restart,
+  projects,
   restartSelf: () => {
     log("exiting, so init.sh starts the daemon provisioning installed");
     process.exit(0);
