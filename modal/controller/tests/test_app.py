@@ -170,6 +170,7 @@ def stub_daemon(monkeypatch, *, answers, exit_code=None):
             return False
 
     def urlopen(request, timeout):
+        request.timeout_used = timeout
         seen.append(request)
         status = answers.pop(0) if answers else None
         if isinstance(status, Exception):
@@ -538,6 +539,44 @@ def test_telling_the_daemon_about_a_restore_gives_up_after_30_seconds(monkeypatc
     seen, clock = stub_daemon(monkeypatch, answers=[])
 
     assert tell(app) is False
+    assert (clock.now, len(seen)) == (30, 30)  # one try a second
+
+
+def backup(app):
+    from t3modal_controller.machines import Endpoint
+
+    return app.ModalCloud().backup_db("sb-2", Endpoint(url="https://daemon.example", token="tok"), "secret")
+
+
+def test_a_checkpoint_asks_the_daemon_for_a_database_backup_until_it_answers(monkeypatch):
+    import app
+
+    seen, _ = stub_daemon(monkeypatch, answers=[None, 409, 200])
+
+    assert backup(app) is True
+    assert len(seen) == 3
+    assert seen[0].get_method() == "POST"
+    assert seen[0].full_url == "https://daemon.example/backup?_modal_connect_token=tok"
+    assert seen[0].get_header("Authorization") == "Bearer secret"
+    # A backup of a large database takes a while, so one call may run for 2 minutes.
+    assert seen[0].timeout_used == 120
+
+
+def test_a_backup_request_stops_when_the_sandbox_exits(monkeypatch):
+    import app
+
+    seen, _ = stub_daemon(monkeypatch, answers=[], exit_code=1)
+
+    assert backup(app) is False
+    assert seen == []
+
+
+def test_a_backup_request_gives_up_after_30_seconds(monkeypatch):
+    import app
+
+    seen, clock = stub_daemon(monkeypatch, answers=[])
+
+    assert backup(app) is False
     assert (clock.now, len(seen)) == (30, 30)  # one try a second
 
 

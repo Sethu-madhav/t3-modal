@@ -179,24 +179,15 @@ class ModalCloud:
     def tell_restored(self, sandbox_id: str, daemon, machine_secret: str, *, started_at: int) -> bool:
         from t3modal_controller.controller import RESTORED_LIMIT_S
 
-        sb = modal.Sandbox.from_id(sandbox_id)
-        url = f"{daemon.url}/restored?" + urllib.parse.urlencode({"_modal_connect_token": daemon.token})
-        body = json.dumps({"sandboxId": sandbox_id, "startedAt": started_at}).encode()
-        headers = {"Authorization": f"Bearer {machine_secret}", "Content-Type": "application/json"}
-        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        body = {"sandboxId": sandbox_id, "startedAt": started_at}
         # Phase 0 saw T3 answer 0.9 to 1.7 s after a restore, so the daemon has plenty of time.
-        deadline = time.monotonic() + RESTORED_LIMIT_S
-        while time.monotonic() < deadline:
-            if sb.poll() is not None:
-                return False
-            try:
-                with urllib.request.urlopen(request, timeout=5) as reply:
-                    if reply.status == 200:
-                        return True
-            except (OSError, http.client.HTTPException):  # refused, timed out, an error status or a broken reply
-                pass
-            time.sleep(1)
-        return False
+        return _post_until_ok(sandbox_id, daemon, machine_secret, "/restored", body, limit_s=RESTORED_LIMIT_S, request_s=5)
+
+    def backup_db(self, sandbox_id: str, daemon, machine_secret: str) -> bool:
+        from t3modal_controller.controller import BACKUP_LIMIT_S, BACKUP_REQUEST_S
+
+        # A 409 means a sleep is under way, which ends the sandbox or writes its own backup.
+        return _post_until_ok(sandbox_id, daemon, machine_secret, "/backup", {}, limit_s=BACKUP_LIMIT_S, request_s=BACKUP_REQUEST_S)
 
     def memory_snapshot(self, sandbox_id: str) -> str:
         # Modal waits up to 55 s for it, with no way to set a longer limit. Phase 0 measured 3.4 s.
@@ -278,6 +269,27 @@ class ModalCloud:
     def terminate(self, sandbox_id: str) -> None:
         # A sandbox holds the machine's name until it exits, so a wake's next boot waits for that.
         modal.Sandbox.from_id(sandbox_id).terminate(wait=True)
+
+
+def _post_until_ok(sandbox_id: str, daemon, machine_secret: str, path: str, body: dict, *, limit_s: float, request_s: float) -> bool:
+    """Posts body to the daemon's path through its connect URL until it answers 200. False if the
+    sandbox exits first, or limit_s pass."""
+    sb = modal.Sandbox.from_id(sandbox_id)
+    url = f"{daemon.url}{path}?" + urllib.parse.urlencode({"_modal_connect_token": daemon.token})
+    headers = {"Authorization": f"Bearer {machine_secret}", "Content-Type": "application/json"}
+    request = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
+    deadline = time.monotonic() + limit_s
+    while time.monotonic() < deadline:
+        if sb.poll() is not None:
+            return False
+        try:
+            with urllib.request.urlopen(request, timeout=request_s) as reply:
+                if reply.status == 200:
+                    return True
+        except (OSError, http.client.HTTPException):  # refused, timed out, an error status or a broken reply
+            pass
+        time.sleep(1)
+    return False
 
 
 def timer_schedule(suffix: str) -> modal.Period | None:
