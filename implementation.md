@@ -664,6 +664,7 @@ The `t3modal` binary is both the service and the CLI. A machine name is one word
 
 `t3modal project add` and the local API route `POST /machines/:name/projects {repo, env}` share one step, `Projects.add` in `apps/service/src/projects`, which the MCP server's `add_project` reaches through the same route (§8.3):
 - `env` is optional. It must be at most 16 KiB of UTF-8 with no control characters but tab, LF and CR, the daemon's own rule (§7.3). A `.env` that breaks it gets 400 `invalid_env` before anything wakes. The CLI checks the file the same way, refuses a file that isn't UTF-8 or can't be read, and calls nothing.
+- `repo` must have the shape the daemon takes (§7.3), or the answer is 400 `invalid_repo` and nothing wakes, so a typo costs nothing. The service copies the daemon's rule, and both pass one table in `packages/shared/fixtures/repo-cases.json`. The daemon stays the final check.
 - The step wakes the machine first, as `t3modal wake` does. A budget refusal comes back as it is, 402 `budget_exceeded`, and the CLI says to run `t3modal wake <name> --force` first. `project add` has no `--force` in v1.
 - It calls the daemon's `POST /projects`. The daemon's 400 and 409 answers, `invalid_repo`, `project_exists`, `incomplete_clone` and `busy`, keep their status and code. A 200 `{existing: true}` counts as success, so a rerun goes on to the `.env`.
 - After a 202 it asks `GET /projects/clones/:id` every 2 s, for at most 15 minutes.
@@ -671,9 +672,11 @@ The `t3modal` binary is both the service and the CLI. A machine name is one word
   - A 4xx, such as 404 `unknown_clone` after a daemon restart, ends the wait at once with that error.
   - A `failed` clone answers 502 `clone_failed` with T3's message.
   - At 15 minutes it stops and answers 504 `clone_timeout`, saying the clone may still be running. Running the same command again picks up the existing project, or waits for the clone if it still runs.
+- Any failure after the daemon starts the clone carries `cloneStarted: true`, and the CLI prints the exact command to run again. A failure before that, such as `project_exists`, prints none.
 - Then it writes the `.env` through `POST /projects/env`. When that fails, the project stays, and the answer is 502 `env_not_written` with `projectId`, `path`, `existing`, the daemon's code as `envError` and the reason. The CLI prints that the project was added, says the `.env` wasn't written and why, prints the exact command to rerun, quoted for the shell, and exits 1.
 - On success it answers 200 `{machine, projectId, path, existing, env}`, where `env` is `{path, bytes}` or null. The CLI prints the project's path and the `.env`'s path, size and mode.
-- The contents never reach a log line, an error or an answer. The service logs the folder and the byte count only. Every layer removes the whole contents, each line and each value from its errors, counting a line or value only at 8 characters or more, so short ones don't blank out common words. The daemon client, `Projects.add`, the local API and the CLI each do this.
+- The CLI waits at most 20 minutes for the answer, longer than the service's longest wait. It turns off Bun's idle limit on the socket, so that deadline is the only one. When it passes, the CLI says the add may still finish on the machine and prints the command to run again.
+- The contents never reach a log line, an error or an answer. The service logs the folder and the byte count only. Every layer removes the whole contents, each line and each value from its errors, counting a line or value only at 8 characters or more, so short ones don't blank out common words. A value is also taken cut off at an inline ` #` comment and without its quotes. Each of these is also removed in its JSON-escaped form. The daemon client, `Projects.add`, the local API and the CLI each do this. When `Projects.add` removes something from an error, it throws a new error of the same kind, so the old stack, which repeats the message, goes nowhere.
 
 A Tauri tray later becomes another client of the same local API.
 

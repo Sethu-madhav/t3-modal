@@ -38,6 +38,8 @@ export type CliOptions = {
   clock?: () => number;
   launchctlRunner?: LaunchctlRunner;
   runService?: () => Promise<void>;
+  /** For tests only. How long project add waits for the service. Defaults to 20 minutes. */
+  projectAddDeadlineMs?: number;
 };
 
 const USAGE = `Usage: t3modal <command> [options]
@@ -61,6 +63,14 @@ class CliUsageError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "CliUsageError";
+  }
+}
+
+/** The service sent no answer before the request's deadline. */
+class LocalApiDeadlineError extends Error {
+  constructor() {
+    super("the service got no answer within the deadline");
+    this.name = "LocalApiDeadlineError";
   }
 }
 
@@ -125,7 +135,7 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
     }
 
     if (parsedCommand.kind === "project-add") {
-      return await addProject(client, parsedCommand, io);
+      return await addProject(client, parsedCommand, io, opts.projectAddDeadlineMs ?? PROJECT_ADD_DEADLINE_MS);
     }
 
     if (parsedCommand.kind === "budget") {
@@ -502,6 +512,12 @@ type ProjectAddCommand = { kind: "project-add"; name: string; repo: string; envF
 
 const PROJECT_ADD_USAGE = "t3modal project add <name> <repo> [--env <file>]";
 
+/**
+ * How long project add waits for the service. It is longer than the service's longest wait: a
+ * wake, a 90 s start, 15 minutes of polls and a 15 s .env write.
+ */
+const PROJECT_ADD_DEADLINE_MS = 20 * 60_000;
+
 function parseProjectArgs(args: readonly string[]): ProjectAddCommand {
   if (args[0] !== "add") {
     throw new CliUsageError(`project needs a subcommand: ${PROJECT_ADD_USAGE}`);
@@ -579,7 +595,7 @@ function projectAddCommandLine(cmd: ProjectAddCommand): string {
  * Adds a project through the service and writes its .env (§8.2). The contents go in the request
  * body only, and every error has the contents, their lines and their values removed.
  */
-async function addProject(client: LocalApiClient, cmd: ProjectAddCommand, io: CliIo): Promise<number> {
+async function addProject(client: LocalApiClient, cmd: ProjectAddCommand, io: CliIo, deadlineMs: number): Promise<number> {
   const env = cmd.envFile === undefined ? undefined : readEnvFile(cmd.envFile);
   const secrets = env === undefined ? [] : envSecrets(env);
   io.stdout(`Adding ${cmd.repo} to ${cmd.name}. A clone can take several minutes.\n`);
@@ -590,8 +606,15 @@ async function addProject(client: LocalApiClient, cmd: ProjectAddCommand, io: Cl
       `/machines/${encodeURIComponent(cmd.name)}/projects`,
       { repo: cmd.repo, ...(env !== undefined ? { env } : {}) },
       secrets,
+      deadlineMs,
     );
   } catch (err) {
+    if (err instanceof LocalApiDeadlineError) {
+      io.stderr(
+        `${err.message}. The add may still finish on the machine.\nRun this to pick it up: ${projectAddCommandLine(cmd)}\n`,
+      );
+      return 1;
+    }
     if (err instanceof LocalApiClientError && err.code === "env_not_written") {
       const { path, existing, reason } = err.details;
       io.stdout(formatProjectAdded(cmd, String(path), existing === true));
@@ -603,6 +626,10 @@ async function addProject(client: LocalApiClient, cmd: ProjectAddCommand, io: Cl
     }
     if (err instanceof LocalApiClientError && err.code === "clone_timeout") {
       io.stderr(`${err.message}.\nRun this to pick it up: ${projectAddCommandLine(cmd)}\n`);
+      return 1;
+    }
+    if (err instanceof LocalApiClientError && err.details.cloneStarted === true) {
+      io.stderr(`${err.message}.\nRun this to try again: ${projectAddCommandLine(cmd)}\n`);
       return 1;
     }
     throw err;
@@ -838,11 +865,22 @@ export function createTerminalPrompt(stdin: PromptInput, write: (text: string) =
 function createLocalApiClient(baseUrl: string, apiToken: string) {
   return {
     /** secrets are values the body carries, removed from any error along with the API token. */
-    async request<T>(method: string, path: string, body?: unknown, secrets: readonly string[] = []): Promise<T> {
+    async request<T>(
+      method: string,
+      path: string,
+      body?: unknown,
+      secrets: readonly string[] = [],
+      deadlineMs?: number,
+    ): Promise<T> {
       const headers: Record<string, string> = {
         Authorization: `Bearer ${apiToken}`,
       };
-      const init: RequestInit = { method, headers };
+      // Turns off Bun's idle limit on the socket, so the deadline below is the only limit. A 330 s
+      // check on loopback held the request without it, so no test fails when it is removed.
+      const init: BunFetchRequestInit = { method, headers, timeout: false };
+      if (deadlineMs !== undefined) {
+        init.signal = AbortSignal.timeout(deadlineMs);
+      }
       if (body !== undefined) {
         headers["Content-Type"] = "application/json";
         init.body = JSON.stringify(body);
@@ -853,6 +891,9 @@ function createLocalApiClient(baseUrl: string, apiToken: string) {
         res = await fetch(`${baseUrl}${path}`, init);
         text = await res.text();
       } catch (err) {
+        if (err instanceof Error && err.name === "TimeoutError") {
+          throw new LocalApiDeadlineError();
+        }
         const msg = redactSecrets(err instanceof Error ? err.message : String(err), [apiToken, ...secrets]);
         throw new Error(`cannot reach local t3modal service at ${baseUrl}: ${msg}`);
       }

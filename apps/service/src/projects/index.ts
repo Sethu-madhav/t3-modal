@@ -7,6 +7,7 @@ import { redactSecrets } from "../cloud/index.ts";
 import { DaemonError, type CloneState, type DaemonTarget, type EnvWriteAnswer, type ProjectsDaemon } from "../daemon/index.ts";
 import type { MachineRuntime } from "../machines/index.ts";
 import { envProblem, envSecrets } from "./env.ts";
+import { parseRepo } from "./repo.ts";
 
 /** How often the service asks the daemon about a running clone. */
 export const CLONE_POLL_MS = 2000;
@@ -43,12 +44,15 @@ export type AddProjectResult = {
 export class ProjectError extends Error {
   readonly status: number;
   readonly code: string;
+  /** True when the daemon had started the clone, so the same command is the way to retry. */
+  readonly cloneStarted: boolean;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, cloneStarted = false) {
     super(message);
     this.name = "ProjectError";
     this.status = status;
     this.code = code;
+    this.cloneStarted = cloneStarted;
   }
 }
 
@@ -63,7 +67,7 @@ export class ProjectEnvNotWrittenError extends ProjectError {
   readonly reason: string;
 
   constructor(added: { projectId: string; path: string; existing: boolean }, envError: string, reason: string) {
-    super(502, "env_not_written", `added ${added.path}, but the .env was not written: ${reason}`);
+    super(502, "env_not_written", `added ${added.path}, but the .env was not written: ${reason}`, true);
     this.name = "ProjectEnvNotWrittenError";
     this.projectId = added.projectId;
     this.path = added.path;
@@ -97,10 +101,7 @@ export class Projects {
     try {
       return await this.addUnredacted(req);
     } catch (err) {
-      if (err instanceof Error && secrets.length > 0) {
-        err.message = redactSecrets(err.message, secrets);
-      }
-      throw err;
+      throw redacted(err, secrets);
     }
   }
 
@@ -110,6 +111,13 @@ export class Projects {
       if (problem !== null) {
         throw new ProjectError(400, "invalid_env", problem);
       }
+    }
+    if (parseRepo(req.repo) === null) {
+      throw new ProjectError(
+        400,
+        "invalid_repo",
+        "the repo must be owner/repo or an https URL with no user, password, query or fragment",
+      );
     }
     await this.runtime.wake(req.machine);
     const target = await this.runtime.daemonTarget(req.machine);
@@ -125,7 +133,15 @@ export class Projects {
     }
     const existing = "existing" in answer;
     if ("cloneId" in answer) {
-      await this.waitForClone(target, answer.cloneId, req.repo);
+      try {
+        await this.waitForClone(target, answer.cloneId, req.repo);
+      } catch (err) {
+        if (err instanceof ProjectError) {
+          throw err;
+        }
+        const code = err instanceof DaemonError ? err.code : "clone_status_failed";
+        throw new ProjectError(502, code, err instanceof Error ? err.message : String(err), true);
+      }
     }
     const added = { projectId: answer.projectId, path: answer.path, existing };
     this.log(`added project ${added.path} on ${req.machine}`);
@@ -171,15 +187,38 @@ export class Projects {
         return;
       }
       if (clone?.state === "failed") {
-        throw new ProjectError(502, "clone_failed", `the clone of ${repo} failed: ${clone.error ?? "T3 gave no reason"}`);
+        throw new ProjectError(502, "clone_failed", `the clone of ${repo} failed: ${clone.error ?? "T3 gave no reason"}`, true);
       }
       if (this.clock() - startedAt >= CLONE_WAIT_MS) {
         throw new ProjectError(
           504,
           "clone_timeout",
           `the clone of ${repo} may still be running after 15 minutes. Run the same command again, which picks up the existing project`,
+          true,
         );
       }
     }
   }
+}
+
+/**
+ * The error with the .env removed from its message. When something was removed, it is a new
+ * error of the same kind, so the original's stack, which repeats the message, goes nowhere.
+ */
+function redacted(err: unknown, secrets: readonly string[]): unknown {
+  if (!(err instanceof Error)) {
+    return err;
+  }
+  const message = redactSecrets(err.message, secrets);
+  if (message === err.message) {
+    return err;
+  }
+  // A ProjectEnvNotWrittenError never gets here: its message is built from a redacted reason.
+  if (err instanceof ProjectError) {
+    return new ProjectError(err.status, err.code, message, err.cloneStarted);
+  }
+  if (err instanceof DaemonError) {
+    return new DaemonError(err.status, err.code, message);
+  }
+  return new Error(message);
 }

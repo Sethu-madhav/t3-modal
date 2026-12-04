@@ -19,8 +19,16 @@ import {
 } from "../daemon/index.ts";
 import { MachineNotFoundError, type MachineRuntime, type MachineView } from "../machines/index.ts";
 import { ensureApiToken } from "../state/index.ts";
+import { redactSecrets } from "../cloud/index.ts";
 import { MAX_ENV_BYTES, envProblem, envSecrets } from "./env.ts";
 import { ProjectEnvNotWrittenError, ProjectError, Projects } from "./index.ts";
+import { parseRepo } from "./repo.ts";
+
+/** The repo inputs the daemon and the laptop service must both accept or refuse alike. */
+const REPO_CASES = (await Bun.file(new URL("../../../../packages/shared/fixtures/repo-cases.json", import.meta.url)).json()) as {
+  accepted: Array<{ repo: string; remoteUrl: string; name: string }>;
+  refused: unknown[];
+};
 
 /** A .env whose every value is easy to spot in any output. */
 const ENV = [
@@ -61,7 +69,8 @@ describe(".env rules", () => {
 
   test("envSecrets lists the contents, each line and each value of 8 characters or more, longest first", () => {
     const secrets = envSecrets(ENV);
-    expect(secrets[0]).toBe(ENV);
+    expect(secrets[0]).toBe(JSON.stringify(ENV).slice(1, -1));
+    expect(secrets[1]).toBe(ENV);
     expect(secrets).toContain("API_KEY=envvalue-0123456789");
     expect(secrets).toContain("envvalue-0123456789");
     expect(secrets).toContain("export DB_URL='postgres://u:pw-9876543210@db/x'");
@@ -86,10 +95,47 @@ describe(".env rules", () => {
     expect(envSecrets("A='12345678\"")).not.toContain("12345678");
   });
 
+  test("envSecrets adds each secret's JSON-escaped form, so a JSON answer that repeats one is redacted too", () => {
+    const env = 'PASS=pa"ss-secret-99\nPATH_X=C:\\dir\\secret-77\n';
+    const secrets = envSecrets(env);
+    expect(secrets).toContain(JSON.stringify(env).slice(1, -1));
+    expect(secrets).toContain('pa\\"ss-secret-99');
+    const answer = JSON.stringify({ message: `refused PASS=pa"ss-secret-99 and C:\\dir\\secret-77`, all: env });
+    const redacted = redactSecrets(answer, secrets);
+    expect(redacted).not.toContain("ss-secret-99");
+    expect(redacted).not.toContain("secret-77");
+    expect(secrets.map((x) => x.length)).toEqual([...secrets.map((x) => x.length)].sort((a, b) => b - a));
+  });
+
+  test("envSecrets cuts a value at an inline comment and unquotes a partly quoted value", () => {
+    const secrets = envSecrets("export K='v-secret-1234' # note\nP=plain-value-5678 # c\nH=\"a #b-12345\"\nT=tab-val-0001\t# c\n");
+    expect(secrets).toContain("v-secret-1234");
+    expect(secrets).toContain("'v-secret-1234'");
+    expect(secrets).toContain("plain-value-5678");
+    expect(secrets).toContain("a #b-12345");
+    expect(secrets).toContain("tab-val-0001");
+    // A # with no space before it is part of the value.
+    expect(envSecrets("K=value-1234#tail")).toEqual(["K=value-1234#tail", "value-1234#tail"]);
+    expect(envSecrets("K=v-secret-1234  # two spaces")).toContain("v-secret-1234");
+  });
+
   test("envSecrets trims lines and values, and unquotes only a value after =", () => {
     expect(envSecrets("  K=12345678  ")).toContain("K=12345678");
     expect(envSecrets("K= 12345678")).toContain("12345678");
     expect(envSecrets("'quoted-line-x'")).toEqual(["'quoted-line-x'"]);
+  });
+});
+
+describe("repo shape", () => {
+  test("parseRepo matches the shared table the daemon's parseRepo also passes", () => {
+    expect(REPO_CASES.accepted.length).toBeGreaterThan(5);
+    expect(REPO_CASES.refused.length).toBeGreaterThan(20);
+    for (const { repo, remoteUrl, name } of REPO_CASES.accepted) {
+      expect([repo, parseRepo(repo)]).toEqual([repo, { remoteUrl, name }]);
+    }
+    for (const repo of REPO_CASES.refused) {
+      expect([repo, parseRepo(repo)]).toEqual([repo, null]);
+    }
   });
 });
 
@@ -232,6 +278,79 @@ describe("Projects.add", () => {
     expect(daemon.calls).toEqual([]);
   });
 
+  test("refuses a repo of the wrong shape with 400 invalid_repo before it wakes the machine", async () => {
+    for (const repo of ["git@github.com:o/r.git", "https://user:tok-123456789@github.com/o/r", "o/r/extra"]) {
+      const err = await projects().add({ machine: "dev", repo }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ProjectError);
+      expect(err).toMatchObject({ status: 400, code: "invalid_repo" });
+      expect((err as Error).message).not.toContain("tok-123456789");
+    }
+    expect(runtime.wakes).toEqual([]);
+    expect(daemon.calls).toEqual([]);
+  });
+
+  test("an error with the .env in it is a new error of the same kind, and its stack doesn't carry the contents", async () => {
+    // Bun builds a stack when something first reads it, so each original's stack is read before it is thrown.
+    const read = <T extends Error>(e: T): T => {
+      void e.stack;
+      return e;
+    };
+    const original = read(new DaemonError(409, "project_exists", `exists API_KEY=envvalue-0123456789`));
+    daemon.addAnswer = original;
+    const err = (await projects().add({ machine: "dev", repo: "octo/r", env: ENV }).catch((e: unknown) => e)) as ProjectError;
+    expect(err).toBeInstanceOf(ProjectError);
+    expect(err).toMatchObject({ status: 409, code: "project_exists" });
+    expect(String(err.stack)).not.toContain("envvalue-0123456789");
+    expect(err.message).toContain("[REDACTED]");
+
+    daemon.addAnswer = read(new DaemonError(500, "clone_failed", `T3 said API_KEY=envvalue-0123456789`));
+    const daemonErr = (await projects().add({ machine: "dev", repo: "octo/r", env: ENV }).catch((e: unknown) => e)) as DaemonError;
+    expect(daemonErr).toBeInstanceOf(DaemonError);
+    expect(daemonErr).toMatchObject({ status: 500, code: "clone_failed" });
+    expect(String(daemonErr.stack)).not.toContain("envvalue-0123456789");
+    expect(daemonErr.message).toContain("[REDACTED]");
+
+    daemon.addAnswer = read(new Error("plain API_KEY=envvalue-0123456789"));
+    const plain = (await projects().add({ machine: "dev", repo: "octo/r", env: ENV }).catch((e: unknown) => e)) as Error;
+    expect(String(plain.stack)).not.toContain("envvalue-0123456789");
+    expect(plain.message).toBe("plain [REDACTED]");
+
+    daemon.addAnswer = { cloneId: "c1", projectId: "p1", path: PATH };
+    runtime.wakeError = read(new ProjectError(409, "busy", "busy near API_KEY=envvalue-0123456789", true));
+    const projectErr = (await projects().add({ machine: "dev", repo: "octo/r", env: ENV }).catch((e: unknown) => e)) as ProjectError;
+    expect(projectErr).not.toBe(runtime.wakeError);
+    expect(projectErr).toMatchObject({ status: 409, code: "busy", cloneStarted: true });
+    expect(String(projectErr.stack)).not.toContain("envvalue-0123456789");
+
+    // An error that holds nothing of the .env is thrown as it is.
+    const clean = new BudgetExceededError(21, 20, "over budget");
+    runtime.wakeError = clean;
+    expect(await projects().add({ machine: "dev", repo: "octo/r", env: ENV }).catch((e: unknown) => e)).toBe(clean);
+  });
+
+  test("a failure after the clone started is marked cloneStarted, and one before it isn't", async () => {
+    daemon.states = [{ state: "running", error: null }, new DaemonError(404, "unknown_clone", "lost")];
+    const lost = await projects().add({ machine: "dev", repo: "octo/r" }).catch((e: unknown) => e);
+    expect(lost).toBeInstanceOf(ProjectError);
+    expect(lost).toMatchObject({ status: 502, code: "unknown_clone", message: "lost", cloneStarted: true });
+
+    daemon.states = [{ state: "failed", error: "nope" }];
+    expect(await projects().add({ machine: "dev", repo: "octo/r" }).catch((e: unknown) => e)).toMatchObject({
+      code: "clone_failed",
+      cloneStarted: true,
+    });
+    daemon.states = [{ state: "running", error: null }];
+    expect(await projects().add({ machine: "dev", repo: "octo/r" }).catch((e: unknown) => e)).toMatchObject({
+      code: "clone_timeout",
+      cloneStarted: true,
+    });
+    daemon.addAnswer = new DaemonError(409, "project_exists", "exists");
+    expect(await projects().add({ machine: "dev", repo: "octo/r" }).catch((e: unknown) => e)).toMatchObject({
+      code: "project_exists",
+      cloneStarted: false,
+    });
+  });
+
   test("a budget refusal from the wake passes through and starts nothing", async () => {
     runtime.wakeError = new BudgetExceededError(21, 20, "over budget");
     await expect(projects().add({ machine: "dev", repo: "octo/r" })).rejects.toBeInstanceOf(BudgetExceededError);
@@ -334,7 +453,11 @@ describe("Projects.add", () => {
     for (const refusal of refusals) {
       sleeps = [];
       daemon.states = [{ state: "running", error: null }, refusal];
-      await expect(projects().add({ machine: "dev", repo: "octo/r" })).rejects.toBe(refusal);
+      await expect(projects().add({ machine: "dev", repo: "octo/r" })).rejects.toMatchObject({
+        code: refusal.code,
+        message: refusal.message,
+        cloneStarted: true,
+      });
       expect(sleeps).toEqual([2000, 2000]);
     }
   });
@@ -541,7 +664,7 @@ describe("POST /machines/:name/projects and t3modal project add", () => {
   test("the route removes the .env from any error, even one its caller didn't redact", async () => {
     const leaky = {
       async add(): Promise<never> {
-        throw new ProjectEnvNotWrittenError({ projectId: "p1", path: PATH, existing: true }, "env_write_failed", ENV);
+        throw new ProjectEnvNotWrittenError({ projectId: "p1", path: PATH, existing: true }, "API_KEY=envvalue-0123456789", ENV);
       },
     } as unknown as Projects;
     const raw = {
@@ -705,6 +828,60 @@ describe("POST /machines/:name/projects and t3modal project add", () => {
     err = "";
     expect(await cli(["project", "add", "dev", "octo/r"])).toBe(1);
     expect(err).toContain("may still be running after 15 minutes");
+    expect(err).toContain("Run this to pick it up: t3modal project add dev octo/r");
+  });
+
+  test("project add refuses a repo of the wrong shape without waking the machine", async () => {
+    expect(await cli(["project", "add", "dev", "git@github.com:o/r.git"])).toBe(1);
+    expect(err).toContain("the repo must be owner/repo or an https URL");
+    expect(err).not.toContain("Run this");
+    expect(runtime.wakes).toEqual([]);
+  });
+
+  test("a status check that fails partway through and then recovers still adds the project", async () => {
+    daemon.states = [{ state: "running", error: null }, new Error("connection reset"), new DaemonError(503, "restarting", "x"), { state: "done", error: null }];
+    expect(await cli(["project", "add", "dev", "octo/r"])).toBe(0);
+    expect(out).toContain(`Added octo/r to dev at ${PATH}.`);
+  });
+
+  test("unknown_clone partway through reaches the CLI with the retry command, and a refusal before the clone gets none", async () => {
+    const file = envFile(ENV);
+    daemon.states = [{ state: "running", error: null }, new DaemonError(404, "unknown_clone", "the daemon has no record of the clone")];
+    expect(await post("dev", { repo: "octo/r" })).toMatchObject({ status: 502, json: { error: "unknown_clone", cloneStarted: true } });
+    daemon.states = [{ state: "running", error: null }, new DaemonError(404, "unknown_clone", "the daemon has no record of the clone")];
+    expect(await cli(["project", "add", "dev", "octo/r", "--env", file])).toBe(1);
+    expect(err).toContain("the daemon has no record of the clone");
+    expect(err).toContain(`Run this to try again: t3modal project add dev octo/r --env ${file}`);
+
+    err = "";
+    daemon.states = [{ state: "failed", error: "repository not found" }];
+    expect(await cli(["project", "add", "dev", "octo/r"])).toBe(1);
+    expect(err).toContain("repository not found");
+    expect(err).toContain("Run this to try again: t3modal project add dev octo/r");
+
+    err = "";
+    daemon.addAnswer = new DaemonError(409, "project_exists", "a different repo is there");
+    expect(await post("dev", { repo: "octo/r" })).toMatchObject({ status: 409, json: { error: "project_exists" } });
+    expect((await post("dev", { repo: "octo/r" })).json.cloneStarted).toBeUndefined();
+    expect(await cli(["project", "add", "dev", "octo/r"])).toBe(1);
+    expect(err).toContain("a different repo is there");
+    expect(err).not.toContain("Run this");
+  });
+
+  test("when the CLI's deadline passes, it says the add may still finish and prints the retry command", async () => {
+    const silent = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, fetch: () => new Promise<Response>(() => {}) });
+    try {
+      const code = await runCli(["project", "add", "dev", "octo/r"], {
+        env: { T3MODAL_STATE_DIR: join(dir, "state"), T3MODAL_API_PORT: String(silent.port) },
+        io,
+        projectAddDeadlineMs: 200,
+      });
+      expect(code).toBe(1);
+    } finally {
+      silent.stop(true);
+    }
+    expect(err).toContain("got no answer within the deadline");
+    expect(err).toContain("may still finish on the machine");
     expect(err).toContain("Run this to pick it up: t3modal project add dev octo/r");
   });
 

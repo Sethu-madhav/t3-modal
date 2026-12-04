@@ -27,13 +27,24 @@ export function envProblem(contents: string): string | null {
 /**
  * The strings to remove from any log line, error or answer that might repeat the .env. They are
  * the whole contents, each line, and each value, where a line or value counts at 8 characters or
- * more. Longer strings come first, so a value inside a line never leaves the rest of the line.
+ * more. A value is also taken cut off at an inline ` #` comment and without its quotes, so
+ * `export K='v' # c` gives `'v' # c`, `'v'` and `v`. Each also comes JSON-escaped, the way a JSON
+ * answer would repeat it. Longer strings come first, so a value inside a line never leaves the
+ * rest of the line.
  */
 export function envSecrets(contents: string): string[] {
   const found = new Set<string>();
   const add = (text: string) => {
     if (text.length >= MIN_SECRET_LENGTH) {
       found.add(text);
+      found.add(JSON.stringify(text).slice(1, -1));
+    }
+  };
+  const addValue = (value: string) => {
+    add(value);
+    const quoted = /^(["'])(.*)\1$/.exec(value);
+    if (quoted !== null) {
+      add(quoted[2]!);
     }
   };
   add(contents);
@@ -45,11 +56,8 @@ export function envSecrets(contents: string): string[] {
       continue;
     }
     const value = line.slice(eq + 1).trim();
-    add(value);
-    const quoted = /^(["'])(.*)\1$/.exec(value);
-    if (quoted !== null) {
-      add(quoted[2]!);
-    }
+    addValue(value);
+    addValue(value.replace(/\s#.*$/, "").trim());
   }
   return [...found].sort((a, b) => b.length - a.length);
 }

@@ -113,11 +113,17 @@ _, origin = run("setpriv", "--reuid=t3", "--regid=t3", "--init-groups", "env", "
 print(json.dumps({"stat": stat, "sha256": digest.split(" ")[0], "untracked": untracked, "origin": origin}))
 `;
 
+/** Stops the IT app by name and ends its sandboxes. It runs even when the deploy failed. */
 const SWEEP = `
-import json, sys, time
+import json, time
 import modal
-app_id = sys.argv[1]
-modal.App.lookup("${APP_NAME}").stop()
+try:
+    app = modal.App.lookup("${APP_NAME}")
+except modal.exception.NotFoundError:
+    print(json.dumps({"before": 0, "after": 0}))
+    raise SystemExit(0)
+app_id = app.app_id
+app.stop()
 def running():
     return [sb for sb in modal.Sandbox.list(app_id=app_id) if sb.poll() is None]
 left = running()
@@ -231,6 +237,10 @@ describe("real-Modal project add", () => {
         const everything = [...outputs, ...logLines].join("\n");
         expect(everything).not.toContain(marker);
         expect(everything).not.toContain("_modal_connect_token");
+      } catch (err) {
+        // Logged first, so a failing sweep below can't hide why the test failed.
+        logIt(`failed: ${err instanceof Error ? err.message : String(err)}`);
+        throw err;
       } finally {
         if (createdId !== null && runningService !== null) {
           await runCli(["delete", machineName, "--anyway"], { env: { T3MODAL_STATE_DIR: stateDir }, io: makeIo().io }).catch(
@@ -245,11 +255,9 @@ describe("real-Modal project add", () => {
           await keychain.delete(secretKeys.upstreamToken(leftId)).catch(() => {});
         }
         rmSync(dir, { recursive: true, force: true });
-        if (deployed !== null) {
-          const swept = await python<{ before: number; after: number }>(SWEEP, [deployed.appId]);
-          logIt(`teardown sweep: before=${swept.before} after=${swept.after}`);
-          expect(swept.after).toBe(0);
-        }
+        const swept = await python<{ before: number; after: number }>(SWEEP);
+        logIt(`teardown sweep: before=${swept.before} after=${swept.after}`);
+        expect(swept.after).toBe(0);
       }
     },
     1_200_000,

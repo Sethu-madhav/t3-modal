@@ -345,7 +345,7 @@ function errorResponse(err: unknown, secrets: readonly string[]): Response {
     return jsonResponse(err.status, {
       error: err.code,
       message: redactSecrets(err.message, secrets),
-      envError: err.envError,
+      envError: redactSecrets(err.envError, secrets),
       reason: redactSecrets(err.reason, secrets),
       projectId: err.projectId,
       path: err.path,
@@ -353,7 +353,11 @@ function errorResponse(err: unknown, secrets: readonly string[]): Response {
     });
   }
   if (err instanceof ProjectError) {
-    return jsonResponse(err.status, { error: err.code, message: redactSecrets(err.message, secrets) });
+    return jsonResponse(err.status, {
+      error: err.code,
+      message: redactSecrets(err.message, secrets),
+      ...(err.cloneStarted ? { cloneStarted: true } : {}),
+    });
   }
   if (err instanceof BudgetExceededError) {
     return jsonResponse(402, {
