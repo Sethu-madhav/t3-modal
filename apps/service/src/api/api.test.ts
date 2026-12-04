@@ -158,6 +158,9 @@ function makeFakeDeps(dir: string) {
     async budget(): Promise<BudgetReport> {
       return { monthlyUsd: 20, spentUsd: 0, blockedAt: null };
     },
+    async setBudget(monthlyUsd: number): Promise<BudgetReport> {
+      return { monthlyUsd, spentUsd: 0, blockedAt: null };
+    },
     async putCredential() {},
   };
 

@@ -297,6 +297,10 @@ class FakeCloud implements Cloud {
   async budget(): Promise<BudgetReport> {
     return this.budgetInfo;
   }
+  async setBudget(monthlyUsd: number): Promise<BudgetReport> {
+    this.budgetInfo = { ...this.budgetInfo, monthlyUsd };
+    return this.budgetInfo;
+  }
   async putCredential(): Promise<void> {}
 }
 

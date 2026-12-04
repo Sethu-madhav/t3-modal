@@ -226,6 +226,29 @@ describe("ControllerCloud", () => {
     ]);
   });
 
+  test("setBudget sends PUT /budget with monthlyUsd and maps invalid_budget to a ValidationError", async () => {
+    const bodies: unknown[] = [];
+    const baseUrl = startFakeController(async (req, url) => {
+      if (req.method === "PUT" && url.pathname === "/budget") {
+        const body = (await req.json()) as { monthlyUsd: number };
+        bodies.push(body);
+        if (body.monthlyUsd > 100_000) {
+          return Response.json({ error: "invalid_budget", message: "monthlyUsd must be from 0 to 100000" }, { status: 400 });
+        }
+        return Response.json({ monthlyUsd: body.monthlyUsd, spentUsd: 3.5, blockedAt: null });
+      }
+      return Response.json({ error: "not_found" }, { status: 404 });
+    });
+
+    const cloud = new ControllerCloud({ baseUrl, adminToken: "adm" });
+    expect(await cloud.setBudget(5)).toEqual({ monthlyUsd: 5, spentUsd: 3.5, blockedAt: null });
+    const refused = await cloud.setBudget(200_000).catch((err: unknown) => err);
+    expect(refused).toBeInstanceOf(ValidationError);
+    expect((refused as ValidationError).code).toBe("invalid_budget");
+    expect((refused as ValidationError).message).toBe("monthlyUsd must be from 0 to 100000");
+    expect(bodies).toEqual([{ monthlyUsd: 5 }, { monthlyUsd: 200_000 }]);
+  });
+
   test("list uses GET /machines when available and supports both wrapper objects and bare arrays", async () => {
     let call = 0;
     const baseUrl = startFakeController((req, url) => {

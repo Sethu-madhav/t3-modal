@@ -48,6 +48,7 @@ export type Cloud = {
   waitOp(opId: string, opts?: WaitOpOptions): Promise<ControllerOp>;
   usage(sinceUnixSec?: number): Promise<UsageReport>;
   budget(): Promise<BudgetReport>;
+  setBudget(monthlyUsd: number): Promise<BudgetReport>;
   putCredential(kind: string, values: Record<string, string>): Promise<void>;
 };
 
@@ -365,6 +366,11 @@ export class ControllerCloud implements Cloud {
 
   async budget(): Promise<BudgetReport> {
     const { body } = await this.requestJson<BudgetReport>("GET", "/budget");
+    return body;
+  }
+
+  async setBudget(monthlyUsd: number): Promise<BudgetReport> {
+    const { body } = await this.requestJson<BudgetReport>("PUT", "/budget", { monthlyUsd });
     return body;
   }
 
