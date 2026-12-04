@@ -339,8 +339,14 @@ test("A failed clone T3 still runs or can't report keeps its folder and record, 
     await d.settled(cloneId as string);
     const path = join(d.projectsDir, "Hello-World");
     assert.deepEqual([existsSync(path), existsSync(record(d, "Hello-World")), d.deleted.length], [true, true, 0], String(running));
-    // The next add still finds T3's clone running, or T3 still can't answer, and leaves everything.
-    assert.equal((await d.post("/projects", { repo: "octocat/Hello-World" })).status, 502);
+    // The next add still finds T3's clone running, which is busy, or T3 still can't answer, which is
+    // a failure. Either way it leaves everything.
+    const again = await d.post("/projects", { repo: "octocat/Hello-World" });
+    const body = await again.json();
+    if (running === true) {
+      assert.deepEqual([again.status, body.error], [409, "busy"]);
+      assert.match(String(body.message), /still running a clone.*retry/);
+    } else assert.deepEqual([again.status, body.error], [502, "clone_failed"]);
     assert.deepEqual([existsSync(path), d.clones.length], [true, 1]);
     d.state.cloneRunning = false;
     assert.equal((await d.post("/projects", { repo: "octocat/Hello-World" })).status, 202);

@@ -871,17 +871,17 @@ function createProjects(opts) {
     try {
       if (await opts.t3.cloneRunning(path)) {
         opts.log(`T3 still clones ${name}, so its folder stays until the next add of it`);
-        return false;
+        return "running";
       }
       const projectId = await opts.t3.findProject(path);
       if (projectId !== null)
         await opts.t3.deleteProject(projectId);
       rmSync2(path, { recursive: true, force: true });
       rmSync2(recordPath(name), { force: true });
-      return true;
+      return "removed";
     } catch (e) {
       opts.log(`cleaning up the clone of ${name} failed, so the next add of it tries again: ${e instanceof Error ? e.message : String(e)}`);
-      return false;
+      return "failed";
     }
   }
   async function add(req, res) {
@@ -914,7 +914,12 @@ function createProjects(opts) {
     let record = readRecord(name);
     if (record?.state === "running") {
       opts.log(`clone of ${name} never finished, so its project and folder are removed before it starts again`);
-      if (!await cleanUpClone(name, path)) {
+      const cleanup = await cleanUpClone(name, path);
+      if (cleanup === "running") {
+        send(res, 409, { error: "busy", message: `T3 is still running a clone into ${path}, so retry once it ends` });
+        return null;
+      }
+      if (cleanup === "failed") {
         send(res, 502, { error: "clone_failed", message: `cleaning up an unfinished clone of ${name} failed` });
         return null;
       }

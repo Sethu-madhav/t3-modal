@@ -105,22 +105,22 @@ export function createProjects(opts: ProjectsOptions): ProjectsHandler {
    * record. It goes ahead only once T3 says no clone runs into path, since a closed socket alone
    * doesn't show that T3's git has stopped. Every part of the folder came from that clone, since a
    * clone never starts into a folder that exists. When a step fails, the record stays, so the next
-   * add of the repo tries again.
+   * add of the repo tries again. Answers "running" while T3 still clones into path.
    */
-  async function cleanUpClone(name: string, path: string): Promise<boolean> {
+  async function cleanUpClone(name: string, path: string): Promise<"removed" | "running" | "failed"> {
     try {
       if (await opts.t3.cloneRunning(path)) {
         opts.log(`T3 still clones ${name}, so its folder stays until the next add of it`);
-        return false;
+        return "running";
       }
       const projectId = await opts.t3.findProject(path);
       if (projectId !== null) await opts.t3.deleteProject(projectId);
       rmSync(path, { recursive: true, force: true });
       rmSync(recordPath(name), { force: true });
-      return true;
+      return "removed";
     } catch (e) {
       opts.log(`cleaning up the clone of ${name} failed, so the next add of it tries again: ${e instanceof Error ? e.message : String(e)}`);
-      return false;
+      return "failed";
     }
   }
 
@@ -153,7 +153,12 @@ export function createProjects(opts: ProjectsOptions): ProjectsHandler {
     let record = readRecord(name);
     if (record?.state === "running") {
       opts.log(`clone of ${name} never finished, so its project and folder are removed before it starts again`);
-      if (!(await cleanUpClone(name, path))) {
+      const cleanup = await cleanUpClone(name, path);
+      if (cleanup === "running") {
+        send(res, 409, { error: "busy", message: `T3 is still running a clone into ${path}, so retry once it ends` });
+        return null;
+      }
+      if (cleanup === "failed") {
         send(res, 502, { error: "clone_failed", message: `cleaning up an unfinished clone of ${name} failed` });
         return null;
       }
