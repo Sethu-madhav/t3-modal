@@ -11,6 +11,8 @@ NEW_MACHINE_USD_PER_HOUR = 0.10  # the estimate for a machine with too little hi
 AVERAGE_DAYS = 7  # the estimate uses the machine's average hourly cost over this many UTC days
 MIN_AVERAGED_MS = HOUR_MS  # with less awake time than this in those days, a machine counts as new
 SANDBOX_LIMIT_MS = DAY_MS  # Modal ends a sandbox this long after it starts (§9.2)
+BILLING_READ_EVERY_MS = HOUR_MS  # GET /usage reads Modal's daily billing report at most this often
+BILLING_READ_WAIT_S = 5  # GET /usage waits this long for a billing read, then answers controllerUsd: null
 
 
 @dataclass(frozen=True)
@@ -121,3 +123,29 @@ def estimate(u: Usage, *, since_ms: int, now_ms: int) -> float:
     start = since_ms if u.stats_until is None else max(since_ms, u.stats_until)
     awake = awake_ms(u.runs, start=start, end=now_ms, now_ms=now_ms)
     return awake / HOUR_MS * hourly_rate(u, now_ms=now_ms)
+
+
+def bill_by_day(rows: Any, app_name: str) -> dict[str, float]:
+    """The app's dollars per UTC day from Modal's daily billing report rows. Rows match by the app's
+    name, since a stopped app gets a new id at its next deploy. A start with no time zone is UTC, as
+    the report's days are, whatever the container's local time zone is."""
+    found: dict[str, float] = {}
+    for row in rows:
+        if row.description == app_name:
+            start = row.interval_start
+            start = start.replace(tzinfo=timezone.utc) if start.tzinfo is None else start.astimezone(timezone.utc)
+            day = start.strftime("%Y-%m-%d")
+            found[day] = found.get(day, 0.0) + float(row.cost)
+    return found
+
+
+def sandbox_usd_on(app_by_day: dict[str, float], usages: list[Usage]) -> float:
+    """The sandboxes' costs, deleted machines' included, on the days the controller app was billed."""
+    return sum(usd for u in usages for d, usd in u.cost_by_day.items() if d in app_by_day)
+
+
+def controller_usd(app_by_day: dict[str, float], usages: list[Usage]) -> float:
+    """The controller's own cost on the billed days: the controller app's bill, which includes its
+    sandboxes, minus the sandboxes' costs on those days, and never below 0. The bill and the per-tag
+    stats are separate reports, so they can disagree (§6.5)."""
+    return max(0.0, sum(app_by_day.values()) - sandbox_usd_on(app_by_day, usages))

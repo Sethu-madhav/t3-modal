@@ -452,7 +452,7 @@ describe("CLI commands against a live loopback local API", () => {
     expect(lines.find((l) => l.startsWith("dev "))).toEndWith("  $1.23 this month");
     expect(lines.find((l) => l.startsWith("ci "))).toEndWith("  $0.00 this month");
 
-    expect(s.stdout()).toEndWith("\nTotal this month: $1.23\n");
+    expect(s.stdout()).toEndWith("\nTotal this month: $1.23\nController cost is unavailable.\n");
 
     const l = captureIo();
     expect(await runCli(["list"], { env: cliEnv(), io: l.io, clock: () => now })).toBe(0);
@@ -473,13 +473,34 @@ describe("CLI commands against a live loopback local API", () => {
     const s = captureIo();
     expect(await runCli(["status"], { env: cliEnv(), io: s.io, clock: () => now })).toBe(0);
     expect(s.stdout()).toEndWith(
-      "  $1.00 this month\nTotal this month: $2.01, including $0.25 for deleted machines and $0.75 for other machines\n",
+      "  $1.00 this month\nTotal this month: $2.01, including $0.25 for deleted machines and $0.75 for other machines\nController cost is unavailable.\n",
     );
 
     usageReport = { ...usageReport, machines: usageReport.machines.slice(0, 2), totalUsd: 1.75 };
     const only = captureIo();
     expect(await runCli(["status"], { env: cliEnv(), io: only.io, clock: () => now })).toBe(0);
-    expect(only.stdout()).toEndWith("\nTotal this month: $1.75, including $0.75 for other machines\n");
+    expect(only.stdout()).toEndWith("\nTotal this month: $1.75, including $0.75 for other machines\nController cost is unavailable.\n");
+  });
+
+  test("status shows the controller's own cost as a separate estimate, or says it is unavailable", async () => {
+    usageReport = { statsUntil: now, machines: [], totalUsd: 0, controllerUsd: 0.375 };
+    const s = captureIo();
+    expect(await runCli(["status"], { env: cliEnv(), io: s.io, clock: () => now })).toBe(0);
+    expect(s.stdout()).toBe(
+      "No machines.\nTotal this month: $0.00\nController: about $0.38 this month to yesterday, outside the budget\n",
+    );
+
+    usageReport = { statsUntil: now, machines: [], totalUsd: 0, controllerUsd: 0 };
+    const zero = captureIo();
+    expect(await runCli(["status"], { env: cliEnv(), io: zero.io, clock: () => now })).toBe(0);
+    expect(zero.stdout()).toEndWith("\nController: about $0.00 this month to yesterday, outside the budget\n");
+
+    for (const controllerUsd of [null, undefined]) {
+      usageReport = { statsUntil: now, machines: [], totalUsd: 0, controllerUsd };
+      const u = captureIo();
+      expect(await runCli(["status"], { env: cliEnv(), io: u.io, clock: () => now })).toBe(0);
+      expect(u.stdout()).toEndWith("\nController cost is unavailable.\n");
+    }
   });
 
   test("status with a name shows that machine's cost this month", async () => {
@@ -524,7 +545,7 @@ describe("CLI commands against a live loopback local API", () => {
     };
     const empty = captureIo();
     expect(await runCli(["status"], { env: cliEnv(), io: empty.io, clock: () => now })).toBe(0);
-    expect(empty.stdout()).toBe("No machines.\nTotal this month: $0.45, including $0.45 for deleted machines\n");
+    expect(empty.stdout()).toBe("No machines.\nTotal this month: $0.45, including $0.45 for deleted machines\nController cost is unavailable.\n");
 
     expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
     usageReport = {
@@ -535,7 +556,7 @@ describe("CLI commands against a live loopback local API", () => {
     const s = captureIo();
     expect(await runCli(["status"], { env: cliEnv(), io: s.io, clock: () => now })).toBe(0);
     expect(s.stdout()).not.toContain("old");
-    expect(s.stdout()).toEndWith("  $2.00 this month\nTotal this month: $2.45, including $0.45 for deleted machines\n");
+    expect(s.stdout()).toEndWith("  $2.00 this month\nTotal this month: $2.45, including $0.45 for deleted machines\nController cost is unavailable.\n");
   });
 
   test("a wake refusal that lacks the spend or the budget falls back to the controller's message and the --force hint", async () => {

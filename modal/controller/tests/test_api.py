@@ -3,6 +3,7 @@
 import asyncio
 import json
 import secrets
+import threading
 
 import pytest
 from fastapi.routing import APIRoute
@@ -73,6 +74,12 @@ class FakeCloud:
         self.billed: dict[tuple[str, int], float] = {}  # (machine id, hour start in ms) -> dollars
         self.cost_calls: list[tuple[int, int]] = []  # (since, until) of each stats call
         self.costs_error: Exception | None = None
+        self.app_billed: dict[str, float] = {}  # UTC day -> the controller app's billed dollars that day
+        self.billing_calls: list[tuple[int, int]] = []  # (since, until) of each billing report read
+        self.billing_error: Exception | None = None
+        # While set, each billing read signals billing_started, then waits for billing_gate, as a slow report does.
+        self.billing_gate: threading.Event | None = None
+        self.billing_started = threading.Event()
         # The kinds whose Secret each next create_sandbox finds gone, as when a PUT /credentials deletes
         # the Secret and creates it again, and the extra kinds each next credentials() lists though
         # their Secret is already gone.
@@ -144,6 +151,23 @@ class FakeCloud:
             if since_ms <= hour_ms < until_ms:
                 found[machine_id] = found.get(machine_id, 0.0) + usd
         return found
+
+    def app_cost_by_day(self, *, since_ms: int, until_ms: int) -> dict[str, float]:
+        """As Modal's daily billing report for the controller app: whole UTC days from since_ms's day,
+        leaving out the day until_ms falls in, at most 31 days."""
+        from t3modal_controller.usage import day_key, day_start
+
+        assert since_ms == day_start(since_ms), since_ms
+        self.billing_calls.append((since_ms, until_ms))
+        self.billing_started.set()
+        if self.billing_gate is not None:
+            assert self.billing_gate.wait(10), "the test never opened the billing gate"
+        if self.billing_error:
+            raise self.billing_error
+        if not 0 < until_ms - since_ms <= 31 * 86_400_000:
+            raise RuntimeError("Billing report range limit exceeded. Daily reports cannot span more than 31 days.")
+        first, last = day_key(since_ms), day_key(until_ms)
+        return {d: usd for d, usd in self.app_billed.items() if first <= d < last}
 
     def create_sandbox(self, *, t3_version: str, image_id: str | None, args: dict, env: dict[str, str], credentials: list[str]) -> str:
         if self.fail_with:
