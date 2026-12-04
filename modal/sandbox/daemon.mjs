@@ -1132,37 +1132,60 @@ import { backup, DatabaseSync as DatabaseSync2 } from "node:sqlite";
 var DB_BACKUP_NAME = "statev2.backup.sqlite";
 var DB_BACKUP_MARKER_NAME = "db-backup.marker";
 var DEFAULT_BACKUP_TIMEOUT_MS = 5000;
+var TEMP_SUFFIX = /\.tmp(-journal|-wal|-shm)?$/;
 async function backupDatabase(opts) {
   const backupPath = join3(opts.stateDir, DB_BACKUP_NAME);
   const markerPath = join3(opts.stateDir, DB_BACKUP_MARKER_NAME);
   rmSync4(markerPath, { force: true });
-  if (!existsSync2(opts.dbPath)) {
+  let sourceDb;
+  try {
+    sourceDb = new DatabaseSync2(opts.dbPath, {
+      readOnly: true,
+      timeout: opts.timeoutMs ?? DEFAULT_BACKUP_TIMEOUT_MS
+    });
+  } catch (e) {
+    if (existsSync2(opts.dbPath))
+      throw e;
     clearDatabaseBackup(opts.stateDir);
     return "missing";
   }
-  mkdirSync4(opts.stateDir, { recursive: true });
   const backupTmp = join3(opts.stateDir, `${DB_BACKUP_NAME}.${process.pid}.tmp`);
   const markerTmp = join3(opts.stateDir, `${DB_BACKUP_MARKER_NAME}.${process.pid}.tmp`);
-  const runBackup = opts.backupFn ?? ((sourceDb, destPath) => backup(sourceDb, destPath));
-  rmSync4(backupTmp, { force: true });
-  const sourceDb = new DatabaseSync2(opts.dbPath, { timeout: opts.timeoutMs ?? DEFAULT_BACKUP_TIMEOUT_MS });
+  const runBackup = opts.backupFn ?? ((db, destPath) => backup(db, destPath));
+  let renamed = false;
   try {
+    mkdirSync4(opts.stateDir, { recursive: true });
+    removeWithSidecars(backupTmp);
+    writeFileSync5(backupTmp, "", { mode: 384, flag: "wx" });
+    chmodSync2(backupTmp, 384);
     await runBackup(sourceDb, backupTmp);
     chmodSync2(backupTmp, 384);
     renameSync3(backupTmp, backupPath);
+    renamed = true;
     rmSync4(markerTmp, { force: true });
     writeFileSync5(markerTmp, `${DB_BACKUP_NAME}
 `, { mode: 384 });
     renameSync3(markerTmp, markerPath);
     return "backed_up";
   } catch (e) {
-    rmSync4(backupTmp, { force: true });
-    rmSync4(markerTmp, { force: true });
-    rmSync4(markerPath, { force: true });
+    bestEffort(() => removeWithSidecars(backupTmp));
+    if (renamed)
+      bestEffort(() => removeWithSidecars(backupPath));
+    bestEffort(() => rmSync4(markerTmp, { force: true }));
+    bestEffort(() => rmSync4(markerPath, { force: true }));
     throw e;
   } finally {
     sourceDb.close();
   }
+}
+function removeWithSidecars(path) {
+  for (const suffix of ["", "-journal", "-wal", "-shm"])
+    rmSync4(`${path}${suffix}`, { force: true });
+}
+function bestEffort(fn) {
+  try {
+    fn();
+  } catch {}
 }
 function clearDatabaseBackup(stateDir) {
   rmSync4(join3(stateDir, DB_BACKUP_MARKER_NAME), { force: true });
@@ -1176,7 +1199,7 @@ function clearDatabaseBackup(stateDir) {
   const backupPrefix = `${DB_BACKUP_NAME}.`;
   const markerPrefix = `${DB_BACKUP_MARKER_NAME}.`;
   for (const name of entries) {
-    if (name.endsWith(".tmp") && (name.startsWith(backupPrefix) || name.startsWith(markerPrefix))) {
+    if (TEMP_SUFFIX.test(name) && (name.startsWith(backupPrefix) || name.startsWith(markerPrefix))) {
       rmSync4(join3(stateDir, name), { force: true });
     }
   }

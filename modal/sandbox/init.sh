@@ -97,7 +97,7 @@ set_up_github() {
 # stale hold, PID, and temp backup files and keep the last 1 MiB of each log before starting the loops.
 clean_boot_state() {
   rm -f "$STATE"/*.hold "$STATE"/*.pid "$STATE"/*.pid.tmp \
-    "$STATE"/statev2.backup.sqlite.*.tmp "$STATE"/db-backup.marker.*.tmp "$DOCKER_PID"
+    "$STATE"/statev2.backup.sqlite.*.tmp* "$STATE"/db-backup.marker.*.tmp "$DOCKER_PID"
   for f in "$LOGS"/*.log; do
     [ -f "$f" ] || continue
     size=$(wc -c <"$f" | tr -d ' ')
@@ -120,15 +120,15 @@ restore_db_backup() {
     return 0
   fi
   name=$(head -n 1 "$DB_BACKUP_MARKER" | tr -d '\r')
-  extra=$(sed -n '2p' "$DB_BACKUP_MARKER")
+  lines=$(awk 'END { print NR }' "$DB_BACKUP_MARKER")
+  # The marker holds exactly 1 line naming a *.sqlite file in $STATE. Anything else, such as a
+  # second line, a path, or a name like config.json or db-backup.marker, is ignored.
   case "$name" in
-    ""|"."|".."|*[!A-Za-z0-9._-]*)
-      echo "$(date -u +%FT%TZ) ignoring invalid database backup marker" >>"$LOGS/supervisor.log"
-      rm -f "$DB_BACKUP_MARKER"
-      return 0
-      ;;
+    ""|.sqlite|*[!A-Za-z0-9._-]*) valid=0 ;;
+    *.sqlite) valid=1 ;;
+    *) valid=0 ;;
   esac
-  if [ -n "$extra" ]; then
+  if [ "$valid" -ne 1 ] || [ "$lines" -gt 1 ]; then
     echo "$(date -u +%FT%TZ) ignoring invalid database backup marker" >>"$LOGS/supervisor.log"
     rm -f "$DB_BACKUP_MARKER"
     return 0
@@ -140,23 +140,20 @@ restore_db_backup() {
     return 0
   fi
   db_dir=$(dirname "$T3_DB")
-  created_dir=0
   if [ ! -d "$db_dir" ]; then
     if ! mkdir -p "$db_dir" 2>/dev/null; then
       echo "$(date -u +%FT%TZ) database restore from $name failed" >>"$LOGS/supervisor.log"
       return 0
     fi
-    created_dir=1
+    # Chown right away, so a failed mv below never leaves root-owned directories for T3.
+    chown "$T3_USER:$T3_USER" "$T3_HOME/.t3" "$db_dir" 2>/dev/null ||
+      echo "$(date -u +%FT%TZ) chown $db_dir exited with $?" >>"$LOGS/supervisor.log"
   fi
   if [ -d "$T3_DB" ] || ! mv -f "$backup" "$T3_DB" 2>/dev/null; then
     echo "$(date -u +%FT%TZ) database restore from $name failed" >>"$LOGS/supervisor.log"
     return 0
   fi
   rm -f "$T3_DB-wal" "$T3_DB-shm" "$T3_DB-journal" "$DB_BACKUP_MARKER"
-  if [ "$created_dir" -eq 1 ]; then
-    chown "$T3_USER:$T3_USER" "$T3_HOME/.t3" "$db_dir" 2>/dev/null ||
-      echo "$(date -u +%FT%TZ) chown $db_dir exited with $?" >>"$LOGS/supervisor.log"
-  fi
   chown "$T3_USER:$T3_USER" "$T3_DB" 2>/dev/null ||
     echo "$(date -u +%FT%TZ) chown $T3_DB exited with $?" >>"$LOGS/supervisor.log"
   echo "$(date -u +%FT%TZ) restored database from $name" >>"$LOGS/supervisor.log"

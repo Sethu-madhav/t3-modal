@@ -289,6 +289,7 @@ def test_auto_memory_sleep_db_restore_read_speed_and_docker(controller):
 
         # Open question 21: Docker image survival after memory sleep.
         docker_after_memory = check_docker_image(sb2, docker_token, "after memory sleep")
+        assert docker_after_memory, "Docker image t3modal-it:v1 did not survive the memory sleep"
 
         # 2. Force a fresh boot from a memory-sleep image carrying the database backup marker.
         # Update the database while T3 stays running, age memoryChainStartedAt past 6 days so the
@@ -347,6 +348,7 @@ def test_auto_memory_sleep_db_restore_read_speed_and_docker(controller):
 
         # Open question 21: Docker image survival after disk sleep.
         docker_after_disk = check_docker_image(sb3, docker_token, "after disk sleep")
+        assert docker_after_disk, "Docker image t3modal-it:v1 did not survive the disk sleep"
 
         log(
             f"SUMMARY mem_read=({mem_read_1:.1f}, {mem_read_2:.1f}, drop={mem_read_dropped:.1f}) MiB/s "

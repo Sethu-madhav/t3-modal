@@ -343,7 +343,17 @@ def test_boot_cleanup_removes_stale_hold_pid_and_docker_pid_files(tmp_path):
     logs = tmp_path / "logs"
     state.mkdir()
     logs.mkdir()
-    for name in ("t3.hold", "t3.pid", "daemon.pid", "t3.pid.tmp", "statev2.backup.sqlite.42.tmp", "db-backup.marker.42.tmp"):
+    for name in (
+        "t3.hold",
+        "t3.pid",
+        "daemon.pid",
+        "t3.pid.tmp",
+        "statev2.backup.sqlite.42.tmp",
+        "statev2.backup.sqlite.42.tmp-journal",
+        "statev2.backup.sqlite.42.tmp-wal",
+        "statev2.backup.sqlite.42.tmp-shm",
+        "db-backup.marker.42.tmp",
+    ):
         (state / name).write_text("123\n")
     (state / "config.json").write_text('{"t3Token":"keep"}\n')
     (state / "statev2.backup.sqlite").write_text("valid-backup")
@@ -358,6 +368,9 @@ def test_boot_cleanup_removes_stale_hold_pid_and_docker_pid_files(tmp_path):
     assert not (state / "daemon.pid").exists()
     assert not (state / "t3.pid.tmp").exists()
     assert not (state / "statev2.backup.sqlite.42.tmp").exists()
+    assert not (state / "statev2.backup.sqlite.42.tmp-journal").exists()
+    assert not (state / "statev2.backup.sqlite.42.tmp-wal").exists()
+    assert not (state / "statev2.backup.sqlite.42.tmp-shm").exists()
     assert not (state / "db-backup.marker.42.tmp").exists()
     assert not docker_pid.exists()
     assert (state / "config.json").read_text() == '{"t3Token":"keep"}\n'
@@ -489,7 +502,6 @@ def test_restore_db_backup_replaces_database_removes_sidecars_and_passes_integri
     assert chown_calls.read_text().splitlines() == [f"t3:t3 {db}"]
     [line] = (logs / "supervisor.log").read_text().splitlines()
     assert line.endswith(" restored database from statev2.backup.sqlite")
-
     con = sqlite3.connect(db)
     try:
         assert con.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
@@ -514,7 +526,12 @@ def test_restore_db_backup_runs_before_supervise_t3_in_init_sh():
         "path_traversal",
         "dot",
         "dotdot",
+        "dot_sqlite",
+        "self_marker",
+        "non_sqlite",
         "multiline",
+        "blank_line_2_multiline",
+        "trailing_blank_line",
         "symlink_marker",
         "symlink_target",
         "missing_backup",
@@ -540,9 +557,23 @@ def test_restore_db_backup_ignores_invalid_or_missing_markers_without_touching_l
         marker.write_text(".\n")
     elif case == "dotdot":
         marker.write_text("..\n")
+    elif case == "dot_sqlite":
+        make_sqlite(state / ".sqlite", "dot")
+        marker.write_text(".sqlite\n")
+    elif case == "self_marker":
+        marker.write_text("db-backup.marker\n")
+    elif case == "non_sqlite":
+        (state / "config.json").write_text('{"t3Token":"secret"}\n')
+        marker.write_text("config.json\n")
     elif case == "multiline":
         make_sqlite(state / "statev2.backup.sqlite", "backup")
         marker.write_text("statev2.backup.sqlite\nextra")
+    elif case == "blank_line_2_multiline":
+        make_sqlite(state / "statev2.backup.sqlite", "backup")
+        marker.write_text("statev2.backup.sqlite\n\nextra\n")
+    elif case == "trailing_blank_line":
+        make_sqlite(state / "statev2.backup.sqlite", "backup")
+        marker.write_text("statev2.backup.sqlite\n\n")
     elif case == "symlink_marker":
         make_sqlite(state / "statev2.backup.sqlite", "backup")
         real = state / "real.marker"
@@ -615,3 +646,24 @@ def test_restore_db_backup_creates_userdata_directory_when_missing(tmp_path):
     con.close()
     [line] = (logs / "supervisor.log").read_text().splitlines()
     assert line.endswith(" restored database from statev2.backup.sqlite")
+
+
+def test_restore_db_backup_chowns_newly_created_userdata_even_when_move_fails(tmp_path):
+    home = tmp_path / "home"
+    state = home / ".t3modal"
+    db = home / ".t3" / "userdata" / "statev2.sqlite"
+    bin_dir = tmp_path / "bin"
+    state.mkdir(parents=True)
+    bin_dir.mkdir(parents=True)
+    backup = state / "statev2.backup.sqlite"
+    make_sqlite(backup, "from-empty-home")
+    (state / "db-backup.marker").write_text("statev2.backup.sqlite\n")
+    mv_stub = bin_dir / "mv"
+    mv_stub.write_text(f"#!{DASH}\nexit 1\n")
+    mv_stub.chmod(0o755)
+
+    _, _, logs, chown_calls = run_restore_db_backup(tmp_path)
+
+    assert chown_calls.read_text().splitlines() == [f"t3:t3 {home / '.t3'} {db.parent}"]
+    [line] = (logs / "supervisor.log").read_text().splitlines()
+    assert line.endswith(" database restore from statev2.backup.sqlite failed")
