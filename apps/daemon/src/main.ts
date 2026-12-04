@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { createHeartbeat } from "./heartbeat.ts";
 import { createIdle } from "./idle.ts";
 import { createProvisioner } from "./provision.ts";
-import { loadRestored } from "./restored.ts";
+import { loadRestored, sandboxStart } from "./restored.ts";
 import { createRestarter, KILL_AFTER_MS, START_TIMEOUT_MS } from "./restart.ts";
 import { createDaemon } from "./server.ts";
 import { createSleeper } from "./sleep.ts";
@@ -35,7 +35,13 @@ const restoredPath = join(home, ".t3modal", "restored.json");
 // A daemon restart on a restored sandbox keeps the restored sandbox id and start time (§4.4).
 const savedRestore = loadRestored(restoredPath, bootId);
 const sandboxId = savedRestore?.sandboxId ?? env.MODAL_SANDBOX_ID;
-const startedAt = savedRestore?.startedAt ?? Date.now();
+// Every rollover check counts from this, so a daemon restart never makes the machine look younger (§9.6).
+const startedAt = sandboxStart({
+  saved: savedRestore,
+  env: process.env.T3MODAL_STARTED_AT,
+  now: Date.now(),
+  uptimeMs: Number(readFileSync("/proc/uptime", "utf8").split(" ")[0]) * 1000,
+});
 const configPath = join(home, ".t3modal", "config.json");
 const dbPath = join(home, ".t3", "userdata", "statev2.sqlite");
 const idle = createIdle({

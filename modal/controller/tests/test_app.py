@@ -653,3 +653,74 @@ def test_the_modal_sdk_is_pinned_to_one_exact_version():
 
     assert [d for d in deps if re.match(r"modal\b", d)] == [f"modal=={modal.__version__}"]
     assert re.search(rf"^modal=={re.escape(modal.__version__)} \\$", (root / "requirements.lock").read_text(), re.M)
+
+
+def rollover(app):
+    from t3modal_controller.machines import Endpoint
+
+    return app.ModalCloud().rollover("sb-2", Endpoint(url="https://daemon.example", token="tok"), "secret")
+
+
+@pytest.mark.parametrize(("status", "result"), [(200, "started"), (204, "failed"), (409, "busy"), (404, "too_old"), (500, "failed")])
+def test_a_rollover_call_asks_the_daemon_once_and_maps_its_answer(monkeypatch, status, result):
+    import app
+
+    seen, _ = stub_daemon(monkeypatch, answers=[status, 200])
+
+    assert rollover(app) == result
+    assert len(seen) == 1
+    assert seen[0].get_method() == "POST"
+    assert seen[0].full_url == "https://daemon.example/rollover?_modal_connect_token=tok"
+    assert seen[0].get_header("Authorization") == "Bearer secret"
+    assert seen[0].timeout_used == 15
+
+
+def test_a_rollover_call_raises_when_the_daemon_cant_be_reached(monkeypatch):
+    import app
+
+    stub_daemon(monkeypatch, answers=[None])
+
+    with pytest.raises(OSError):
+        rollover(app)
+
+
+class FakeProcess:
+    def __init__(self, code):
+        self.returncode = None
+        self.code = code
+
+    def wait(self):
+        self.returncode = self.code
+
+
+def stub_exec(monkeypatch, code):
+    import modal
+
+    calls = []
+
+    class Sandbox:
+        def exec(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return FakeProcess(code)
+
+    monkeypatch.setattr(modal.Sandbox, "from_id", staticmethod(lambda sandbox_id: Sandbox()))
+    return calls
+
+
+def test_clearing_the_backup_marker_removes_it_in_the_sandbox(monkeypatch):
+    import app
+
+    calls = stub_exec(monkeypatch, 0)
+
+    app.ModalCloud().clear_db_backup("sb-2")
+
+    assert calls == [(("rm", "-f", "/home/t3/.t3modal/db-backup.marker"), {"timeout": 30})]
+
+
+def test_clearing_the_backup_marker_raises_when_rm_fails(monkeypatch):
+    import app
+
+    stub_exec(monkeypatch, 1)
+
+    with pytest.raises(RuntimeError):
+        app.ModalCloud().clear_db_backup("sb-2")

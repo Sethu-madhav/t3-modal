@@ -816,3 +816,27 @@ test("a failure of /proc/stat is logged again after it worked in between", async
 
   assert.equal(logs.filter((l) => l.startsWith("CPU load unavailable")).length, 2);
 });
+
+test("a person's event, even during an agent's turn, and a keep-awake restart the person idle time, and an agent's work doesn't", async () => {
+  const { idle, db, t3, after } = await tracker();
+  await after(60_000);
+  assert.equal(idle.personIdleMs(), 60_000);
+
+  t3.threads = [runningThread("thread-1")];
+  await after(5_000);
+  assert.equal(idle.status().busy, true);
+  assert.equal(idle.personIdleMs(), 65_000);
+
+  // A person who writes while the agent works counts.
+  db.event("thread.visited");
+  await after(5_000);
+  assert.equal(idle.status().busy, true);
+  assert.equal(idle.personIdleMs(), 0);
+
+  await after(5_000);
+  idle.keepAwake(10);
+  assert.equal(idle.personIdleMs(), 0);
+  await after(5_000);
+  idle.keepAwake(0);
+  assert.equal(idle.personIdleMs(), 5_000);
+});

@@ -16,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from .controller import Cloud, ConnectFailed, Controller, InvalidBudget, InvalidCredential, InvalidName, InvalidT3Version, UnknownCredentialKind, credential_keys
-from .machines import BudgetExceeded, Busy, NotRunning, StaleSandbox
+from .machines import BudgetExceeded, Busy, NotRunning, StaleSandbox, rollover_at
 from .lease import StateLocked
 from .signing import Nonces, Refused, check
 from .sizes import UnknownSize
@@ -87,7 +87,8 @@ def signed_path(scope: dict[str, Any]) -> str:
 def machine_view(m) -> dict[str, Any]:
     doc = m.to_json()
     keys = ("id", "name", "size", "pendingSize", "power", "sandboxId", "endpoints", "images", "failedImages", "restoredFromPrevious", "stoppedAt", "error", "lastHeartbeatAt", "nextDueAt", "keepAwakeUntil", "memoryFallbacks", "lastSleep", "lastSleepOpId")
-    return {k: doc[k] for k in keys}
+    # The latest time the machine rolls over, even if an agent is working. The laptop warns 20 minutes before (§9.6).
+    return {**{k: doc[k] for k in keys}, "rolloverAt": rollover_at(m)}
 
 
 def create_api(

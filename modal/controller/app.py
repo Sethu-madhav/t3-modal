@@ -30,7 +30,7 @@ SNAPSHOT_TIMEOUT_S = 600
 # CONTROLLER_REVISION: bump it by 1 on every change to what the controller deploys, so setup
 # redeploys (§6.1). That covers modal/controller, modal/sandbox/daemon.mjs, modal/sandbox/init.sh
 # and the machine image's build, because the image copies modal/sandbox in at deploy.
-REVISION = "25"
+REVISION = "26"
 CLAUDE_CODE_VERSION = "2.1.329"  # pinned per release (§7.1)
 NODE_VERSION = "22.23.5"  # pinned per release (§7.1), as NodeSource's nodejs package NODE_VERSION-1nodesource1
 STATE_ROOT = "/state"
@@ -198,6 +198,20 @@ class ModalCloud:
         with urllib.request.urlopen(_daemon_request(daemon, machine_secret, "/backup/done", {}), timeout=15) as reply:
             if reply.status != 200:
                 raise http.client.HTTPException(f"POST /backup/done answered {reply.status}")
+
+    def rollover(self, sandbox_id: str, daemon, machine_secret: str) -> str:
+        # One call a minute from the timer, so a transport error raises and the timer counts it as no answer.
+        try:
+            with urllib.request.urlopen(_daemon_request(daemon, machine_secret, "/rollover", {}), timeout=15) as reply:
+                return "started" if reply.status == 200 else "failed"
+        except urllib.error.HTTPError as e:
+            return {409: "busy", 404: "too_old"}.get(e.code, "failed")
+
+    def clear_db_backup(self, sandbox_id: str) -> None:
+        process = modal.Sandbox.from_id(sandbox_id).exec("rm", "-f", "/home/t3/.t3modal/db-backup.marker", timeout=30)
+        process.wait()
+        if process.returncode != 0:
+            raise RuntimeError(f"removing the backup marker exited {process.returncode}")
 
     def memory_snapshot(self, sandbox_id: str) -> str:
         # Modal waits up to 55 s for it, with no way to set a longer limit. Phase 0 measured 3.4 s.

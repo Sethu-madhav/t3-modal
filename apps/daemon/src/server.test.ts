@@ -1269,3 +1269,33 @@ test("POST /backup/done requires the machine secret", async () => {
   assert.equal((await post("/backup/done", undefined, "wrong")).status, 401);
   assert.equal((await post("/drain")).status, 409);
 });
+
+test("POST /rollover starts a forced rollover and a second call joins it", async () => {
+  const { post, sleeper } = await daemon({ sleepOverrides: { timers: { drainTimeoutMs: 60_000 } } });
+
+  const first = await post("/rollover");
+  assert.equal(first.status, 200);
+  assert.deepEqual(await first.json(), { rollover: "started" });
+  assert.equal(sleeper!.status().drain?.wakeAfter, true);
+
+  const second = await post("/rollover");
+  assert.equal(second.status, 200);
+  assert.deepEqual(await second.json(), { rollover: "joined" });
+});
+
+test("POST /rollover answers 409 busy during a checkpoint hold", async () => {
+  const { post } = await daemon({ sleepOverrides: { timers: { drainTimeoutMs: 60_000 } } });
+  assert.equal((await post("/backup")).status, 200);
+
+  const r = await post("/rollover");
+
+  assert.equal(r.status, 409);
+  assert.deepEqual(await r.json(), { error: "busy" });
+});
+
+test("POST /rollover requires the machine secret", async () => {
+  const { post, sleeper } = await daemon();
+
+  assert.equal((await post("/rollover", undefined, "wrong")).status, 401);
+  assert.equal(sleeper!.status().phase, "active");
+});

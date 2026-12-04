@@ -35,7 +35,7 @@ chown "$T3_USER:$T3_USER" "$STATE"
 T3_KEEPS="CLAUDE_CODE_OAUTH_TOKEN GH_TOKEN"
 # DAEMON_KEEPS: the variables the daemon reads, the names in apps/daemon/src/main.ts. Neither token
 # is among them, so a sign-in the daemon runs, such as gh auth login, never meets GH_TOKEN.
-DAEMON_KEEPS="T3MODAL_MACHINE_ID T3MODAL_MACHINE_SECRET T3MODAL_CONTROLLER_URL MODAL_SANDBOX_ID"
+DAEMON_KEEPS="T3MODAL_MACHINE_ID T3MODAL_MACHINE_SECRET T3MODAL_CONTROLLER_URL T3MODAL_STARTED_AT MODAL_SANDBOX_ID"
 
 # keep_only <name...>: unsets every exported variable but these. It handles names only, so no value
 # reaches a command line. env -0 ends each variable with a NUL, and tr turns the newlines inside

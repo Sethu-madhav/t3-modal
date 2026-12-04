@@ -16,6 +16,9 @@ WAKE_AFTER_GAP_MS = 10 * 60_000  # a sleep with wakeAfter wakes a machine at mos
 MEMORY_CHAIN_MS = 6 * 24 * 3600_000  # Modal keeps a chain's memory snapshots 7 days from its first, so stop at 6 (§4.4)
 CHECKPOINT_AFTER_MS = 2 * 3600_000  # a machine running this long since its last snapshot gets a checkpoint (§9.7)
 CHECKPOINT_RETRY_MS = 15 * 60_000  # the timer tries a failed checkpoint again this long after it began (§9.7)
+ROLLOVER_FORCED_MS = (23 * 60 + 40) * 60_000  # the daemon rolls a sandbox this old over even if an agent works (§9.6)
+ROLLOVER_CALL_MS = (23 * 60 + 45) * 60_000  # the timer asks the daemon of a sandbox this old to roll over (§9.6)
+ROLLOVER_TAKEOVER_MS = (23 * 60 + 50) * 60_000  # from this age the controller rolls over a sandbox its daemon won't (§9.6)
 DEAD_MARK_MS = 20 * 60_000  # a stopping or checkpointing mark this old means its worker died (§6.2)
 
 Power = Literal["starting", "running", "stopping", "stopped"]  # stopping while a sleep's snapshot runs
@@ -472,10 +475,24 @@ def checkpointing(m: Machine, *, now_ms: int) -> Machine:
     return replace(m, checkpointing_since=now_ms, checkpoint_tried_at=now_ms)
 
 
+def rollover_at(m: Machine) -> int | None:
+    """When a running machine rolls over at the latest, ms since epoch, or None if it isn't running (§9.6)."""
+    return m.started_at + ROLLOVER_FORCED_MS if m.power == "running" else None
+
+
+def rollover_is_due(m: Machine, *, now_ms: int) -> bool:
+    """Whether the timer asks the machine's daemon to roll over: its sandbox runs, is 23 hours 45
+    minutes old, and no sleep or checkpoint is under way (§9.6). The caller drops dead marks first."""
+    return m.power == "running" and m.checkpointing_since is None and now_ms - m.started_at >= ROLLOVER_CALL_MS
+
+
 def checkpoint_is_due(m: Machine, *, now_ms: int) -> bool:
     """Whether the machine has run for more than 2 hours since its sandbox started or its newest image
-    was taken (§9.7). An idle machine sleeps within about an hour, so this long awake counts as busy."""
+    was taken (§9.7). An idle machine sleeps within about an hour, so this long awake counts as busy.
+    A machine due a rollover gets none, since the rollover saves the disk."""
     if m.power != "running" or m.checkpointing_since is not None:
+        return False
+    if now_ms - m.started_at >= ROLLOVER_CALL_MS:
         return False
     if m.checkpoint_tried_at is not None and now_ms - m.checkpoint_tried_at < CHECKPOINT_RETRY_MS:
         return False

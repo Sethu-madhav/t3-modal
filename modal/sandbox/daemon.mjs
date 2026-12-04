@@ -213,6 +213,11 @@ function createIdle(opts) {
     lastUsedAt = opts.monotonic();
     hold();
   }
+  let lastPersonAt = opts.monotonic();
+  function personUse() {
+    lastPersonAt = opts.monotonic();
+    touch();
+  }
   function readCpu() {
     const fields = opts.readProcStat().split(`
 `)[0].trim().split(/\s+/).slice(1).map(Number);
@@ -372,7 +377,7 @@ function createIdle(opts) {
       saveKeepAwake(0);
       cpuLoad = 0;
       cpuPrev = null;
-      touch();
+      personUse();
     }
     lastSeenAt = now;
     return now;
@@ -381,11 +386,11 @@ function createIdle(opts) {
     const now = wallClock();
     saveKeepAwake(minutes === null ? Infinity : minutes > 0 ? now + minutes * 60000 : 0);
     if (minutes !== 0)
-      touch();
+      personUse();
   }
   function activity() {
     wallClock();
-    touch();
+    personUse();
   }
   function restored(newStartedAt) {
     startedAt = newStartedAt;
@@ -393,7 +398,7 @@ function createIdle(opts) {
     saveKeepAwake(0);
     cpuLoad = 0;
     cpuPrev = null;
-    touch();
+    personUse();
   }
   function schedule() {
     const now = wallClock();
@@ -416,9 +421,9 @@ function createIdle(opts) {
     } finally {
       t3db.close();
     }
-    if (agentsWorking())
-      return touch();
     if (personActed)
+      return personUse();
+    if (agentsWorking())
       return touch();
     if (kept)
       return touch();
@@ -453,11 +458,15 @@ function createIdle(opts) {
     wallClock();
     return opts.monotonic() - lastActivityAt;
   }
+  function personIdleMs() {
+    wallClock();
+    return opts.monotonic() - lastPersonAt;
+  }
   function activitySeq() {
     wallClock();
     return useSeq;
   }
-  return { tick, status, activity, keepAwake, schedule, restored, idleMs, activitySeq, resetIdle: hold };
+  return { tick, status, activity, keepAwake, schedule, restored, idleMs, activitySeq, resetIdle: hold, startedAt: () => startedAt, personIdleMs };
 }
 
 // apps/daemon/src/provision.ts
@@ -711,6 +720,14 @@ function loadRestored(path, bootId) {
     return null;
   return { sandboxId, startedAt };
 }
+function sandboxStart(input) {
+  if (input.saved)
+    return input.saved.startedAt;
+  const env = input.env !== undefined && /^[1-9][0-9]*$/.test(input.env) ? Number(input.env) : NaN;
+  if (Number.isSafeInteger(env) && env <= input.now)
+    return env;
+  return Number.isFinite(input.uptimeMs) ? input.now - input.uptimeMs : input.now;
+}
 
 // apps/daemon/src/restart.ts
 import { mkdirSync as mkdirSync3, readFileSync as readFileSync4, rmSync as rmSync3, writeFileSync as writeFileSync4 } from "node:fs";
@@ -856,6 +873,7 @@ var MAX_KEEP_AWAKE_MINUTES = 24 * 60;
 var PASSIVE_SLEEPER = {
   status: () => ({ phase: "active", drain: null }),
   drain: () => ({ ok: false, error: "busy" }),
+  rollover: () => ({ ok: false, error: "busy" }),
   sleepAck: () => ({ ok: false, error: "stale_sequence" }),
   notifyUse: () => {},
   beginMaintenance: () => () => {},
@@ -950,6 +968,10 @@ function createDaemon(opts) {
       return provisionRoute.restartT3(res);
     if (req.method === "POST" && path === "/backup")
       return void checkpointBackup(res, opts, sleeper);
+    if (req.method === "POST" && path === "/rollover") {
+      const result = sleeper.rollover();
+      return result.ok ? send(res, 200, { rollover: result.rollover }) : send(res, 409, { error: result.error });
+    }
     if (req.method === "POST" && path === "/backup/done")
       return send(res, 200, { released: sleeper.checkpointDone() });
     return send(res, 404, { error: "not_found" });
@@ -1232,6 +1254,8 @@ var DEFAULT_OP_POLL_MS = 2000;
 var DEFAULT_OP_TIMEOUT_MS = 20 * 60000;
 var DEFAULT_STOPPING_RECOVERY_MS = 5 * 60000;
 var DEFAULT_CHECKPOINT_HOLD_MS = 10 * 60000;
+var ROLLOVER_SOFT_MS = 23 * 60 * 60000;
+var ROLLOVER_FORCED_MS = (23 * 60 + 40) * 60000;
 var DEFAULT_POST_RETRY_DELAYS_MS = [2000, 4000];
 function defaultSync() {
   return new Promise((resolve, reject) => {
@@ -1271,6 +1295,8 @@ function createSleeper(opts) {
   let standbyActivitySeq = 0;
   let activeDrain = null;
   let drainActivitySeq = 0;
+  let drainKind = "sleep";
+  let drainStartedMono = 0;
   let lastSequence = 0;
   let maintenanceDepth = 0;
   let checkpointHoldUntil = null;
@@ -1370,6 +1396,8 @@ function createSleeper(opts) {
     });
   }
   function cancelToActive(reason) {
+    if (drainKind === "forced" && (phase === "draining" || phase === "quiescing"))
+      return;
     if (phase === "standby") {
       phase = "active";
       standbySince = null;
@@ -1399,11 +1427,19 @@ function createSleeper(opts) {
         cancelToActive("machine became active");
       }
     } else if (phase === "draining") {
-      const seq = opts.idle.activitySeq();
-      if (maintenanceDepth > 0 || opts.idle.status().busy || seq !== drainActivitySeq) {
+      if (drainCancelled(opts.idle.status(), opts.idle.activitySeq()))
         cancelToActive("machine became active");
-      }
     }
+  }
+  function agentsHold(idleStatus) {
+    return idleStatus.workingThreads + idleStatus.workingSubagents > 0 || idleStatus.agentsUnknown || idleStatus.cpuBusy;
+  }
+  function drainCancelled(idleStatus, seq) {
+    if (maintenanceDepth > 0)
+      return true;
+    if (drainKind === "rollover")
+      return agentsHold(idleStatus) || opts.idle.personIdleMs() <= opts.monotonic() - drainStartedMono;
+    return idleStatus.busy || seq !== drainActivitySeq;
   }
   async function recoverToActive(myRun, resetIdle, mode) {
     if (mode === "disk") {
@@ -1502,8 +1538,10 @@ function createSleeper(opts) {
       await waitMs(opPollMs, stopSignal);
     }
   }
-  function startDrain(wakeAfter, mode) {
+  function startDrain(wakeAfter, mode, kind = "sleep") {
     const myRun = ++runId;
+    drainKind = kind;
+    drainStartedMono = opts.monotonic();
     const cfg = readConfig();
     const now = opts.clock();
     const sequence = nextSequence();
@@ -1553,10 +1591,25 @@ function createSleeper(opts) {
     syncCancellation();
     if (myRun !== runId || phase !== "draining" || activeDrain === null)
       return;
-    const mode = activeDrain.mode;
+    let mode = activeDrain.mode;
     phase = "quiescing";
     opts.log(`quiescing for ${mode} sleep sequence ${activeDrain.sequence} (acked=${activeDrain.acked})`);
     try {
+      if (mode === "memory") {
+        try {
+          await backupDb();
+        } catch (e) {
+          if (drainKind !== "forced" || quiesceCancelled || myRun !== runId || closed)
+            throw e;
+          opts.log(`database backup failed, so the rollover sleeps to disk: ${e instanceof Error ? e.message : String(e)}`);
+          mode = "disk";
+          activeDrain = { ...activeDrain, mode };
+        }
+        if (quiesceCancelled || myRun !== runId || closed) {
+          await recoverToActive(myRun, false, mode);
+          return;
+        }
+      }
       if (mode === "disk") {
         await opts.stopAndHold(ac.signal);
         if (quiesceCancelled || myRun !== runId || closed) {
@@ -1565,12 +1618,6 @@ function createSleeper(opts) {
         }
         checkpointWal(opts.dbPath);
         safeClearBackup();
-        if (quiesceCancelled || myRun !== runId || closed) {
-          await recoverToActive(myRun, false, mode);
-          return;
-        }
-      } else {
-        await backupDb();
         if (quiesceCancelled || myRun !== runId || closed) {
           await recoverToActive(myRun, false, mode);
           return;
@@ -1616,6 +1663,24 @@ function createSleeper(opts) {
     const idleMs = opts.idle.idleMs();
     const cfg = readConfig();
     const defaultMode = cfg.memorySleep ? "memory" : "disk";
+    const age = opts.clock() - opts.idle.startedAt();
+    if (age >= ROLLOVER_FORCED_MS && maintenanceDepth === 0 && !checkpointHeld()) {
+      if (phase === "draining" && drainKind !== "forced") {
+        forceDrain();
+        return;
+      }
+      if (phase === "active" || phase === "standby") {
+        standbySince = null;
+        opts.log("rolling over even if the machine is busy");
+        startDrain(true, defaultMode, "forced");
+        return;
+      }
+    }
+    if ((phase === "active" || phase === "standby") && rolloverIsDue(idleStatus, cfg)) {
+      standbySince = null;
+      startDrain(idleStatus.keepAwakeForever || idleStatus.keepAwakeSecs > 0 || idleStatus.workDue, defaultMode, "rollover");
+      return;
+    }
     if (phase === "active") {
       if (maintenanceDepth === 0 && !idleStatus.busy && idleMs >= cfg.idleBeforeStandbyMs) {
         if (cfg.standbyMs > 0) {
@@ -1635,10 +1700,16 @@ function createSleeper(opts) {
         startDrain(false, defaultMode);
       }
     } else if (phase === "draining") {
-      if (maintenanceDepth > 0 || idleStatus.busy || seq !== drainActivitySeq) {
+      if (drainCancelled(idleStatus, seq))
         cancelToActive("machine became active");
-      }
     }
+  }
+  function rolloverIsDue(idleStatus, cfg) {
+    if (opts.clock() - opts.idle.startedAt() < ROLLOVER_SOFT_MS)
+      return false;
+    if (maintenanceDepth > 0 || checkpointHeld())
+      return false;
+    return !agentsHold(idleStatus) && opts.idle.personIdleMs() >= cfg.idleBeforeStandbyMs;
   }
   function drain(req = {}) {
     const wakeAfter = req.wakeAfter === true;
@@ -1664,6 +1735,28 @@ function createSleeper(opts) {
     startDrain(wakeAfter, mode);
     return { ok: true };
   }
+  function forceDrain() {
+    if (activeDrain === null)
+      return;
+    drainKind = "forced";
+    activeDrain = { ...activeDrain, wakeAfter: true };
+    opts.log(`rolling over sequence ${activeDrain.sequence} even if the machine is busy`);
+  }
+  function rollover() {
+    if (phase === "quiescing" || phase === "stopping")
+      return { ok: true, rollover: "joined" };
+    if (phase === "draining") {
+      if (drainKind !== "forced")
+        forceDrain();
+      return { ok: true, rollover: "joined" };
+    }
+    if (maintenanceDepth > 0 || checkpointHeld())
+      return { ok: false, error: "busy" };
+    standbySince = null;
+    opts.log("rolling over at the controller's request, even if the machine is busy");
+    startDrain(true, readConfig().memorySleep ? "memory" : "disk", "forced");
+    return { ok: true, rollover: "started" };
+  }
   function sleepAck(sequence) {
     syncCancellation();
     if (phase !== "draining" || activeDrain === null || activeDrain.sequence !== sequence) {
@@ -1680,6 +1773,8 @@ function createSleeper(opts) {
   }
   function beginMaintenance() {
     if (phase === "quiescing" || phase === "stopping")
+      return null;
+    if (phase === "draining" && drainKind === "forced")
       return null;
     if (phase === "standby" || phase === "draining")
       cancelToActive("maintenance");
@@ -1740,7 +1835,7 @@ function createSleeper(opts) {
     wakeDrain = null;
     wake?.();
   }
-  return { tick, drain, sleepAck, notifyUse, beginMaintenance, checkpointBackup, checkpointDone, restored, status, close };
+  return { tick, drain, rollover, sleepAck, notifyUse, beginMaintenance, checkpointBackup, checkpointDone, restored, status, close };
 }
 
 // apps/daemon/src/main.ts
@@ -1761,7 +1856,12 @@ var bootId = readFileSync6("/proc/sys/kernel/random/boot_id", "utf8").trim();
 var restoredPath = join4(home, ".t3modal", "restored.json");
 var savedRestore = loadRestored(restoredPath, bootId);
 var sandboxId = savedRestore?.sandboxId ?? env.MODAL_SANDBOX_ID;
-var startedAt = savedRestore?.startedAt ?? Date.now();
+var startedAt = sandboxStart({
+  saved: savedRestore,
+  env: process.env.T3MODAL_STARTED_AT,
+  now: Date.now(),
+  uptimeMs: Number(readFileSync6("/proc/uptime", "utf8").split(" ")[0]) * 1000
+});
 var configPath = join4(home, ".t3modal", "config.json");
 var dbPath = join4(home, ".t3", "userdata", "statev2.sqlite");
 var idle = createIdle({

@@ -10,7 +10,7 @@ import traceback
 from collections.abc import Callable, MutableMapping
 from typing import Any, Protocol
 
-from .machines import WOULD_BOOT, BudgetExceeded, Busy, Endpoint, IllegalTransition, Image, LastSleep, Machine, NotDue, StaleSandbox, TooSoon, can_restore, can_sleep_in_memory, check_connectable, check_idle, checkpoint_failed, checkpoint_is_due, checkpointed, checkpointing, disk_saved, due_checkpointing, due_wake_undone, end_failed, ending, heartbeat, memory_sleep_failed, memory_slept, new_machine, reconnected, resized, restore_failed, sleep_failed, slept, start_failed, started, stopping, terminated, wake_after_undone, waking, without_dead_marks, work_is_due
+from .machines import ROLLOVER_TAKEOVER_MS, WOULD_BOOT, BudgetExceeded, Busy, Endpoint, IllegalTransition, Image, LastSleep, Machine, NotDue, StaleSandbox, TooSoon, can_restore, can_sleep_in_memory, check_connectable, check_idle, checkpoint_failed, checkpoint_is_due, checkpointed, checkpointing, disk_saved, due_checkpointing, due_wake_undone, end_failed, ending, heartbeat, memory_sleep_failed, memory_slept, new_machine, reconnected, resized, restore_failed, rollover_is_due, sleep_failed, slept, start_failed, started, stopping, terminated, wake_after_undone, waking, without_dead_marks, work_is_due
 from .signing import machine_secret
 from .sizes import Resources, resources
 from .store import StateStore, is_machine_id
@@ -191,6 +191,14 @@ class Cloud(Protocol):
         T3's database (§9.7). "backed_up" for a 200, "busy" for a 409, "too_old" for a 404, and
         "failed" if the sandbox exits first or BACKUP_LIMIT_S pass."""
         ...
+    def rollover(self, sandbox_id: str, daemon: Endpoint, machine_secret: str) -> str:
+        """Calls the daemon's POST /rollover once (§9.6). "started" for a 200, "busy" for a 409,
+        "too_old" for a 404 and "failed" for any other answer. Raises if the daemon can't be reached."""
+        ...
+    def clear_db_backup(self, sandbox_id: str) -> None:
+        """Removes the database backup marker from the running sandbox's disk, so a fresh boot from the
+        next snapshot keeps the live database rather than an older backup (§9.6). Raises on failure."""
+        ...
     def backup_done(self, sandbox_id: str, daemon: Endpoint, machine_secret: str) -> None:
         """Calls the daemon's POST /backup/done once, which ends the hold a backup took. Raises if
         the daemon doesn't answer 200."""
@@ -275,11 +283,13 @@ class Controller:
     def machine_secret(self, machine_id: str) -> str:
         return machine_secret(self.hmac_key, machine_id)
 
-    def sandbox_env(self, machine_id: str) -> dict[str, str]:
+    def sandbox_env(self, machine_id: str, *, started_at: int) -> dict[str, str]:
         return {
             "T3MODAL_MACHINE_ID": machine_id,
             "T3MODAL_MACHINE_SECRET": self.machine_secret(machine_id),
             "T3MODAL_CONTROLLER_URL": self.controller_url,
+            # The daemon's rollover counts from it, so a daemon restart can't make the machine look younger (§9.6).
+            "T3MODAL_STARTED_AT": str(started_at),
         }
 
     def begin_create(self, *, name: str, size: str, t3_version: str, force: bool = False) -> tuple[str, str]:
@@ -400,6 +410,11 @@ class Controller:
         for machine_id in machine_ids:
             try:
                 self._wake_if_due(machine_id, now_ms=now_ms, start=start, budget_block=budget_block)
+            except Exception:
+                traceback.print_exc()
+        for machine_id in machine_ids:
+            try:
+                self._roll_over_if_due(machine_id, now_ms=now_ms, start=start)
             except Exception:
                 traceback.print_exc()
         for machine_id in machine_ids:
@@ -651,6 +666,37 @@ class Controller:
             self.fail(op_id, f"{type(e).__name__}: {e}")
             raise
 
+    def _roll_over_if_due(self, machine_id: str, *, now_ms: int, start: Callable[[str], None]) -> None:
+        """Asks the daemon of a sandbox 23 hours 45 minutes old to roll over, in case it missed its own
+        rollover. From 23 hours 50 minutes, a daemon that doesn't answer 200 can't save the machine,
+        so the controller sleeps it to disk itself and wakes it (§9.6)."""
+        m = self.machine(machine_id)
+        if m is None or m.sandbox_id is None or m.endpoints is None or not rollover_is_due(m, now_ms=now_ms):
+            return
+        try:
+            answer = self.cloud.rollover(m.sandbox_id, m.endpoints["daemon"], self.machine_secret(m.id))
+        except Exception as e:
+            # The message may hold a connect URL, so only the type is logged.
+            answer = f"unreachable, {type(e).__name__}"
+        if answer == "started":
+            return
+        if now_ms - m.started_at < ROLLOVER_TAKEOVER_MS:
+            print(f"machine {machine_id}: the daemon's rollover answered {answer}", flush=True)
+            return
+        # The snapshot has no database backup. SQLite's WAL survives it as it survives a power cut.
+        print(f"machine {machine_id}: the controller rolls it over, since the daemon's rollover answered {answer}", flush=True)
+        try:
+            begun = self.begin_sleep_op(machine_id, sandbox_id=m.sandbox_id, mode="disk", wake_after=True, takeover=True)
+        except (Busy, StaleSandbox):
+            return  # another operation took the machine since the timer read it
+        if begun is None or not begun[1]:
+            return
+        try:
+            start(begun[0])
+        except Exception as e:
+            self.fail(begun[0], f"{type(e).__name__}: {e}")
+            raise
+
     def begin_sleep_op(
         self,
         machine_id: str,
@@ -660,6 +706,7 @@ class Controller:
         sequence: int | None = None,
         acked: bool = False,
         wake_after: bool = False,
+        takeover: bool = False,
     ) -> tuple[str, bool] | None:
         """Marks the machine stopping and records an operation to sleep it, returning (op_id, True).
         If the machine is already stopping for the same sandbox and non-null sequence with a running
@@ -678,6 +725,7 @@ class Controller:
             "sequence": sequence,
             "acked": acked,
             "wakeAfter": wake_after,
+            "takeover": takeover,  # the controller's own rollover, with no daemon to quiesce (§9.6)
         }
         try:
             m = self.store.update(
@@ -796,6 +844,12 @@ class Controller:
             # An earlier run of this memory sleep already recorded the disk image.
             self._sleep_in_memory(op_id, m, start=start)
             return
+        if op.get("takeover"):
+            # A checkpoint's older backup would replace the live database at the next fresh boot.
+            try:
+                self.cloud.clear_db_backup(m.sandbox_id)
+            except Exception as e:
+                print(f"sleep {op_id}: removing the database backup marker raised {type(e).__name__}", flush=True)
         try:
             image = Image(self.cloud.snapshot(m.sandbox_id), "sleep", self.clock_ms())
         except Exception as e:
@@ -998,6 +1052,10 @@ class Controller:
             self._report_end(op_id, m)
             return
         sandbox_id = None
+        # The sandbox's start, which every rollover check reads (§9.6). The operation began before
+        # Modal started any sandbox for it, even one an earlier run of it started, so the machine
+        # never looks younger than it is.
+        started_at = op.get("startedAt") or self.clock_ms()
         try:
             target_size = m.pending_size or m.size
             res = resources(target_size)
@@ -1011,13 +1069,13 @@ class Controller:
                     t3_version=m.t3_version,
                     image_id=None if image is None else image.id,
                     args=sandbox_args(m, res),
-                    env=self.sandbox_env(m.id),
+                    env=self.sandbox_env(m.id, started_at=started_at),
                     credentials=credentials,
                 )
 
-            restored = self._restore(op_id, m, res) if can_restore(m, now_ms=self.clock_ms(), credentials=listed) else None
+            restored = self._restore(op_id, m, res, started_at=started_at) if can_restore(m, now_ms=self.clock_ms(), credentials=listed) else None
             if restored is not None:
-                sandbox_id, endpoints, now_ms = restored
+                sandbox_id, endpoints = restored
                 failed: tuple[Image, ...] = ()  # a memory restore boots no image
             else:
                 for tried, image in enumerate(candidates):
@@ -1045,7 +1103,6 @@ class Controller:
                         self._end_unless_current(sandbox_id, self.store.get(m.id))
                         sandbox_id = None
                 failed = tuple(i for i in candidates[:tried] if i is not None)
-                now_ms = self.clock_ms()
             seen: Machine | None = None
 
             def start(current: Machine) -> Machine:
@@ -1056,7 +1113,7 @@ class Controller:
                     sandbox_id=sandbox_id,
                     endpoints=endpoints,
                     resources=res,
-                    now_ms=now_ms,
+                    now_ms=started_at,
                     failed=failed,
                     restored=restored is not None,
                     credentials=listed,
@@ -1081,9 +1138,9 @@ class Controller:
         except Exception as e:
             self.fail(op_id, f"{type(e).__name__}: {e}", sandbox_id=sandbox_id)
 
-    def _restore(self, op_id: str, m: Machine, res: Resources) -> tuple[str, dict[str, Endpoint], int] | None:
+    def _restore(self, op_id: str, m: Machine, res: Resources, *, started_at: int) -> tuple[str, dict[str, Endpoint]] | None:
         """Restores the machine's memory snapshot under its name, and tells the daemon its new sandbox
-        id and start time (§4.4). Returns the sandbox, its endpoints and its start time, or None if
+        id and start time (§4.4). Returns the sandbox and its endpoints, or None if
         the restore failed and a fresh boot may run. Raises TakenOver if another operation took the
         machine, or RestoreCleanupFailed if the broken restored sandbox couldn't be ended."""
         assert m.memory_snapshot_id is not None
@@ -1092,7 +1149,6 @@ class Controller:
         try:
             sandbox_id = self.cloud.restore(m.memory_snapshot_id, args=sandbox_args(m, res))
             endpoints = {"t3": self.cloud.connect(sandbox_id, T3_PORT), "daemon": self.cloud.connect(sandbox_id, DAEMON_PORT)}
-            started_at = self.clock_ms()
             # Until the daemon knows its new sandbox id, the controller refuses its heartbeats and sleeps.
             if not self.cloud.tell_restored(sandbox_id, endpoints["daemon"], self.machine_secret(m.id), started_at=started_at):
                 raise BootFailed(f"the daemon didn't take its new sandbox id within {RESTORED_LIMIT_S} s")
@@ -1124,7 +1180,7 @@ class Controller:
             if cleanup_error is not None:
                 raise cleanup_error
             return None
-        return sandbox_id, endpoints, started_at
+        return sandbox_id, endpoints
 
     def _report_sleep_end(self, op_id: str, m: Machine | None) -> None:
         """Ends a sleep operation whose machine has already left stopping. It is done if the machine is
