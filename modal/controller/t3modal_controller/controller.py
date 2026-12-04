@@ -849,7 +849,7 @@ class Controller:
             try:
                 self.cloud.clear_db_backup(m.sandbox_id)
             except Exception as e:
-                print(f"sleep {op_id}: removing the database backup marker raised {type(e).__name__}", flush=True)
+                print(f"machine {m.id}: sleep {op_id}: removing the database backup marker raised {type(e).__name__}", flush=True)
         try:
             image = Image(self.cloud.snapshot(m.sandbox_id), "sleep", self.clock_ms())
         except Exception as e:

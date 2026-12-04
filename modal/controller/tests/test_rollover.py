@@ -338,5 +338,6 @@ def test_a_takeover_goes_on_when_removing_the_backup_marker_fails(tmp_path, caps
     assert c.cloud.snapshots == [sandbox_id]
     assert c.machine(machine_id)["sandboxId"] == "sb-2"
     out = capsys.readouterr().out
+    assert f"machine {machine_id}: sleep " in out
     assert "removing the database backup marker raised RuntimeError" in out
     assert ".example" not in out
