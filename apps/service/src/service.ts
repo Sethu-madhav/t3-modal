@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { Accounts } from "./accounts/index.ts";
 import { startLocalApi, type LocalApiServer } from "./api/index.ts";
 import { ControllerCloud, type Cloud } from "./cloud/index.ts";
-import { HttpDaemonClient, type DaemonClient } from "./daemon/index.ts";
+import { HttpDaemonClient, type DaemonClient, type ProjectsDaemon } from "./daemon/index.ts";
+import { Projects } from "./projects/index.ts";
 import type { GitHubClient } from "./github/index.ts";
 import { BunKeychain, DEFAULT_KEYCHAIN_SERVICE, secretKeys, type SecretStore } from "./keychain/index.ts";
 import { MachineRuntime } from "./machines/index.ts";
@@ -32,6 +33,8 @@ export type StartServiceOptions = {
   secrets?: SecretStore;
   cloud?: Cloud;
   daemon?: DaemonClient;
+  /** The daemon's project routes. Defaults to the HTTP client the service uses for daemons. */
+  projectsDaemon?: ProjectsDaemon;
   /** For tests only, to answer GitHub's GET /user locally. The service never reads it from env. */
   github?: GitHubClient;
   log?: (line: string) => void;
@@ -87,7 +90,8 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
     cloud = new ControllerCloud({ baseUrl: config.controllerUrl, adminToken });
   }
 
-  const daemon = opts.daemon ?? new HttpDaemonClient();
+  const httpDaemon = new HttpDaemonClient();
+  const daemon = opts.daemon ?? httpDaemon;
   const runtime = new MachineRuntime({
     cloud,
     daemon,
@@ -98,7 +102,8 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
   });
 
   const accounts = new Accounts({ cloud, log, stateStore, ...(opts.github ? { github: opts.github } : {}) });
-  const server: LocalApiServer = startLocalApi({ runtime, accounts, apiToken, port: config.apiPort });
+  const projects = new Projects({ runtime, daemon: opts.projectsDaemon ?? httpDaemon, log });
+  const server: LocalApiServer = startLocalApi({ runtime, accounts, projects, apiToken, port: config.apiPort });
   const portFile = join(stateDir, "api-port");
   writeAtomic(portFile, `${server.port}\n`, 0o600);
 

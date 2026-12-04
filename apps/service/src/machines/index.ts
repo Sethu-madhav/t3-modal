@@ -29,6 +29,7 @@ import {
   DaemonUnauthorizedError,
   SandboxEndedError,
   type DaemonClient,
+  type DaemonTarget,
 } from "../daemon/index.ts";
 import { secretKeys, type SecretStore } from "../keychain/index.ts";
 import { DEFAULT_T3_VERSION, type LocalMachineRecord, type StateStore } from "../state/index.ts";
@@ -406,6 +407,19 @@ export class MachineRuntime {
     this.inflightWakes.set(record.id, { force, promise });
     this.rescheduleControllerPoll();
     return promise;
+  }
+
+  /**
+   * The daemon of a machine this runtime has seen running, with its secret from the Keychain. Wake
+   * the machine first, since the endpoint lives in memory only.
+   */
+  async daemonTarget(nameOrId: string): Promise<DaemonTarget> {
+    const record = this.resolveRecord(nameOrId);
+    const machineSecret = await this.secrets.get(secretKeys.machineSecret(record.id));
+    if (machineSecret === null) {
+      throw new Error(`machine secret for ${record.id} is missing from Keychain`);
+    }
+    return this.makeDaemonTarget(record.id, machineSecret);
   }
 
   /** Asks the daemon to drain now and waits until the controller reports stopped (§9.3). */

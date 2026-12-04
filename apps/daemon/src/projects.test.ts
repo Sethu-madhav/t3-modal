@@ -4,10 +4,25 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync,
 import type { AddressInfo } from "node:net";
 import { after, test } from "node:test";
 import { join } from "node:path";
-import { createProjects, type ProjectsOptions } from "./projects.ts";
+import { createProjects, parseRepo, type ProjectsOptions } from "./projects.ts";
 import { createDaemon } from "./server.ts";
 import type { CloneOutcome, T3Projects } from "./t3projects.ts";
 import { cleanUp, tempDir } from "./testkit.ts";
+
+/** The repo inputs the daemon and the laptop service must both accept or refuse alike. */
+const REPO_CASES = JSON.parse(readFileSync(new URL("../../../packages/shared/fixtures/repo-cases.json", import.meta.url), "utf8")) as {
+  accepted: Array<{ repo: string; remoteUrl: string; name: string }>;
+  refused: unknown[];
+};
+
+test("parseRepo matches the shared table of good and bad repos", () => {
+  for (const { repo, remoteUrl, name } of REPO_CASES.accepted) {
+    assert.deepEqual(parseRepo(repo), { remoteUrl, name }, repo);
+  }
+  for (const repo of REPO_CASES.refused) {
+    assert.equal(parseRepo(repo), null, JSON.stringify(repo));
+  }
+});
 
 const SECRET = "b3fb340d8e907cf8e3f170ae47ddae81133e3fe4de72f292a82333dfb7f25289";
 const T0 = 1_763_600_000_000;
@@ -186,30 +201,7 @@ test("Adding a project takes an https URL on any host, with or without .git, and
 
 test("Adding a project refuses a URL with credentials, ssh, file or ext, or a bad folder name, with 400 invalid_repo", async () => {
   const d = await daemon();
-  const refused: unknown[] = [
-    "https://x-access-token:ghp_abcdefghijklmnopqrstuvwxyz0123456789@github.com/o/r",
-    "https://user@github.com/o/r",
-    "https://:ghp_abcdefghijklmnopqrstuvwxyz0123456789@github.com/o/r",
-    "http://github.com/o/r",
-    "ssh://git@github.com/o/r",
-    "git@github.com:o/r.git",
-    "file:///etc/passwd",
-    "ext::sh -c touch% /tmp/x",
-    "https://github.com/o/r?x=1",
-    "https://github.com/o/r#frag",
-    "https://github.com/onlyone",
-    "https://github.com/o/..",
-    "https://github.com/o/.git",
-    "https://github.com/o/-rf",
-    "o/..",
-    "o/r/extra",
-    "-o/r",
-    "o/r s",
-    "",
-    "o/" + "a".repeat(101),
-    42,
-    null,
-  ];
+  const refused = REPO_CASES.refused;
   for (const repo of refused) {
     const res = await d.post("/projects", { repo });
     assert.equal(res.status, 400, String(repo));

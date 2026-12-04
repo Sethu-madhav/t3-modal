@@ -1,0 +1,96 @@
+{
+  "accepted": [
+    {
+      "repo": "octocat/Hello-World",
+      "remoteUrl": "https://github.com/octocat/Hello-World",
+      "name": "Hello-World"
+    },
+    {
+      "repo": "octocat/Hello-World.git",
+      "remoteUrl": "https://github.com/octocat/Hello-World",
+      "name": "Hello-World"
+    },
+    {
+      "repo": "o_1/r.name-2",
+      "remoteUrl": "https://github.com/o_1/r.name-2",
+      "name": "r.name-2"
+    },
+    {
+      "repo": "_o/_r",
+      "remoteUrl": "https://github.com/_o/_r",
+      "name": "_r"
+    },
+    {
+      "repo": "https://github.com/octocat/Hello-World",
+      "remoteUrl": "https://github.com/octocat/Hello-World",
+      "name": "Hello-World"
+    },
+    {
+      "repo": "https://github.com/octocat/Hello-World.git",
+      "remoteUrl": "https://github.com/octocat/Hello-World",
+      "name": "Hello-World"
+    },
+    {
+      "repo": "https://github.com/octocat/Hello-World/",
+      "remoteUrl": "https://github.com/octocat/Hello-World",
+      "name": "Hello-World"
+    },
+    {
+      "repo": "https://gitlab.example.com/group/sub/repo.git",
+      "remoteUrl": "https://gitlab.example.com/group/sub/repo",
+      "name": "repo"
+    },
+    {
+      "repo": "https://git.example.com:8443/o/r",
+      "remoteUrl": "https://git.example.com:8443/o/r",
+      "name": "r"
+    },
+    {
+      "repo": "HTTPS://GitHub.com/o/r",
+      "remoteUrl": "https://github.com/o/r",
+      "name": "r"
+    },
+    {
+      "repo": "o/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "remoteUrl": "https://github.com/o/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ],
+  "refused": [
+    "https://x-access-token:ghp_abcdefghijklmnopqrstuvwxyz0123456789@github.com/o/r",
+    "https://user@github.com/o/r",
+    "https://:ghp_abcdefghijklmnopqrstuvwxyz0123456789@github.com/o/r",
+    "http://github.com/o/r",
+    "ssh://git@github.com/o/r",
+    "git@github.com:o/r.git",
+    "file:///etc/passwd",
+    "ext::sh -c touch% /tmp/x",
+    "https://github.com/o/r?x=1",
+    "https://github.com/o/r#frag",
+    "https://github.com/onlyone",
+    "https://github.com/o/..",
+    "https://github.com/o/.git",
+    "https://github.com/o/-rf",
+    "https://github.com",
+    "https://github.com/o//r",
+    "o/..",
+    "o/r/extra",
+    "-o/r",
+    ".o/r",
+    "o/.r",
+    "o/r s",
+    "o/r\n",
+    "/o/r",
+    "o/",
+    "",
+    "o/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "octo cat/r",
+    "o/r?",
+    42,
+    null,
+    [
+      "o/r"
+    ],
+    {}
+  ]
+}
