@@ -25,7 +25,7 @@ import {
 } from "../cloud/index.ts";
 import { DaemonBusyError, DaemonError, DaemonLockedOutError, type DaemonClient } from "../daemon/index.ts";
 import type { SecretStore } from "../keychain/index.ts";
-import { MachineRuntime } from "../machines/index.ts";
+import { MachineRuntime, ResizeQueuedError } from "../machines/index.ts";
 import { StateStore } from "../state/index.ts";
 import { MAX_LOCAL_API_BODY_BYTES, startLocalApi, type LocalApiServer } from "./index.ts";
 
@@ -542,5 +542,16 @@ describe("Local API", () => {
     const errRes = await fetch(`${base}/machines/dev/sleep`, { method: "POST", headers });
     expect(errRes.status).toBe(502);
     expect(await errRes.json()).toMatchObject({ error: "daemon_boom" });
+
+    // A resize queued on the controller whose drain failed maps to 502 resize_queued.
+    deps.runtime.resize = async () => {
+      throw new ResizeQueuedError("dev", "large", new DaemonError(500, "daemon_boom", "boom"));
+    };
+    const queuedErr = await fetch(`${base}/machines/dev/resize`, { method: "POST", headers, body: JSON.stringify({ size: "large" }) });
+    expect(queuedErr.status).toBe(502);
+    expect(await queuedErr.json()).toEqual({
+      error: "resize_queued",
+      message: "The new size large is queued for dev and applies at its next sleep. Draining it now failed: boom",
+    });
   });
 });

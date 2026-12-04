@@ -355,6 +355,7 @@ Deleting a machine leaves `/state/deleted/<machineId>.json`, holding `{id, name,
 
 Rules:
 - Every read first calls `volume.reload()`. Every write goes to a temporary file, is renamed into place, and is followed by `volume.commit()`.
+- Modal Volume v2 can show a file as empty right after another container commits it. A state file that doesn't parse is reloaded and read again after 50, 100, 200 and 400 ms, and then the read raises. Each retry logs 1 line with the file name.
 - A per-machine lease guards every state write, from the API, `run_op` and the timer. The lease is the key `lock:<id>` in the Dict `t3modal-leases`, holding `{owner, at}`. A writer adds it with `put(skip_if_exists=True)`, reads, writes and commits, then removes it if the owner is still its own. A write holds it for about 1 second.
 - A writer that finds the lease held retries every 100 ms for up to 30 seconds. Then the API answers 503 `state_locked` with `Retry-After: 2`, and a write in `run_op` counts as a failed state write (§6.6).
 - A lease expires 2 minutes after `at`. The Dict has no compare-and-swap, so a writer takes over an expired lease only if it is first to add the claim `takeover:<id>:<old owner>`, holding `{owner, at}`. It then reads the lease again and replaces it only if nothing changed. If the claim's writer died before replacing the lease, its claim expires 2 minutes later, and the next writer claims `takeover:<id>:<that writer>`. A holder that stalls for more than 2 minutes can still overlap with the writer that took over.
@@ -723,9 +724,11 @@ URLs change at every wake, including a memory restore.
 
 Modal fixes a sandbox's size at create. `t3modal resize` calls `POST /machines/{id}/resize` on the controller to set `pendingSize`:
 - A sleeping machine gets the new size at its next wake.
-- An idle running or standby machine drains with `wakeAfter: true` and wakes at the new size, which takes about a minute. The laptop service checks `lastSleepOpId` on `GET /ops/{opId}` to tell an in-flight sandbox termination apart from a skipped `wakeAfter`. If the 10-minute rate limit or monthly budget skips the wake, `t3modal resize` exits 0 with the stopped machine view, `Pending size` set and a notice telling the user to run `t3modal wake`.
+- An idle running or standby machine drains with `wakeAfter: true` and wakes at the new size, which takes about a minute. The laptop service checks `lastSleepOpId` on `GET /ops/{opId}` to tell an in-flight sandbox termination apart from a skipped `wakeAfter`. If the 10-minute rate limit or monthly budget skips the wake, `t3modal resize` exits 0 with the stopped machine view, `Pending size` set and a notice telling the user to run `t3modal wake`. So an idle machine resized within 10 minutes of a `wakeAfter` wake stays asleep until its next wake.
+- If the drain fails for any reason other than `busy`, `pendingSize` stays queued. `t3modal resize` exits 1 and says the new size applies at the next sleep, followed by the drain error. The local API answers 502 `resize_queued`.
 - A working machine gets 409 `busy` from `POST /drain`, keeps running with `pendingSize` queued and applies the new size after its next sleep.
 - Resizing to the current size clears `pendingSize` without sleeping the machine.
+- `t3modal sleep` and `t3modal resize` refuse with 409 `busy` while the other runs on the same machine.
 
 A pending resize forces a disk sleep, because a memory restore must use the same size.
 

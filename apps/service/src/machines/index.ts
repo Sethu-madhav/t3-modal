@@ -15,9 +15,8 @@ import type {
 import {
   CloudError,
   ConflictError,
+  ControllerTransportError,
   NotFoundError,
-  OpFailedError,
-  OpTimeoutError,
   redactSecrets,
   type Cloud,
 } from "../cloud/index.ts";
@@ -105,6 +104,17 @@ export type MachineView = {
   memoryFallbacks: number;
   daemon: MachineDaemonSummary | null;
 };
+
+/** A resize set pendingSize on the controller, but draining the idle machine to apply it now failed. */
+export class ResizeQueuedError extends Error {
+  readonly code = "resize_queued";
+
+  constructor(name: string, size: Size, cause: unknown) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(`The new size ${size} is queued for ${name} and applies at its next sleep. Draining it now failed: ${detail}`);
+    this.name = "ResizeQueuedError";
+  }
+}
 
 export type ResizeView = MachineView & {
   wakeSkipped?: string;
@@ -195,6 +205,8 @@ export class MachineRuntime {
   private readonly creatingNames = new Set<string>();
   private readonly deletedIds = new Set<string>();
   private readonly transitioningCounts = new Map<string, number>();
+  // Which of sleep and resize runs on each machine, so one can refuse while the other runs.
+  private readonly powerCommands = new Map<string, { command: "sleep" | "resize"; count: number }>();
   private readonly inflightWakes = new Map<string, { force: boolean; promise: Promise<MachineView> }>();
 
   private controllerRevision: string | null = null;
@@ -386,7 +398,7 @@ export class MachineRuntime {
       throw new ConflictError("busy", `machine ${record.id} is currently starting`);
     }
 
-    this.beginTransition(record.id);
+    this.beginPowerCommand(record, "sleep");
     try {
       const remote = await this.cloud.status(record.id);
       if (this.isDeleted(record.id)) {
@@ -450,7 +462,7 @@ export class MachineRuntime {
       await this.waitForSleepToFinish(record, machineSecret);
       return this.get(record.id);
     } finally {
-      this.endTransition(record.id);
+      this.endPowerCommand(record.id);
     }
   }
 
@@ -463,7 +475,7 @@ export class MachineRuntime {
     const targetSize = validateMachineSize(rawSize);
     const record = this.resolveRecord(nameOrId);
 
-    this.beginTransition(record.id);
+    this.beginPowerCommand(record, "resize");
     try {
       const updated = await this.cloud.resize(record.id, targetSize);
       if (this.isDeleted(record.id)) {
@@ -514,12 +526,15 @@ export class MachineRuntime {
           this.applyControllerMachine(fresh);
           return this.get(record.id);
         }
-        throw err;
+        if (err instanceof MachineNotFoundError) {
+          throw err;
+        }
+        throw new ResizeQueuedError(record.name, targetSize, err);
       }
 
       return await this.waitForResizeCycle(record, machineSecret, oldSandboxId, prevSleepOpId);
     } finally {
-      this.endTransition(record.id);
+      this.endPowerCommand(record.id);
     }
   }
 
@@ -691,6 +706,26 @@ export class MachineRuntime {
       }
     }
     return SETTLED_POLL_MS;
+  }
+
+  /** Refuses with busy while the other of sleep and resize runs on the machine. */
+  private beginPowerCommand(record: LocalMachineRecord, command: "sleep" | "resize"): void {
+    const running = this.powerCommands.get(record.id);
+    if (running !== undefined && running.command !== command) {
+      throw new ConflictError("busy", `machine ${record.name} is busy with a ${running.command} right now`);
+    }
+    this.powerCommands.set(record.id, { command, count: (running?.count ?? 0) + 1 });
+    this.beginTransition(record.id);
+  }
+
+  private endPowerCommand(machineId: string): void {
+    const running = this.powerCommands.get(machineId);
+    if (running !== undefined && running.count > 1) {
+      this.powerCommands.set(machineId, { ...running, count: running.count - 1 });
+    } else {
+      this.powerCommands.delete(machineId);
+    }
+    this.endTransition(machineId);
   }
 
   private beginTransition(machineId: string): void {
@@ -1348,14 +1383,9 @@ function needsProvision(
   return false;
 }
 
+/** Only a network failure or an HTTP 5xx from the controller is worth polling again. */
 function isTransientControllerPollError(err: unknown): boolean {
-  if (err instanceof OpFailedError || err instanceof OpTimeoutError) {
-    return false;
-  }
-  if (err instanceof CloudError) {
-    return err.status >= 500 || err.code === "invalid_json";
-  }
-  return err instanceof Error;
+  return err instanceof ControllerTransportError || (err instanceof CloudError && err.status >= 500);
 }
 
 /** Strips any query parameters and hash from a Modal connect URL so no token is ever exposed. */

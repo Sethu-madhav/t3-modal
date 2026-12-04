@@ -248,30 +248,97 @@ def test_deleting_an_unknown_machine_or_a_path_that_is_not_one_removes_nothing(t
     assert volume.events.count("commit") == 1
 
 
-def test_a_transient_empty_volume_read_reloads_and_succeeds(tmp_path):
-    volume = FakeVolume(tmp_path)
-    store = StateStore(tmp_path, volume)
-    expected = a_machine()
-    store.put(expected)
+class EmptyForReloads(FakeVolume):
+    """Shows path as an empty file for the first `empty` reloads, as Modal Volume v2 can right
+    after another container commits, then shows the committed text."""
+
+    def __init__(self, root, path, text, *, empty):
+        super().__init__(root)
+        self.path, self.text, self.empty, self.reloads = path, text, empty, 0
+
+    def reload(self):
+        super().reload()
+        self.reloads += 1
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text("" if self.reloads <= self.empty else self.text)
+
+
+def _usage_doc():
+    return {"id": "m_1", "name": "dev", "costByDay": {"2026-12-01": 1.5}, "runs": [], "deletedAt": 9, "statsUntil": None}
+
+
+READ_PATHS = {
+    "get": ("machines/m_1.json", lambda: a_machine().to_json(), 1, lambda s: s.get("m_1") == a_machine()),
+    "usages": ("machines/m_1.json", lambda: a_machine().to_json(), 1, lambda s: [u.id for u in s.usages()] == ["m_1"]),
+    "get_doc": ("usage.json", lambda: {"spent": 3}, 1, lambda s: s.get_doc("usage") == {"spent": 3}),
+    "update_doc": ("usage.json", lambda: {"spent": 3}, 1, lambda s: s.update_doc("usage", lambda d: d) == {"spent": 3}),
+    # update_usage reads the machine first, which reloads once, then reloads for the record.
+    "update_usage_record": ("deleted/m_1.json", _usage_doc, 2, lambda s: s.update_usage("m_1", lambda u: u) is None),
+}
+
+
+@pytest.mark.parametrize("read", sorted(READ_PATHS))
+def test_every_state_read_retries_a_transient_empty_file(tmp_path, read, capsys):
+    rel, doc, empty, check = READ_PATHS[read]
+    path = tmp_path / rel
+    volume = EmptyForReloads(tmp_path, path, json.dumps(doc()), empty=empty)
+    slept = []
+    store = StateStore(tmp_path, volume, sleep=slept.append)
+
+    assert check(store)
+
+    assert slept == [0.05]
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1
+    assert path.name in out and str(tmp_path) not in out
+
+
+def test_a_file_that_stays_empty_raises_after_4_backed_off_retries(tmp_path, capsys):
     path = tmp_path / "machines" / "m_1.json"
-    saved_text = path.read_text()
+    volume = EmptyForReloads(tmp_path, path, "", empty=10**6)
+    slept = []
+    store = StateStore(tmp_path, volume, sleep=slept.append)
 
-    reloads = 0
-    orig_reload = volume.reload
-
-    def flaky_reload():
-        nonlocal reloads
-        orig_reload()
-        reloads += 1
-        # Simulate a Modal Volume v2 transient empty read on the first reload, then the committed file on the second.
-        path.write_text("" if reloads == 1 else saved_text)
-
-    volume.reload = flaky_reload
-    assert store.get("m_1") == expected
-    assert reloads == 2
-
-    # Permanently corrupt JSON still raises JSONDecodeError after retries.
-    volume.reload = orig_reload
-    path.write_text("{corrupt")
     with pytest.raises(json.JSONDecodeError):
         store.get("m_1")
+
+    assert slept == [0.05, 0.1, 0.2, 0.4]
+    assert volume.reloads == 5
+    assert capsys.readouterr().out.count("m_1.json") == 4
+
+
+@pytest.mark.parametrize("rel", ["machines/m_2.json", "deleted/m_2.json"])
+def test_usages_leaves_out_a_file_deleted_during_a_retry(tmp_path, rel):
+    store = StateStore(tmp_path, FakeVolume(tmp_path))
+    store.put(a_machine())
+    path = tmp_path / rel
+    volume = EmptyForReloads(tmp_path, path, "", empty=1)
+    original = volume.reload
+
+    def reload_then_delete():
+        original()
+        if volume.reloads == 2:
+            path.unlink()
+
+    volume.reload = reload_then_delete
+
+    usages = StateStore(tmp_path, volume, sleep=lambda s: None).usages()
+
+    assert [u.id for u in usages] == ["m_1"]
+
+
+def test_a_file_deleted_during_a_retry_reads_as_none(tmp_path):
+    path = tmp_path / "machines" / "m_1.json"
+    volume = EmptyForReloads(tmp_path, path, "", empty=1)
+    original = volume.reload
+
+    def reload_then_delete():
+        original()
+        if volume.reloads == 2:
+            path.unlink()
+
+    volume.reload = reload_then_delete
+    store = StateStore(tmp_path, volume, sleep=lambda s: None)
+
+    assert store.get("m_1") is None
+

@@ -6,6 +6,7 @@ import {
   CloudError,
   ConflictError,
   ControllerCloud,
+  ControllerTransportError,
   NotFoundError,
   OpFailedError,
   OpTimeoutError,
@@ -340,6 +341,19 @@ describe("ControllerCloud", () => {
     await expect(cloud.status("e500")).rejects.toThrow(CloudError);
   });
 
+  test("a request that never gets a response throws ControllerTransportError", async () => {
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") });
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+    server.stop(true);
+
+    const err = await new ControllerCloud({ baseUrl, adminToken: "admin-tok" }).version().then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ControllerTransportError);
+    expect((err as Error).message).toMatch(/^controller request GET \/version failed: /);
+  });
+
   test("redacts admin token and secrets from thrown error messages", async () => {
     const adminToken = "super-secret-admin-token-999";
     const baseUrl = startFakeController(() =>
@@ -517,6 +531,7 @@ describe("ControllerCloud", () => {
       await bodyFailCloud.version();
       throw new Error("expected throw");
     } catch (e) {
+      expect(e).toBeInstanceOf(ControllerTransportError);
       expect((e as Error).message).not.toContain(adminToken);
       expect((e as Error).message).toContain("[REDACTED]");
     }

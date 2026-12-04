@@ -62,6 +62,14 @@ export class CloudError extends Error {
   }
 }
 
+/** The controller sent no response, or one whose body couldn't be read, such as after a reset. */
+export class ControllerTransportError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ControllerTransportError";
+  }
+}
+
 export class ValidationError extends CloudError {
   constructor(code: string, message: string) {
     super(400, code, message);
@@ -393,7 +401,7 @@ export class ControllerCloud implements Cloud {
       return await this.fetchFn(`${this.baseUrl}${path}`, init);
     } catch (e) {
       const detail = this.redact(e instanceof Error ? e.message : String(e));
-      throw new Error(`controller request ${method} ${path} failed: ${detail}`);
+      throw new ControllerTransportError(`controller request ${method} ${path} failed: ${detail}`);
     }
   }
 
@@ -414,7 +422,7 @@ export class ControllerCloud implements Cloud {
       text = await res.text();
     } catch (e) {
       const detail = this.redact(e instanceof Error ? e.message : String(e));
-      throw new Error(`reading controller response failed: ${detail}`);
+      throw new ControllerTransportError(`reading controller response failed: ${detail}`);
     }
     let parsed: unknown = null;
     if (text !== "") {

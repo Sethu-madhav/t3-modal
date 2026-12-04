@@ -19,6 +19,7 @@ import {
   AgentWorkingError,
   MachineNotFoundError,
   MachineValidationError,
+  ResizeQueuedError,
   type MachineRuntime,
 } from "../machines/index.ts";
 
@@ -281,6 +282,9 @@ function errorResponse(err: unknown, apiToken: string): Response {
     });
   }
   if (err instanceof BadGatewayError) {
+    return jsonResponse(502, { error: err.code, message: redactSecrets(err.message, [apiToken]) });
+  }
+  if (err instanceof ResizeQueuedError) {
     return jsonResponse(502, { error: err.code, message: redactSecrets(err.message, [apiToken]) });
   }
   if (err instanceof DaemonLockedOutError) {

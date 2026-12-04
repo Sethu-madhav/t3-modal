@@ -22,6 +22,7 @@ import {
   BudgetExceededError,
   CloudError,
   ConflictError,
+  ControllerTransportError,
   NotFoundError,
   OpFailedError,
   type Cloud,
@@ -31,6 +32,7 @@ import {
 } from "../cloud/index.ts";
 import {
   DaemonBusyError,
+  DaemonError,
   DaemonRestartingError,
   SandboxEndedError,
   type DaemonClient,
@@ -47,6 +49,7 @@ import {
   MachineNotFoundError,
   MachineRuntime,
   MachineValidationError,
+  ResizeQueuedError,
   SETTLED_POLL_MS,
   TRANSITION_POLL_MS,
   stripConnectUrl,
@@ -1406,10 +1409,141 @@ describe("MachineRuntime", () => {
       };
       await expect(runtime.sleep("dev")).rejects.toThrow(NotFoundError);
       expect(notFoundPolls).toBe(2);
+
+      // Only network errors and HTTP 5xx are transient. A TypeError fails at once.
+      cloud.machines.set(created.id, makeControllerMachine({ id: created.id, name: "dev", power: "running" }));
+      let typeErrorPolls = 0;
+      cloud.onStatus = async (id) => {
+        typeErrorPolls += 1;
+        if (typeErrorPolls === 1) return cloud.machines.get(id)!;
+        throw new TypeError("cannot read properties of undefined");
+      };
+      await expect(runtime.sleep("dev")).rejects.toThrow(TypeError);
+      expect(typeErrorPolls).toBe(2);
+
+      cloud.machines.set(created.id, makeControllerMachine({ id: created.id, name: "dev", power: "running" }));
+      let networkPolls = 0;
+      cloud.onStatus = async (id) => {
+        networkPolls += 1;
+        const m = cloud.machines.get(id)!;
+        if (networkPolls === 1) return m;
+        if (networkPolls === 2) throw new ControllerTransportError("controller request GET /machines/m failed: ECONNRESET");
+        const stopped: ControllerMachine = { ...m, power: "stopped", sandboxId: null, endpoints: null, stoppedAt: now };
+        cloud.machines.set(id, stopped);
+        return stopped;
+      };
+      expect((await runtime.sleep("dev")).power).toBe("stopped");
+      expect(networkPolls).toBe(3);
+    });
+  });
+
+  describe("sleep and resize on one machine", () => {
+    function deferred(): { promise: Promise<void>; resolve: () => void } {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    }
+
+    test("resize refuses with busy while a sleep runs on the machine, and sleep refuses while a resize runs", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev", size: "small" });
+
+      // A sleep held in its daemon drain.
+      const sleepDrain = deferred();
+      daemon.drainHandler = async () => {
+        await sleepDrain.promise;
+        const m = cloud.machines.get(created.id)!;
+        cloud.machines.set(created.id, { ...m, power: "stopped", sandboxId: null, endpoints: null, stoppedAt: now });
+        return makeDaemonStatus({ phase: "stopping" });
+      };
+      const sleeping = runtime.sleep("dev");
+      await Promise.resolve();
+      await expect(runtime.resize("dev", "large")).rejects.toMatchObject({ code: "busy" });
+      expect(cloud.resizeCalls).toEqual([]);
+      sleepDrain.resolve();
+      expect((await sleeping).power).toBe("stopped");
+
+      // A resize held in its daemon drain.
+      cloud.machines.set(
+        created.id,
+        makeControllerMachine({ id: created.id, name: "dev", size: "small", power: "running", sandboxId: "sb-2" }),
+      );
+      const resizeDrain = deferred();
+      daemon.drainHandler = async () => {
+        await resizeDrain.promise;
+        throw new DaemonBusyError("agent working");
+      };
+      const resizing = runtime.resize("dev", "large");
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+      expect(daemon.drainCalls).toEqual([{ wakeAfter: false }, { wakeAfter: true }]);
+      await expect(runtime.sleep("dev")).rejects.toMatchObject({ code: "busy" });
+      expect(daemon.drainCalls).toHaveLength(2);
+      resizeDrain.resolve();
+      expect((await resizing).pendingSize).toBe("large");
+
+      // 2 sleeps at once both wait for the same stop.
+      cloud.machines.set(
+        created.id,
+        makeControllerMachine({ id: created.id, name: "dev", size: "small", power: "running", sandboxId: "sb-3" }),
+      );
+      const bothDrain = deferred();
+      daemon.drainHandler = async () => {
+        await bothDrain.promise;
+        const m = cloud.machines.get(created.id)!;
+        cloud.machines.set(created.id, { ...m, power: "stopped", sandboxId: null, endpoints: null, stoppedAt: now });
+        return makeDaemonStatus({ phase: "stopping" });
+      };
+      const first = runtime.sleep("dev");
+      const second = runtime.sleep("dev");
+      bothDrain.resolve();
+      expect((await first).power).toBe("stopped");
+      expect((await second).power).toBe("stopped");
+      cloud.machines.set(
+        created.id,
+        makeControllerMachine({ id: created.id, name: "dev", size: "small", power: "running", sandboxId: "sb-4", pendingSize: "large" }),
+      );
+
+      // With neither running, both work again.
+      daemon.drainHandler = undefined;
+      expect((await runtime.resize("dev", "small")).pendingSize).toBeNull();
     });
   });
 
   describe("resize", () => {
+    test("a resize whose drain fails with a daemon or network error keeps the size queued and says so", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev", size: "small" });
+
+      daemon.drainHandler = async () => {
+        throw new DaemonError(500, "http_500", "daemon blew up");
+      };
+      const err = await runtime.resize("dev", "large").then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(ResizeQueuedError);
+      expect((err as Error).message).toBe(
+        "The new size large is queued for dev and applies at its next sleep. Draining it now failed: daemon blew up",
+      );
+      expect(cloud.machines.get(created.id)!.pendingSize).toBe("large");
+
+      daemon.drainHandler = async () => {
+        throw new Error("ECONNRESET");
+      };
+      await expect(runtime.resize("dev", "large")).rejects.toThrow(
+        "The new size large is queued for dev and applies at its next sleep. Draining it now failed: ECONNRESET",
+      );
+
+      // A delete during the drain reports the machine as gone, not as a queued resize.
+      daemon.drainHandler = async () => {
+        await runtime.delete("dev", { anyway: true });
+        return makeDaemonStatus({ phase: "draining" });
+      };
+      await expect(runtime.resize("dev", "large")).rejects.toBeInstanceOf(MachineNotFoundError);
+    });
+
     test("resizing a stopped machine sets pendingSize on controller without calling daemon", async () => {
       const runtime = makeRuntime();
       const created = await runtime.create({ name: "dev", size: "small" });
