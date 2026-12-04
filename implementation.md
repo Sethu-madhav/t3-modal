@@ -625,15 +625,16 @@ The `t3modal` binary is both the service and the CLI. A machine name is one word
 |---|---|
 | `t3modal setup` | Setup and upgrades (§14) |
 | `t3modal create <name> [--size]` | Creates a machine and pairs it with T3 Code |
-| `t3modal list`, `t3modal status [name]` | Power state, size, URLs, cost this month, "restarts in X h" |
-| `t3modal wake <name> [--force]` | Wakes a machine. `--force` overrides the budget block |
+| `t3modal list` | Power state, size, URLs, "restarts in X h" |
+| `t3modal status [name]` | What `list` shows, plus each machine's cost this month from `GET /usage`. That cost is the reported stats plus the estimate. Without a name, it ends with the month's total, which counts deleted machines and names their share. If the controller can't report usage, it still shows the machines and says the cost is unavailable |
+| `t3modal wake <name> [--force]` | Wakes a machine. `--force` overrides the budget block. A refused wake names the budget, the spend this month and the `--force` command. A refused create does the same |
 | `t3modal sleep <name>` | Asks the daemon to drain now |
 | `t3modal resize <name> <size>` | §9.5 |
 | `t3modal delete <name> [--anyway]` | §9.8 |
 | `t3modal pair <name>` | Prints a new pairing link, valid for 15 minutes, and copies it to the clipboard |
 | `t3modal project add <name> <repo> [--env <file>]` | Clones a repo through T3 and writes its `.env` |
 | `t3modal accounts github\|claude` | §11, §12 |
-| `t3modal budget [usd]` | Shows or sets the monthly budget |
+| `t3modal budget [usd]` | Shows or sets the monthly budget, with the spend this month and its share of the budget. It shows the UTC day of the month's first refused wake, if any. `usd` must be digits with an optional decimal part, such as `5` or `7.50`. The CLI refuses anything else, including `$5`, before it calls the service. The shell turns `$5` into an empty word |
 | `t3modal logs [name]` | Service logs, or a machine's daemon log |
 | `t3modal service [install\|uninstall]` | Runs the foreground laptop service, or installs and removes its launchd agent |
 

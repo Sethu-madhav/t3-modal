@@ -3,6 +3,7 @@
  * Talks to the local service on 127.0.0.1 with the bearer token from ~/.t3modal/api-token.
  */
 import { homedir } from "node:os";
+import type { BudgetReport, UsageReport } from "@t3modal/shared";
 import { join } from "node:path";
 import { validateClaudeToken, validateGithubToken } from "../accounts/index.ts";
 import { redactSecrets } from "../cloud/index.ts";
@@ -46,6 +47,7 @@ Commands:
   t3modal sleep <name>
   t3modal resize <name> <size>
   t3modal delete <name> [--anyway]
+  t3modal budget [usd]
   t3modal accounts claude
   t3modal accounts github [--git-identity github|laptop]
   t3modal service [install|uninstall]
@@ -86,12 +88,13 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
     return 0;
   }
 
+  let parsedCommand: ParsedApiCommand | null = null;
   try {
     if (command === "service") {
       return await handleServiceCommand(argv.slice(1), env, io, opts);
     }
 
-    const parsedCommand = parseApiCommand(command, argv.slice(1));
+    parsedCommand = parseApiCommand(command, argv.slice(1));
     const stateDir = resolveStateDir(env);
     const apiPort = resolveCliApiPort(stateDir, env);
     const apiToken = readApiToken(stateDir);
@@ -117,6 +120,15 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
       );
     }
 
+    if (parsedCommand.kind === "budget") {
+      const report =
+        parsedCommand.monthlyUsd === undefined
+          ? await client.request<BudgetReport>("GET", "/budget")
+          : await client.request<BudgetReport>("PUT", "/budget", { monthlyUsd: parsedCommand.monthlyUsd });
+      io.stdout(formatBudget(report));
+      return 0;
+    }
+
     if (parsedCommand.kind === "create") {
       io.stdout("Preparing image\n");
       const created = await client.request<MachineView>("POST", "/machines", parsedCommand.body);
@@ -133,14 +145,25 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
     if (parsedCommand.kind === "status") {
       if (parsedCommand.target === undefined) {
         const res = await client.request<{ machines: MachineView[] }>("GET", "/machines?refresh=1");
-        io.stdout(formatMachineList(res.machines, clock()));
+        const usage = await readUsage(client);
+        if (usage instanceof Error) {
+          io.stdout(formatMachineList(res.machines, clock()));
+          io.stdout(formatUsageUnavailable(usage));
+          return 0;
+        }
+        io.stdout(formatMachineList(res.machines, clock(), usage));
+        io.stdout(formatCostTotal(usage));
         return 0;
       }
       const machine = await client.request<MachineView>(
         "GET",
         `/machines/${encodeURIComponent(parsedCommand.target)}?refresh=1`,
       );
+      const usage = await readUsage(client);
       io.stdout(formatMachineDetail(machine, clock()));
+      io.stdout(
+        usage instanceof Error ? formatUsageUnavailable(usage) : `Cost this month: ${formatUsd(monthCost(usage, machine.id))}\n`,
+      );
       return 0;
     }
 
@@ -184,7 +207,7 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
     io.stdout(`Deleted ${parsedCommand.name}.\n`);
     return 0;
   } catch (err) {
-    io.stderr(`${formatCliError(err)}\n`);
+    io.stderr(`${formatCliError(err, parsedCommand)}\n`);
     return 1;
   }
 }
@@ -197,6 +220,7 @@ type ParsedApiCommand =
   | { kind: "sleep"; name: string }
   | { kind: "resize"; name: string; size: string }
   | { kind: "delete"; name: string; anyway: boolean }
+  | { kind: "budget"; monthlyUsd?: number }
   | { kind: "accounts-claude" }
   | { kind: "accounts-github"; gitIdentity: "github" | "laptop" };
 
@@ -234,6 +258,9 @@ function parseApiCommand(command: string, args: readonly string[]): ParsedApiCom
   }
   if (command === "accounts") {
     return parseAccountsArgs(args);
+  }
+  if (command === "budget") {
+    return { kind: "budget", ...parseBudgetArgs(args) };
   }
   throw new CliUsageError(`Unknown command "${command}". Run "t3modal --help" for usage.`);
 }
@@ -328,6 +355,22 @@ function parseCreateArgs(args: readonly string[]): {
     ...(t3Version !== undefined ? { t3Version } : {}),
     ...(force !== undefined ? { force } : {}),
   };
+}
+
+const BUDGET_RE = /^[0-9]+(\.[0-9]+)?$/;
+
+function parseBudgetArgs(args: readonly string[]): { monthlyUsd?: number } {
+  if (args.length > 1) {
+    throw new CliUsageError(`Unexpected argument "${args[1]}" for budget`);
+  }
+  const value = args[0];
+  if (value === undefined) {
+    return {};
+  }
+  if (!BUDGET_RE.test(value)) {
+    throw new CliUsageError(`Budget "${value}" must be a number of dollars, such as 5. Leave out the "$".`);
+  }
+  return { monthlyUsd: Number(value) };
 }
 
 function parseWakeArgs(args: readonly string[]): { name: string; force: boolean } {
@@ -714,7 +757,32 @@ function formatRestartsIn(machine: MachineView, nowMs: number): string | null {
   return `restarts in ${hours} h`;
 }
 
-function formatMachineList(machines: readonly MachineView[], nowMs: number): string {
+/** A machine's cost this month, reported plus estimated, or 0 when the controller lists none. */
+function monthCost(usage: UsageReport, machineId: string): number {
+  const entry = usage.machines.find((u) => u.id === machineId);
+  return entry === undefined ? 0 : entry.reportedUsd + entry.estimatedUsd;
+}
+
+/** The month's usage, or the error that kept the controller from reporting it, so status can still list machines. */
+async function readUsage(client: LocalApiClient): Promise<UsageReport | Error> {
+  try {
+    return await client.request<UsageReport>("GET", "/usage");
+  } catch (err) {
+    return err instanceof Error ? err : new Error(String(err));
+  }
+}
+
+function formatUsageUnavailable(err: Error): string {
+  return `Cost this month is unavailable. ${err.message}\n`;
+}
+
+function formatCostTotal(usage: UsageReport): string {
+  const deleted = usage.machines.filter((u) => u.deleted).reduce((sum, u) => sum + u.reportedUsd + u.estimatedUsd, 0);
+  const including = deleted > 0 ? `, including ${formatUsd(deleted)} for deleted machines` : "";
+  return `Total this month: ${formatUsd(usage.totalUsd)}${including}\n`;
+}
+
+function formatMachineList(machines: readonly MachineView[], nowMs: number, usage?: UsageReport): string {
   if (machines.length === 0) {
     return "No machines.\n";
   }
@@ -727,6 +795,9 @@ function formatMachineList(machines: readonly MachineView[], nowMs: number): str
     const restarts = formatRestartsIn(m, nowMs);
     if (restarts !== null) {
       parts.push(restarts);
+    }
+    if (usage !== undefined) {
+      parts.push(`${formatUsd(monthCost(usage, m.id))} this month`);
     }
     return parts.join("  ");
   });
@@ -762,6 +833,22 @@ function formatMachineDetail(machine: MachineView, nowMs: number): string {
   return `${lines.join("\n")}\n`;
 }
 
+function formatUsd(usd: number): string {
+  return `$${usd.toFixed(2)}`;
+}
+
+function formatBudget(report: BudgetReport): string {
+  const spent = `Spent this month: ${formatUsd(report.spentUsd)}`;
+  const lines = [
+    `Budget: ${formatUsd(report.monthlyUsd)} a month`,
+    report.monthlyUsd > 0 ? `${spent}, ${Math.round((report.spentUsd / report.monthlyUsd) * 100)}% of the budget` : spent,
+  ];
+  if (report.blockedAt !== null) {
+    lines.push(`The budget refused a wake on ${new Date(report.blockedAt).toISOString().slice(0, 10)} UTC.`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 function formatWakeSkippedNotice(name: string, reason: string): string {
   if (reason === "too_soon") {
     return `Wake skipped because this machine woke less than 10 minutes ago. Run "t3modal wake ${name}" when ready.\n`;
@@ -772,8 +859,17 @@ function formatWakeSkippedNotice(name: string, reason: string): string {
   return `Wake skipped (${reason}). Run "t3modal wake ${name}" when ready.\n`;
 }
 
-function formatCliError(err: unknown): string {
+function formatCliError(err: unknown, command: ParsedApiCommand | null): string {
   if (err instanceof LocalApiClientError) {
+    const { spentUsd, monthlyUsd } = err.details;
+    const forced =
+      command?.kind === "wake" ? { verb: "wake", name: command.name } : command?.kind === "create" ? { verb: "create", name: command.body.name } : null;
+    if (err.code === "budget_exceeded" && forced !== null && typeof spentUsd === "number" && typeof monthlyUsd === "number") {
+      return (
+        `The ${formatUsd(monthlyUsd)} monthly budget is reached, with ${formatUsd(spentUsd)} spent this month. ` +
+        `Run "t3modal ${forced.verb} ${forced.name} --force" to ${forced.verb} ${forced.name} anyway.`
+      );
+    }
     if (err.code === "budget_exceeded" && !err.message.includes("--force")) {
       return `${err.message}. Pass --force to override the monthly budget for one wake.`;
     }

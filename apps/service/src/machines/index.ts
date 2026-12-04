@@ -3,6 +3,7 @@
  * in-memory-only connect endpoints, and adaptive 60 s / 5 s polling (implementation.md §9).
  */
 import type {
+  BudgetReport,
   ControllerMachine,
   DaemonPhase,
   DaemonProvisioned,
@@ -11,6 +12,7 @@ import type {
   MachineEndpoints,
   MachinePower,
   Size,
+  UsageReport,
 } from "@t3modal/shared";
 import {
   CloudError,
@@ -247,6 +249,21 @@ export class MachineRuntime {
   get(nameOrId: string): MachineView {
     const record = this.resolveRecord(nameOrId);
     return this.buildView(record);
+  }
+
+  /** The monthly budget and the UTC month's spending, from the controller (§6.5). */
+  budget(): Promise<BudgetReport> {
+    return this.cloud.budget();
+  }
+
+  /** Each machine's cost this UTC month, deleted machines included, from the controller (§6.3). */
+  usage(): Promise<UsageReport> {
+    return this.cloud.usage();
+  }
+
+  /** Sets the monthly budget, which also clears the month's refused-wake mark (§6.5). */
+  setBudget(monthlyUsd: number): Promise<BudgetReport> {
+    return this.cloud.setBudget(monthlyUsd);
   }
 
   /** Creates a machine, provisions it and takes its first checkpoint (§9.1 minus pairing). */

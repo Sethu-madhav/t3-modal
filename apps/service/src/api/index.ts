@@ -93,6 +93,22 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
           return jsonResponse(200, { machines: opts.runtime.list() });
         }
 
+        if (method === "GET" && pathname === "/budget") {
+          return jsonResponse(200, await opts.runtime.budget());
+        }
+
+        if (method === "GET" && pathname === "/usage") {
+          return jsonResponse(200, await opts.runtime.usage());
+        }
+
+        if (method === "PUT" && pathname === "/budget") {
+          const body = await readJsonObject(req, true);
+          if (typeof body.monthlyUsd !== "number") {
+            throw new BadRequestError("monthlyUsd must be a number");
+          }
+          return jsonResponse(200, await opts.runtime.setBudget(body.monthlyUsd));
+        }
+
         if (method === "POST" && pathname === "/machines") {
           const body = await readJsonObject(req, true);
           if (typeof body.name !== "string") {

@@ -18,7 +18,9 @@ import type {
 import { startLocalApi, type LocalApiServer } from "../api/index.ts";
 import {
   BudgetExceededError,
+  ControllerTransportError,
   NotFoundError,
+  ValidationError,
   type Cloud,
   type CreateMachineRequest,
   type ListMachinesResult,
@@ -70,6 +72,9 @@ describe("CLI commands against a live loopback local API", () => {
   let workingThreads: number;
   let drainError: Error | null;
   let forceWakeSkipped: string | null;
+  let budgetReport: BudgetReport;
+  let budgetNumbers: [number, number];
+  let usageReport: UsageReport | Error;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "t3modal-cli-"));
@@ -81,6 +86,9 @@ describe("CLI commands against a live loopback local API", () => {
     workingThreads = 0;
     drainError = null;
     forceWakeSkipped = null;
+    budgetReport = { monthlyUsd: 20, spentUsd: 0, blockedAt: null };
+    budgetNumbers = [20.5, 20];
+    usageReport = { statsUntil: null, machines: [], totalUsd: 0 };
 
     let seq = 0;
 
@@ -89,7 +97,7 @@ describe("CLI commands against a live loopback local API", () => {
         return { revision: "20", modal: "1.6.4" };
       },
       async create(req: CreateMachineRequest): Promise<CreateMachineResponse> {
-        if (budgetBlocked && !req.force) throw new BudgetExceededError(20.5, 20, "over budget");
+        if (budgetBlocked && !req.force) throw new BudgetExceededError(...budgetNumbers, "over budget");
         seq += 1;
         const id = `m_${seq}`;
         const opId = `op_${seq}`;
@@ -117,7 +125,7 @@ describe("CLI commands against a live loopback local API", () => {
         return { id, opId, machineSecret: `cli-hidden-secret-${id}` };
       },
       async wake(machineId: string, opts = {}): Promise<WakeMachineResponse> {
-        if (budgetBlocked && !opts.force) throw new BudgetExceededError(20.5, 20, "over budget");
+        if (budgetBlocked && !opts.force) throw new BudgetExceededError(...budgetNumbers, "over budget");
         const m = machines.get(machineId);
         if (!m) throw new NotFoundError("not found");
         const running: ControllerMachine = {
@@ -176,10 +184,18 @@ describe("CLI commands against a live loopback local API", () => {
         return ops.get(opId)!;
       },
       async usage(): Promise<UsageReport> {
-        return { statsUntil: null, machines: [], totalUsd: 0 };
+        if (usageReport instanceof Error) throw usageReport;
+        return usageReport;
       },
       async budget(): Promise<BudgetReport> {
-        return { monthlyUsd: 20, spentUsd: 0, blockedAt: null };
+        return budgetReport;
+      },
+      async setBudget(monthlyUsd: number): Promise<BudgetReport> {
+        if (monthlyUsd > 100_000) {
+          throw new ValidationError("invalid_budget", "monthlyUsd must be a number of dollars from 0 to 100000");
+        }
+        budgetReport = { ...budgetReport, monthlyUsd, blockedAt: null };
+        return budgetReport;
       },
       async putCredential() {},
     };
@@ -323,10 +339,191 @@ describe("CLI commands against a live loopback local API", () => {
 
     const blocked = captureIo();
     expect(await runCli(["wake", "dev"], { env: cliEnv(), io: blocked.io, clock: () => now })).toBe(1);
-    expect(blocked.stderr()).toContain("--force");
+    expect(blocked.stderr()).toBe(
+      'The $20.00 monthly budget is reached, with $20.50 spent this month. Run "t3modal wake dev --force" to wake dev anyway.\n',
+    );
 
     const forced = captureIo();
     expect(await runCli(["wake", "dev", "--force"], { env: cliEnv(), io: forced.io, clock: () => now })).toBe(0);
+    expect(forced.stdout()).toContain("running");
+  });
+
+  test("budget shows the monthly budget, the spend this month and the share of the budget used", async () => {
+    budgetReport = { monthlyUsd: 20, spentUsd: 3.214, blockedAt: null };
+    const c = captureIo();
+    expect(await runCli(["budget"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+    expect(c.stdout()).toBe("Budget: $20.00 a month\nSpent this month: $3.21, 16% of the budget\n");
+
+    budgetReport = { monthlyUsd: 20, spentUsd: 3.39, blockedAt: null };
+    const up = captureIo();
+    expect(await runCli(["budget"], { env: cliEnv(), io: up.io, clock: () => now })).toBe(0);
+    expect(up.stdout()).toContain("$3.39, 17% of the budget");
+  });
+
+  test("budget refuses a monthlyUsd that isn't a number at the local API", async () => {
+    for (const monthlyUsd of ["5", null]) {
+      const res = await fetch(`http://127.0.0.1:${server!.port}/budget`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ monthlyUsd }),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "bad_request", message: "monthlyUsd must be a number" });
+    }
+    expect(budgetReport.monthlyUsd).toBe(20);
+  });
+
+  test("budget 5 sets the monthly budget and shows the new budget and the spend", async () => {
+    budgetReport = { monthlyUsd: 20, spentUsd: 1, blockedAt: Date.UTC(2026, 11, 3) };
+    const c = captureIo();
+    expect(await runCli(["budget", "5"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+    expect(c.stdout()).toBe("Budget: $5.00 a month\nSpent this month: $1.00, 20% of the budget\n");
+    expect(budgetReport.monthlyUsd).toBe(5);
+
+    const zero = captureIo();
+    expect(await runCli(["budget", "0.50"], { env: cliEnv(), io: zero.io, clock: () => now })).toBe(0);
+    expect(budgetReport.monthlyUsd).toBe(0.5);
+    expect(await runCli(["budget", "0"], { env: cliEnv(), io: zero.io, clock: () => now })).toBe(0);
+    expect(zero.stdout()).toEndWith("Budget: $0.00 a month\nSpent this month: $1.00\n");
+  });
+
+  test("budget refuses a value that isn't a plain non-negative number before reading api-token", async () => {
+    const emptyStateDir = mkdtempSync(join(tmpdir(), "t3modal-cli-notoken-"));
+    try {
+      const noTokenEnv = { T3MODAL_STATE_DIR: emptyStateDir };
+      // The shell turns "$5" into "", so the empty value gets the same hint.
+      for (const bad of ["", "$5", "abc", "-1", "5usd", "1e3", "0x10", "Infinity", ".5", "5."]) {
+        const c = captureIo();
+        expect(await runCli(["budget", bad], { env: noTokenEnv, io: c.io })).toBe(1);
+        expect(c.stderr()).toBe(`Budget "${bad}" must be a number of dollars, such as 5. Leave out the "$".\n`);
+      }
+      const extra = captureIo();
+      expect(await runCli(["budget", "5", "6"], { env: noTokenEnv, io: extra.io })).toBe(1);
+      expect(extra.stderr()).toBe('Unexpected argument "6" for budget\n');
+    } finally {
+      rmSync(emptyStateDir, { recursive: true, force: true });
+    }
+  });
+
+  test("budget shows the controller's refusal of a budget over its limit", async () => {
+    const c = captureIo();
+    expect(await runCli(["budget", "100001"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(1);
+    expect(c.stderr()).toBe("monthlyUsd must be a number of dollars from 0 to 100000\n");
+    expect(budgetReport.monthlyUsd).toBe(20);
+  });
+
+  test("budget shows the UTC day the budget first refused a wake this month", async () => {
+    budgetReport = { monthlyUsd: 5, spentUsd: 5.5, blockedAt: Date.UTC(2026, 11, 3, 23, 30) };
+    const c = captureIo();
+    expect(await runCli(["budget"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+    expect(c.stdout()).toBe(
+      "Budget: $5.00 a month\nSpent this month: $5.50, 110% of the budget\nThe budget refused a wake on 2026-12-03 UTC.\n",
+    );
+  });
+
+  test("status shows each machine's reported and estimated cost this month", async () => {
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "ci"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    usageReport = {
+      statsUntil: now,
+      machines: [
+        { id: "m_1", name: "dev", deleted: false, costByDay: { "2023-11-14": 1 }, reportedUsd: 1, estimatedUsd: 0.234 },
+        { id: "m_2", name: "ci", deleted: false, costByDay: {}, reportedUsd: 0, estimatedUsd: 0 },
+      ],
+      totalUsd: 1.234,
+    };
+    const s = captureIo();
+    expect(await runCli(["status"], { env: cliEnv(), io: s.io, clock: () => now })).toBe(0);
+    const lines = s.stdout().split("\n");
+    expect(lines.find((l) => l.startsWith("dev "))).toEndWith("  $1.23 this month");
+    expect(lines.find((l) => l.startsWith("ci "))).toEndWith("  $0.00 this month");
+
+    expect(s.stdout()).toEndWith("\nTotal this month: $1.23\n");
+
+    const l = captureIo();
+    expect(await runCli(["list"], { env: cliEnv(), io: l.io, clock: () => now })).toBe(0);
+    expect(l.stdout()).not.toContain("this month");
+  });
+
+  test("status with a name shows that machine's cost this month", async () => {
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    usageReport = {
+      statsUntil: now,
+      machines: [{ id: "m_1", name: "dev", deleted: false, costByDay: {}, reportedUsd: 0.5, estimatedUsd: 0.25 }],
+      totalUsd: 0.75,
+    };
+    const s = captureIo();
+    expect(await runCli(["status", "dev"], { env: cliEnv(), io: s.io, clock: () => now })).toBe(0);
+    expect(s.stdout()).toEndWith("\nCost this month: $0.75\n");
+
+    const w = captureIo();
+    expect(await runCli(["wake", "dev"], { env: cliEnv(), io: w.io, clock: () => now })).toBe(0);
+    expect(w.stdout()).not.toContain("Cost this month");
+  });
+
+  test("status still lists the machines and says the cost is unavailable when the controller can't report usage", async () => {
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    usageReport = new ControllerTransportError("controller did not answer");
+    const s = captureIo();
+    expect(await runCli(["status"], { env: cliEnv(), io: s.io, clock: () => now })).toBe(0);
+    expect(s.stdout()).toStartWith("dev  running");
+    expect(s.stdout()).not.toContain("this month\n");
+    expect(s.stdout()).toEndWith("restarts in 22 h\nCost this month is unavailable. controller did not answer\n");
+
+    const d = captureIo();
+    expect(await runCli(["status", "dev"], { env: cliEnv(), io: d.io, clock: () => now })).toBe(0);
+    expect(d.stdout()).toContain("Name: dev\n");
+    expect(d.stdout()).toEndWith("\nCost this month is unavailable. controller did not answer\n");
+  });
+
+  test("status counts deleted machines in the total and says how much they cost", async () => {
+    usageReport = {
+      statsUntil: now,
+      machines: [
+        { id: "m_old", name: "old", deleted: true, costByDay: { "2023-11-01": 0.3 }, reportedUsd: 0.3, estimatedUsd: 0.1 },
+        { id: "m_x", name: null, deleted: true, costByDay: { "2023-11-02": 0.05 }, reportedUsd: 0.05, estimatedUsd: 0 },
+      ],
+      totalUsd: 0.45,
+    };
+    const empty = captureIo();
+    expect(await runCli(["status"], { env: cliEnv(), io: empty.io, clock: () => now })).toBe(0);
+    expect(empty.stdout()).toBe("No machines.\nTotal this month: $0.45, including $0.45 for deleted machines\n");
+
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    usageReport = {
+      ...usageReport,
+      machines: [...usageReport.machines, { id: "m_1", name: "dev", deleted: false, costByDay: {}, reportedUsd: 2, estimatedUsd: 0 }],
+      totalUsd: 2.45,
+    };
+    const s = captureIo();
+    expect(await runCli(["status"], { env: cliEnv(), io: s.io, clock: () => now })).toBe(0);
+    expect(s.stdout()).not.toContain("old");
+    expect(s.stdout()).toEndWith("  $2.00 this month\nTotal this month: $2.45, including $0.45 for deleted machines\n");
+  });
+
+  test("a wake refusal that lacks the spend or the budget falls back to the controller's message and the --force hint", async () => {
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    const m = machines.get("m_1")!;
+    machines.set("m_1", { ...m, power: "stopped", sandboxId: null, endpoints: null });
+    budgetBlocked = true;
+    for (const numbers of [[Number.NaN, Number.NaN], [Number.NaN, 20], [20.5, Number.NaN]] as [number, number][]) {
+      budgetNumbers = numbers;
+      const c = captureIo();
+      expect(await runCli(["wake", "dev"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(1);
+      expect(c.stderr()).toBe("over budget. Pass --force to override the monthly budget for one wake.\n");
+    }
+  });
+
+  test("create over the budget is refused with the budget, the spend and the --force command", async () => {
+    budgetBlocked = true;
+    const blocked = captureIo();
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: blocked.io, clock: () => now })).toBe(1);
+    expect(blocked.stderr()).toBe(
+      'The $20.00 monthly budget is reached, with $20.50 spent this month. Run "t3modal create dev --force" to create dev anyway.\n',
+    );
+
+    const forced = captureIo();
+    expect(await runCli(["create", "dev", "--force"], { env: cliEnv(), io: forced.io, clock: () => now })).toBe(0);
     expect(forced.stdout()).toContain("running");
   });
 
