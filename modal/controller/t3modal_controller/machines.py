@@ -14,6 +14,8 @@ DUE_WAKE_GIVE_UP_MS = 60 * 60_000  # a due wake that keeps failing is tried unti
 DUE_WAKE_GAP_MS = 15 * 60_000  # the timer wakes a machine for due work at most this often (§15.2)
 WAKE_AFTER_GAP_MS = 10 * 60_000  # a sleep with wakeAfter wakes a machine at most this often (§15.2)
 MEMORY_CHAIN_MS = 6 * 24 * 3600_000  # Modal keeps a chain's memory snapshots 7 days from its first, so stop at 6 (§4.4)
+CHECKPOINT_AFTER_MS = 2 * 3600_000  # a machine running this long since its last snapshot gets a checkpoint (§9.7)
+CHECKPOINT_RETRY_MS = 15 * 60_000  # the timer tries a failed checkpoint again this long after it began (§9.7)
 DEAD_MARK_MS = 20 * 60_000  # a stopping or checkpointing mark this old means its worker died (§6.2)
 
 Power = Literal["starting", "running", "stopping", "stopped"]  # stopping while a sleep's snapshot runs
@@ -119,6 +121,7 @@ class Machine:
     failed_images: list[Image] = field(default_factory=list)  # images a wake couldn't boot, kept but never booted
     restored_from_previous: bool = False  # the last wake fell back to an older image
     checkpointing_since: int | None = None  # ms since epoch, while a checkpoint's snapshot runs
+    checkpoint_tried_at: int | None = None  # ms since epoch of the last checkpoint begun. A failed one waits 15 minutes (§9.7)
     start_op_id: str | None = None  # the create or wake operation, while starting. A second wake joins it
     wake_log: list[int] = field(default_factory=list)  # ms since epoch of the timer's recent due wakes, newest first
     wake_after_log: list[int] = field(default_factory=list)  # ms since epoch of recent wakeAfter wakes, newest first
@@ -158,6 +161,7 @@ class Machine:
             "failedImages": [i.to_json() for i in self.failed_images],
             "restoredFromPrevious": self.restored_from_previous,
             "checkpointingSince": self.checkpointing_since,
+            "checkpointTriedAt": self.checkpoint_tried_at,
             "startOpId": self.start_op_id,
             "wakeLog": list(self.wake_log),
             "wakeAfterLog": list(self.wake_after_log),
@@ -198,6 +202,7 @@ class Machine:
             failed_images=[Image.from_json(i) for i in doc.get("failedImages", [])],
             restored_from_previous=doc.get("restoredFromPrevious", False),
             checkpointing_since=doc.get("checkpointingSince"),
+            checkpoint_tried_at=doc.get("checkpointTriedAt"),
             start_op_id=doc.get("startOpId"),
             wake_log=list(doc.get("wakeLog", [])),
             wake_after_log=list(doc.get("wakeAfterLog", [])),
@@ -464,7 +469,26 @@ def checkpointing(m: Machine, *, now_ms: int) -> Machine:
     check_idle(m)
     if m.power != "running":
         raise NotRunning(f"machine {m.id} is {m.power}")
-    return replace(m, checkpointing_since=now_ms)
+    return replace(m, checkpointing_since=now_ms, checkpoint_tried_at=now_ms)
+
+
+def checkpoint_is_due(m: Machine, *, now_ms: int) -> bool:
+    """Whether the machine has run for more than 2 hours since its sandbox started or its newest image
+    was taken (§9.7). An idle machine sleeps within about an hour, so this long awake counts as busy."""
+    if m.power != "running" or m.checkpointing_since is not None:
+        return False
+    if m.checkpoint_tried_at is not None and now_ms - m.checkpoint_tried_at < CHECKPOINT_RETRY_MS:
+        return False
+    last_saved = max([m.started_at, *(i.taken_at for i in m.images[:1])])
+    return now_ms - last_saved >= CHECKPOINT_AFTER_MS
+
+
+def due_checkpointing(m: Machine, *, now_ms: int) -> Machine:
+    """A checkpoint the timer begins, checked again under the lease so 2 timer runs begin only one."""
+    m = without_dead_marks(m, now_ms=now_ms)
+    if not checkpoint_is_due(m, now_ms=now_ms):
+        raise NotDue(f"machine {m.id} needs no checkpoint")
+    return checkpointing(m, now_ms=now_ms)
 
 
 def checkpointed(m: Machine, *, image: Image) -> Machine:

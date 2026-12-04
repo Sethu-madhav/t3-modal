@@ -150,6 +150,7 @@ class FakeClock:
 def stub_daemon(monkeypatch, *, answers, exit_code=None):
     """answers lists the daemon's replies in order: a status, None for a connection error, or an
     exception to raise."""
+    import copy
     import urllib.error
     import urllib.request
 
@@ -170,6 +171,9 @@ def stub_daemon(monkeypatch, *, answers, exit_code=None):
             return False
 
     def urlopen(request, timeout):
+        # The controller may send one Request object many times, so each call keeps its own copy.
+        request = copy.copy(request)
+        request.timeout_used = timeout
         seen.append(request)
         status = answers.pop(0) if answers else None
         if isinstance(status, Exception):
@@ -539,6 +543,101 @@ def test_telling_the_daemon_about_a_restore_gives_up_after_30_seconds(monkeypatc
 
     assert tell(app) is False
     assert (clock.now, len(seen)) == (30, 30)  # one try a second
+
+
+def backup(app):
+    from t3modal_controller.machines import Endpoint
+
+    return app.ModalCloud().backup_db("sb-2", Endpoint(url="https://daemon.example", token="tok"), "secret")
+
+
+def test_a_checkpoint_asks_the_daemon_for_a_database_backup_until_it_answers(monkeypatch):
+    import app
+
+    seen, _ = stub_daemon(monkeypatch, answers=[None, 503, 200])
+
+    assert backup(app) == "backed_up"
+    assert len(seen) == 3
+    assert seen[0].get_method() == "POST"
+    assert seen[0].full_url == "https://daemon.example/backup?_modal_connect_token=tok"
+    assert seen[0].get_header("Authorization") == "Bearer secret"
+    # A backup of a large database takes a while, so one call may use the whole 2 minutes.
+    assert seen[0].timeout_used == 120
+
+
+@pytest.mark.parametrize(("status", "result"), [(409, "busy"), (404, "too_old")])
+def test_a_backup_request_stops_at_once_when_the_daemon_refuses_it(monkeypatch, status, result):
+    import app
+
+    seen, _ = stub_daemon(monkeypatch, answers=[None, status, 200])
+
+    assert backup(app) == result
+    assert len(seen) == 2
+
+
+def test_a_backup_request_stops_when_the_sandbox_exits(monkeypatch):
+    import app
+
+    seen, _ = stub_daemon(monkeypatch, answers=[], exit_code=1)
+
+    assert backup(app) == "failed"
+    assert seen == []
+
+
+def test_a_backup_request_gives_up_after_120_seconds(monkeypatch):
+    import app
+
+    seen, clock = stub_daemon(monkeypatch, answers=[])
+
+    assert backup(app) == "failed"
+    assert (clock.now, len(seen)) == (120, 120)  # one try a second
+
+
+def test_each_backup_request_waits_only_for_the_time_left(monkeypatch):
+    import app
+
+    seen, clock = stub_daemon(monkeypatch, answers=[None] * 30 + [200])
+
+    assert backup(app) == "backed_up"
+    assert [r.timeout_used for r in seen[:2]] == [120, 119]
+    assert seen[-1].timeout_used == 90
+
+
+def test_a_daemon_request_with_a_bad_url_fails_without_retrying(monkeypatch):
+    import app
+
+    seen, clock = stub_daemon(monkeypatch, answers=[ValueError("unknown url type")])
+
+    assert backup(app) == "failed"
+    assert (len(seen), clock.now) == (1, 0)
+
+
+def test_the_end_of_a_checkpoint_releases_the_daemons_hold(monkeypatch):
+    import app
+    from t3modal_controller.machines import Endpoint
+
+    seen, _ = stub_daemon(monkeypatch, answers=[200])
+
+    app.ModalCloud().backup_done("sb-2", Endpoint(url="https://daemon.example", token="tok"), "secret")
+
+    assert len(seen) == 1
+    assert seen[0].get_method() == "POST"
+    assert seen[0].full_url == "https://daemon.example/backup/done?_modal_connect_token=tok"
+    assert seen[0].get_header("Authorization") == "Bearer secret"
+    assert seen[0].timeout_used == 15
+
+
+@pytest.mark.parametrize("answer", [None, 204, 500])
+def test_a_hold_release_that_fails_raises(monkeypatch, answer):
+    import http.client
+
+    import app
+    from t3modal_controller.machines import Endpoint
+
+    stub_daemon(monkeypatch, answers=[answer])
+
+    with pytest.raises((OSError, http.client.HTTPException)):
+        app.ModalCloud().backup_done("sb-2", Endpoint(url="https://daemon.example", token="tok"), "secret")
 
 
 def test_the_modal_sdk_is_pinned_to_one_exact_version():

@@ -23,6 +23,8 @@ export type SleepRoutes = {
   sleepAck: (sequence: number) => { ok: true } | { ok: false; error: "stale_sequence" };
   notifyUse: () => void;
   beginMaintenance: () => (() => void) | null;
+  checkpointBackup: () => Promise<"backed_up" | "missing" | "busy">;
+  checkpointDone: () => boolean;
   restored: (sandboxId: string) => void;
 };
 
@@ -73,6 +75,8 @@ const PASSIVE_SLEEPER: SleepRoutes = {
   sleepAck: () => ({ ok: false, error: "stale_sequence" }),
   notifyUse: () => {},
   beginMaintenance: () => () => {},
+  checkpointBackup: async () => "busy",
+  checkpointDone: () => false,
   restored: () => {},
 };
 
@@ -149,6 +153,8 @@ export function createDaemon(opts: DaemonOptions): Server {
     if (req.method === "POST" && path === "/provision") return provisionRoute.provision(req, res);
     if (req.method === "POST" && path === "/restored") return void restored(req, res, opts, sleeper, status);
     if (req.method === "POST" && path === "/restart-t3") return provisionRoute.restartT3(res);
+    if (req.method === "POST" && path === "/backup") return void checkpointBackup(res, opts, sleeper);
+    if (req.method === "POST" && path === "/backup/done") return send(res, 200, { released: sleeper.checkpointDone() });
     return send(res, 404, { error: "not_found" });
   });
 }
@@ -194,6 +200,23 @@ async function restored(
   res.once("finish", notify);
   res.once("close", notify);
   send(res, 200, status());
+}
+
+/**
+ * POST /backup: the controller is about to checkpoint this machine (§9.7). The daemon copies T3's
+ * database with SQLite's online backup and writes the marker, so a fresh boot from the checkpoint
+ * restores a consistent copy. A sleep in progress gets 409 busy, and the checkpoint takes no snapshot.
+ */
+async function checkpointBackup(res: ServerResponse, opts: DaemonOptions, sleeper: SleepRoutes): Promise<void> {
+  try {
+    const result = await sleeper.checkpointBackup();
+    if (result === "busy") return send(res, 409, { error: "busy" });
+    send(res, 200, { backup: result });
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    opts.log(`checkpoint backup failed: ${message}`);
+    send(res, 500, { error: "backup_failed", message });
+  }
 }
 
 /**

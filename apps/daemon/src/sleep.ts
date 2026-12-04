@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { backupDatabase, clearDatabaseBackup } from "./backup.ts";
+import { backupDatabase, clearDatabaseBackup, type BackupResult } from "./backup.ts";
 import type { IdleStatus } from "./idle.ts";
 import { sign } from "./signing.ts";
 
@@ -61,7 +61,7 @@ export type SleepOptions = {
   releaseAndStart: () => Promise<number>;
   sync?: () => Promise<void>;
   walCheckpoint?: (dbPath: string) => void;
-  backupDb?: () => Promise<void>;
+  backupDb?: () => Promise<BackupResult | void>;
   clearBackup?: () => void;
   memorySleep?: boolean;
   timers?: Partial<SleepTimers>;
@@ -69,6 +69,8 @@ export type SleepOptions = {
   opTimeoutMs?: number;
   stoppingRecoveryMs?: number;
   postRetryDelaysMs?: number[];
+  /** How long a checkpoint backup holds off sleeps if the controller never says its snapshot ended. */
+  checkpointHoldMs?: number;
   log: (line: string) => void;
 };
 
@@ -88,6 +90,8 @@ export const DEFAULT_OP_POLL_MS = 2_000;
 export const DEFAULT_OP_TIMEOUT_MS = 20 * 60_000;
 /** If a sandbox stays alive this long after the sleep op finishes, restart T3 (§6.6). */
 export const DEFAULT_STOPPING_RECOVERY_MS = 5 * 60_000;
+/** A checkpoint backup holds off sleeps until the controller's snapshot ends, or this long (§9.7). */
+export const DEFAULT_CHECKPOINT_HOLD_MS = 10 * 60_000;
 /** Brief retry delays for transient 5xx or network errors on POST /machines/{id}/sleep. */
 export const DEFAULT_POST_RETRY_DELAYS_MS = [2_000, 4_000];
 
@@ -115,9 +119,7 @@ export function createSleeper(opts: SleepOptions) {
   const stateDir = opts.stateDir ?? dirname(opts.sequencePath);
   const syncDisk = opts.sync ?? defaultSync;
   const checkpointWal = opts.walCheckpoint ?? ((path: string) => defaultWalCheckpoint(path, opts.log));
-  const backupDb = opts.backupDb ?? (async () => {
-    await backupDatabase({ dbPath: opts.dbPath, stateDir });
-  });
+  const backupDb = opts.backupDb ?? (() => backupDatabase({ dbPath: opts.dbPath, stateDir }));
   const clearBackup = opts.clearBackup ?? (() => clearDatabaseBackup(stateDir));
   const opPollMs = opts.opPollMs ?? DEFAULT_OP_POLL_MS;
   const opTimeoutMs = opts.opTimeoutMs ?? DEFAULT_OP_TIMEOUT_MS;
@@ -132,6 +134,9 @@ export function createSleeper(opts: SleepOptions) {
   let drainActivitySeq = 0;
   let lastSequence = 0;
   let maintenanceDepth = 0;
+  /** Monotonic time the checkpoint hold ends, or null with no hold (§9.7). */
+  let checkpointHoldUntil: number | null = null;
+  const checkpointHoldMs = opts.checkpointHoldMs ?? DEFAULT_CHECKPOINT_HOLD_MS;
   let runId = 0;
   let quiesceCancelled = false;
   let cancelController: AbortController | null = null;
@@ -491,19 +496,20 @@ export function createSleeper(opts: SleepOptions) {
     const defaultMode: SleepMode = cfg.memorySleep ? "memory" : "disk";
     if (phase === "active") {
       if (maintenanceDepth === 0 && !idleStatus.busy && idleMs >= cfg.idleBeforeStandbyMs) {
+        // A checkpoint's snapshot is running. The sleep waits for it, and the next tick tries again.
         if (cfg.standbyMs > 0) {
           phase = "standby";
           standbySince = opts.monotonic();
           standbyActivitySeq = seq;
           opts.log("entered standby");
-        } else {
+        } else if (!checkpointHeld()) {
           startDrain(false, defaultMode);
         }
       }
     } else if (phase === "standby") {
       if (maintenanceDepth > 0 || idleStatus.busy || seq !== standbyActivitySeq) {
         cancelToActive("machine became active");
-      } else if (opts.monotonic() - standbySince! >= cfg.standbyMs) {
+      } else if (opts.monotonic() - standbySince! >= cfg.standbyMs && !checkpointHeld()) {
         standbySince = null;
         startDrain(false, defaultMode);
       }
@@ -517,7 +523,7 @@ export function createSleeper(opts: SleepOptions) {
   function drain(req: { wakeAfter?: boolean; mode?: SleepMode } = {}): { ok: true } | { ok: false; error: "busy" } {
     const wakeAfter = req.wakeAfter === true;
     syncCancellation();
-    if (maintenanceDepth > 0 || phase === "quiescing" || phase === "stopping") {
+    if (maintenanceDepth > 0 || checkpointHeld() || phase === "quiescing" || phase === "stopping") {
       return { ok: false, error: "busy" };
     }
     if (phase === "draining") {
@@ -568,6 +574,37 @@ export function createSleeper(opts: SleepOptions) {
     };
   }
 
+  /** Whether a checkpoint's snapshot may still be running. A hold past its time ends here. */
+  function checkpointHeld(): boolean {
+    if (checkpointHoldUntil !== null && opts.monotonic() >= checkpointHoldUntil) checkpointHoldUntil = null;
+    return checkpointHoldUntil !== null;
+  }
+
+  /**
+   * Writes the database backup and marker for a checkpoint, which saves the disk while T3 keeps
+   * running (§9.7). A sleep in progress writes or clears the same files, so the backup refuses with
+   * busy instead. A backup that succeeds holds off every sleep until checkpointDone, or until
+   * checkpointHoldMs pass, so no sleep changes the disk while the controller snapshots it.
+   */
+  async function checkpointBackup(): Promise<BackupResult | "busy"> {
+    syncCancellation();
+    if (checkpointHeld() || (phase !== "active" && phase !== "standby")) return "busy";
+    checkpointHoldUntil = opts.monotonic() + checkpointHoldMs;
+    try {
+      return (await backupDb()) ?? "backed_up";
+    } catch (e) {
+      checkpointHoldUntil = null;
+      throw e;
+    }
+  }
+
+  /** The controller's snapshot ended. Returns whether a hold was in force. */
+  function checkpointDone(): boolean {
+    const held = checkpointHeld();
+    checkpointHoldUntil = null;
+    return held;
+  }
+
   function restored(newSandboxId: string): void {
     sandboxId = newSandboxId;
     safeClearBackup();
@@ -597,5 +634,5 @@ export function createSleeper(opts: SleepOptions) {
     wake?.();
   }
 
-  return { tick, drain, sleepAck, notifyUse, beginMaintenance, restored, status, close };
+  return { tick, drain, sleepAck, notifyUse, beginMaintenance, checkpointBackup, checkpointDone, restored, status, close };
 }

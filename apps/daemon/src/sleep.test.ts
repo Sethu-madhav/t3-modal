@@ -1003,3 +1003,91 @@ test("drain upgrades an active memory drain to disk and never downgrades an acti
   assert.equal(JSON.parse(req.body.toString()).mode, "disk");
   assert.equal(s.stopHoldCalls, 1);
 });
+
+test("a drain right after a checkpoint backup returns is refused until the controller says the snapshot ended", async () => {
+  const s = await setup({ timers: { drainTimeoutMs: 60_000 } });
+  assert.equal(await s.sleeper.checkpointBackup(), "backed_up");
+
+  assert.deepEqual(s.sleeper.drain({ mode: "disk" }), { ok: false, error: "busy" });
+  assert.equal(await s.sleeper.checkpointBackup(), "busy");
+
+  assert.equal(s.sleeper.checkpointDone(), true);
+  assert.deepEqual(s.sleeper.drain({ mode: "disk" }), { ok: true });
+});
+
+test("an idle sleep that comes due during the checkpoint hold waits and runs at the first tick after the hold ends", async () => {
+  const s = await setup({ memorySleep: false, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 10_000, drainTimeoutMs: 20 } });
+  assert.equal(await s.sleeper.checkpointBackup(), "backed_up");
+
+  await s.advance(30_000);
+  assert.equal(s.sleeper.status().phase, "standby");
+  assert.equal(s.ctrl.seen.length, 0);
+
+  s.sleeper.checkpointDone();
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+  await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+});
+
+test("the checkpoint hold ends by itself after checkpointHoldMs in case the controller died", async () => {
+  const s = await setup({ checkpointHoldMs: 60_000, timers: { drainTimeoutMs: 60_000 } });
+  assert.equal(await s.sleeper.checkpointBackup(), "backed_up");
+
+  s.tr.clock.mono += 59_999;
+  assert.deepEqual(s.sleeper.drain({}), { ok: false, error: "busy" });
+  s.tr.clock.mono += 1;
+  assert.deepEqual(s.sleeper.drain({}), { ok: true });
+});
+
+test("the checkpoint hold lasts 10 minutes by default", async () => {
+  const s = await setup({ timers: { drainTimeoutMs: 60_000 } });
+  assert.equal(await s.sleeper.checkpointBackup(), "backed_up");
+
+  s.tr.clock.mono += 10 * 60_000 - 1;
+  assert.deepEqual(s.sleeper.drain({}), { ok: false, error: "busy" });
+  s.tr.clock.mono += 1;
+  assert.deepEqual(s.sleeper.drain({}), { ok: true });
+});
+
+test("checkpointDone with no hold changes nothing", async () => {
+  const s = await setup({ timers: { drainTimeoutMs: 60_000 } });
+
+  assert.equal(s.sleeper.checkpointDone(), false);
+  assert.equal(s.sleeper.status().phase, "active");
+  assert.deepEqual(s.sleeper.drain({}), { ok: true });
+  assert.equal(s.sleeper.checkpointDone(), false);
+  assert.equal(s.sleeper.status().phase, "draining");
+});
+
+test("a failed checkpoint backup holds nothing", async () => {
+  const s = await setup({
+    timers: { drainTimeoutMs: 60_000 },
+    backupDb: async () => {
+      throw new Error("disk full");
+    },
+  });
+
+  await assert.rejects(s.sleeper.checkpointBackup(), /disk full/);
+  assert.deepEqual(s.sleeper.drain({}), { ok: true });
+});
+
+test("with standby off, an idle sleep waits for the checkpoint hold and runs at the first tick after it", async () => {
+  const s = await setup({ memorySleep: false, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
+  assert.equal(await s.sleeper.checkpointBackup(), "backed_up");
+
+  await s.advance(20_000);
+  assert.equal(s.sleeper.status().phase, "active");
+
+  s.sleeper.checkpointDone();
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+});
+
+test("a checkpoint backup during standby keeps the machine in standby", async () => {
+  const s = await setup({ timers: { idleBeforeStandbyMs: 5_000, standbyMs: 60_000, drainTimeoutMs: 60_000 } });
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "standby");
+
+  assert.equal(await s.sleeper.checkpointBackup(), "backed_up");
+  assert.equal(s.sleeper.status().phase, "standby");
+});

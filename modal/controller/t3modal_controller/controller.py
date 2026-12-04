@@ -8,7 +8,7 @@ import traceback
 from collections.abc import Callable, MutableMapping
 from typing import Any, Protocol
 
-from .machines import WOULD_BOOT, BudgetExceeded, Busy, Endpoint, IllegalTransition, Image, LastSleep, Machine, NotDue, StaleSandbox, TooSoon, can_restore, can_sleep_in_memory, check_connectable, check_idle, checkpoint_failed, checkpointed, checkpointing, disk_saved, due_wake_undone, end_failed, ending, heartbeat, memory_sleep_failed, memory_slept, new_machine, reconnected, resized, restore_failed, sleep_failed, slept, start_failed, started, stopping, terminated, wake_after_undone, waking, without_dead_marks, work_is_due
+from .machines import WOULD_BOOT, BudgetExceeded, Busy, Endpoint, IllegalTransition, Image, LastSleep, Machine, NotDue, StaleSandbox, TooSoon, can_restore, can_sleep_in_memory, check_connectable, check_idle, checkpoint_failed, checkpoint_is_due, checkpointed, checkpointing, disk_saved, due_checkpointing, due_wake_undone, end_failed, ending, heartbeat, memory_sleep_failed, memory_slept, new_machine, reconnected, resized, restore_failed, sleep_failed, slept, start_failed, started, stopping, terminated, wake_after_undone, waking, without_dead_marks, work_is_due
 from .signing import machine_secret
 from .sizes import Resources, resources
 from .store import StateStore, is_machine_id
@@ -24,6 +24,7 @@ SILENT_MS = 15 * 60_000  # the timer logs a running machine with no heartbeat fo
 ENDED_OP_KEPT_MS = 24 * 3600_000  # the timer removes an operation this long after it ended (§6.4)
 STUCK_OP_MS = 20 * 60_000  # run_op stops at 15 minutes, so an operation still running after this lost its worker (§6.4)
 BOOT_LIMIT_S = 60  # a wake whose daemon hasn't answered by then failed to boot (§6.6)
+BACKUP_LIMIT_S = 120  # a checkpoint whose daemon hasn't answered POST /backup with 200 by then saves nothing (§9.7)
 RESTORED_LIMIT_S = 30  # a memory restore whose daemon hasn't taken its new sandbox id by then failed (§4.4)
 STATS_REACH_MS = 7 * DAY_MS  # the timer catches up on stats this far back at most (§6.4)
 STATS_LATE_MS = 2 * HOUR_MS  # the timer reads stats again this far before the last run's end (§6.4)
@@ -181,6 +182,15 @@ class Cloud(Protocol):
     def tell_restored(self, sandbox_id: str, daemon: Endpoint, machine_secret: str, *, started_at: int) -> bool:
         """Calls the daemon's POST /restored with its new sandbox id and start time until it answers
         200. False if the sandbox exits first, or RESTORED_LIMIT_S pass."""
+        ...
+    def backup_db(self, sandbox_id: str, daemon: Endpoint, machine_secret: str) -> str:
+        """Calls the daemon's POST /backup until it answers, so the disk holds a consistent copy of
+        T3's database (§9.7). "backed_up" for a 200, "busy" for a 409, "too_old" for a 404, and
+        "failed" if the sandbox exits first or BACKUP_LIMIT_S pass."""
+        ...
+    def backup_done(self, sandbox_id: str, daemon: Endpoint, machine_secret: str) -> None:
+        """Calls the daemon's POST /backup/done once, which ends the hold a backup took. Raises if
+        the daemon doesn't answer 200."""
         ...
     def snapshot(self, sandbox_id: str) -> str:
         """Saves the sandbox's whole disk as an image that never expires, and returns its id (§4.1)."""
@@ -378,6 +388,11 @@ class Controller:
                 self._wake_if_due(machine_id, now_ms=now_ms, start=start, budget_block=budget_block)
             except Exception:
                 traceback.print_exc()
+        for machine_id in machine_ids:
+            try:
+                self._checkpoint_if_due(machine_id, now_ms=now_ms, start=start)
+            except Exception:
+                traceback.print_exc()
 
     def record_costs(self, *, now_ms: int) -> None:
         """Reads the per-tag stats and puts each machine's cost for each UTC day in its costByDay
@@ -567,6 +582,23 @@ class Controller:
             self.store.update(machine_id, lambda current: due_wake_undone(current, at=logged_at))
             raise
 
+    def _checkpoint_if_due(self, machine_id: str, *, now_ms: int, start: Callable[[str], None]) -> None:
+        """Checkpoints a machine busy for more than 2 hours since its last snapshot (§9.7)."""
+        m = self.machine(machine_id)
+        if m is None or not checkpoint_is_due(m, now_ms=now_ms):
+            return
+        try:
+            op_id = self.begin_checkpoint(machine_id, due=True)
+        except NotDue:
+            return
+        if op_id is None:
+            return
+        try:
+            start(op_id)
+        except Exception as e:
+            self.fail(op_id, f"{type(e).__name__}: {e}")
+            raise
+
     def begin_sleep_op(
         self,
         machine_id: str,
@@ -639,11 +671,13 @@ class Controller:
         )
         return None if begun is None else begun[0]
 
-    def begin_checkpoint(self, machine_id: str) -> str | None:
+    def begin_checkpoint(self, machine_id: str, *, due: bool = False) -> str | None:
         """Marks the machine checkpointing and records an operation to save its disk. None if the
-        machine doesn't exist. Raises Busy."""
+        machine doesn't exist. Raises Busy. A due checkpoint, from the timer, raises NotDue unless
+        the machine still needs one under the lease."""
         now_ms = self.clock_ms()
-        if self.store.update(machine_id, lambda m: checkpointing(m, now_ms=now_ms)) is None:
+        mark = due_checkpointing if due else checkpointing
+        if self.store.update(machine_id, lambda m: mark(m, now_ms=now_ms)) is None:
             return None
         op_id = self.new_id("op")
         self.ops[op_id] = {"id": op_id, "kind": "checkpoint", "machineId": machine_id, "status": "running", "error": None, "startedAt": now_ms}
@@ -821,6 +855,37 @@ class Controller:
             # Modal ran this call again after an earlier run ended, which recorded how it ended.
             self._end_op(op_id, "failed", error="no checkpoint in progress")
             return
+        # A fresh boot from the image restores this copy, since T3 keeps writing its database (§9.7).
+        # A running machine always has endpoints, and a missing one raises here like a failed call.
+        try:
+            backup = self.cloud.backup_db(m.sandbox_id, m.endpoints["daemon"], self.machine_secret(m.id))
+        except Exception as e:
+            backup = "failed"
+            # The message may hold a connect URL, so only the type is logged.
+            print(f"checkpoint {op_id}: the backup call raised {type(e).__name__}", flush=True)
+        if backup == "busy":
+            # A sleep is under way. Ending now clears the mark, so the sleep can finish.
+            self._fail_checkpoint(op_id, "the daemon is busy with a sleep")
+            return
+        if backup == "too_old":
+            self._fail_checkpoint(op_id, "the daemon is too old to back up its database (#59)")
+            return
+        # The daemon refuses drains from the backup until the controller releases it, so the image
+        # holds the backup and the sandbox doesn't end mid-snapshot. A failed call may have taken the hold too.
+        try:
+            if backup != "backed_up":
+                self._fail_checkpoint(op_id, "the daemon wrote no database backup")
+                return
+            self._snapshot_checkpoint(op_id, m)
+        finally:
+            try:
+                self.cloud.backup_done(m.sandbox_id, m.endpoints["daemon"], self.machine_secret(m.id))
+            except Exception as e:
+                # The daemon drops the hold by itself after 10 minutes.
+                print(f"checkpoint {op_id}: releasing the daemon's hold raised {type(e).__name__}", flush=True)
+
+    def _snapshot_checkpoint(self, op_id: str, m: Machine) -> None:
+        """Saves the disk, records the image and ends the checkpoint."""
         try:
             image = Image(self.cloud.snapshot(m.sandbox_id), "checkpoint", self.clock_ms())
         except Exception as e:
