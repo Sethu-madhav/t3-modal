@@ -50,6 +50,7 @@ export type ControllerMachine = {
   memoryFallbacks: number;
   startedAt?: number;
   pendingSize?: Size | null;
+  lastSleepOpId?: string | null;
   t3Version?: string;
 };
 
@@ -63,6 +64,8 @@ export type ControllerOp = {
   startedAt?: number;
   endedAt?: number;
   mode?: "disk" | "memory";
+  wakeOpId?: string | null;
+  wakeSkipped?: string;
 };
 
 /** Response from POST /machines (§6.3). The only controller response that carries machineSecret. */

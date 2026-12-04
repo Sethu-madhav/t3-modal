@@ -8,7 +8,7 @@ import traceback
 from collections.abc import Callable, MutableMapping
 from typing import Any, Protocol
 
-from .machines import WOULD_BOOT, BudgetExceeded, Busy, Endpoint, IllegalTransition, Image, LastSleep, Machine, NotDue, StaleSandbox, TooSoon, can_restore, can_sleep_in_memory, check_connectable, check_idle, checkpoint_failed, checkpointed, checkpointing, disk_saved, due_wake_undone, end_failed, ending, heartbeat, memory_sleep_failed, memory_slept, new_machine, reconnected, restore_failed, sleep_failed, slept, start_failed, started, stopping, terminated, wake_after_undone, waking, without_dead_marks, work_is_due
+from .machines import WOULD_BOOT, BudgetExceeded, Busy, Endpoint, IllegalTransition, Image, LastSleep, Machine, NotDue, StaleSandbox, TooSoon, can_restore, can_sleep_in_memory, check_connectable, check_idle, checkpoint_failed, checkpointed, checkpointing, disk_saved, due_wake_undone, end_failed, ending, heartbeat, memory_sleep_failed, memory_slept, new_machine, reconnected, resized, restore_failed, sleep_failed, slept, start_failed, started, stopping, terminated, wake_after_undone, waking, without_dead_marks, work_is_due
 from .signing import machine_secret
 from .sizes import Resources, resources
 from .store import StateStore, is_machine_id
@@ -882,7 +882,8 @@ class Controller:
             return
         sandbox_id = None
         try:
-            res = resources(m.size)
+            target_size = m.pending_size or m.size
+            res = resources(target_size)
             listed = self.cloud.credentials()
             credentials = sorted(listed)
             # Newest first. A wake never falls back to the base image, which would hide that the
@@ -943,6 +944,7 @@ class Controller:
                     restored=restored is not None,
                     credentials=listed,
                     op_id=op_id,
+                    size=target_size,
                 )
 
             # The machine is read again here, because creating the sandbox takes many seconds and a
@@ -1235,6 +1237,13 @@ class Controller:
             return reconnected(without_dead_marks(current, now_ms=now_ms), sandbox_id=sandbox_id, endpoints=endpoints)
 
         return self.store.update(machine_id, reconnect)
+
+    def resize(self, machine_id: str, *, size: str) -> Machine | None:
+        """Sets pending_size for the next wake, or clears it when size matches the current size (§9.5).
+        Raises UnknownSize before reading or writing state. None if the machine doesn't exist."""
+        resources(size)
+        now_ms = self.clock_ms()
+        return self.store.update(machine_id, lambda m: resized(without_dead_marks(m, now_ms=now_ms), size=size))
 
     def heartbeat(self, machine_id: str, *, sandbox_id: str, next_due_at: int | None, keep_awake_until: int) -> bool:
         """Records a daemon's heartbeat. False if the machine doesn't exist. Raises StaleSandbox."""

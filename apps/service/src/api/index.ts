@@ -14,6 +14,7 @@ import {
   ValidationError,
   redactSecrets,
 } from "../cloud/index.ts";
+import { DaemonError, DaemonLockedOutError } from "../daemon/index.ts";
 import {
   AgentWorkingError,
   MachineNotFoundError,
@@ -118,6 +119,24 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
           }
           const woken = await opts.runtime.wake(nameOrId, { force: body.force });
           return jsonResponse(200, woken);
+        }
+
+        const sleepMatch = /^\/machines\/([^/]+)\/sleep$/.exec(pathname);
+        if (method === "POST" && sleepMatch !== null) {
+          const nameOrId = decodeSegment(sleepMatch[1]!);
+          const slept = await opts.runtime.sleep(nameOrId);
+          return jsonResponse(200, slept);
+        }
+
+        const resizeMatch = /^\/machines\/([^/]+)\/resize$/.exec(pathname);
+        if (method === "POST" && resizeMatch !== null) {
+          const nameOrId = decodeSegment(resizeMatch[1]!);
+          const body = await readJsonObject(req, true);
+          if (typeof body.size !== "string") {
+            throw new BadRequestError("size must be a string");
+          }
+          const resized = await opts.runtime.resize(nameOrId, body.size);
+          return jsonResponse(200, resized);
         }
 
         const machineMatch = /^\/machines\/([^/]+)$/.exec(pathname);
@@ -262,6 +281,16 @@ function errorResponse(err: unknown, apiToken: string): Response {
     });
   }
   if (err instanceof BadGatewayError) {
+    return jsonResponse(502, { error: err.code, message: redactSecrets(err.message, [apiToken]) });
+  }
+  if (err instanceof DaemonLockedOutError) {
+    return jsonResponse(
+      429,
+      { error: err.code, message: redactSecrets(err.message, [apiToken]) },
+      { "Retry-After": String(err.retryAfterSecs) },
+    );
+  }
+  if (err instanceof DaemonError) {
     return jsonResponse(502, { error: err.code, message: redactSecrets(err.message, [apiToken]) });
   }
   if (err instanceof StateLockedError) {

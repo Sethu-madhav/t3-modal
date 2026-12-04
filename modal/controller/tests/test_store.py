@@ -246,3 +246,32 @@ def test_deleting_an_unknown_machine_or_a_path_that_is_not_one_removes_nothing(t
 
     assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()) == ["budget.json", "machines/m_1.json"]
     assert volume.events.count("commit") == 1
+
+
+def test_a_transient_empty_volume_read_reloads_and_succeeds(tmp_path):
+    volume = FakeVolume(tmp_path)
+    store = StateStore(tmp_path, volume)
+    expected = a_machine()
+    store.put(expected)
+    path = tmp_path / "machines" / "m_1.json"
+    saved_text = path.read_text()
+
+    reloads = 0
+    orig_reload = volume.reload
+
+    def flaky_reload():
+        nonlocal reloads
+        orig_reload()
+        reloads += 1
+        # Simulate a Modal Volume v2 transient empty read on the first reload, then the committed file on the second.
+        path.write_text("" if reloads == 1 else saved_text)
+
+    volume.reload = flaky_reload
+    assert store.get("m_1") == expected
+    assert reloads == 2
+
+    # Permanently corrupt JSON still raises JSONDecodeError after retries.
+    volume.reload = orig_reload
+    path.write_text("{corrupt")
+    with pytest.raises(json.JSONDecodeError):
+        store.get("m_1")

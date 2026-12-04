@@ -335,6 +335,7 @@ One file per machine, `/state/machines/<machineId>.json`:
   "sandboxId": null, "startedAt": 0, "stoppedAt": 0,
   "endpoints": {"t3": {"url": "https://…", "token": "…"}, "daemon": {"url": "https://…", "token": "…"}}, // connect URLs and tokens, made at each wake (ADR 0003)
   "lastSleep": {"sequence": 4812, "acked": true},
+  "lastSleepOpId": null,           // operation id of the last committed sleep, cleared on terminate
   "nextDueAt": null,               // ms since epoch: next automation, held webhook or limit reset
   "lastHeartbeatAt": 0, "keepAwakeUntil": 0, // ms since epoch, from the daemon's last heartbeat
   "credentialMode": {"github": "all", "claude": "all"},
@@ -379,10 +380,10 @@ Authentication:
 | `POST /machines/{id}/checkpoint` | laptop, timer | Disk snapshot without ending the sandbox (§9.7). Answers 202 `{opId}`. A machine that isn't running gets 409 `not_running` |
 | `POST /machines/{id}/sleep` `{sandboxId, sequence, acked, mode, wakeAfter}` | daemon | Snapshots and ends the sandbox (§9.3). `mode` is `"disk"` or `"memory"`, and any other gets 400 `invalid_mode`. A non-positive or non-integer `sequence` gets 400 `invalid_sequence`. Records `lastSleep` with `sequence` and `acked`, or clears it when `sequence` is omitted. Retrying with the same `sandboxId` and `sequence` while that sleep operation still runs joins it and answers 202 with its `opId`. When `wakeAfter` is true and the sandbox ended, starts a wake through `begin_wake` subject to the monthly budget and the 10-minute per-machine limit, recording `wakeOpId` or `wakeSkipped` on the sleep operation. The operation's result names the sleep that happened in `mode`, since a memory sleep can turn into a disk sleep (§4.4). Answers 202 `{opId}`. A `sandboxId` that isn't the machine's current one gets 409 `stale_sandbox` |
 | `POST /machines/{id}/heartbeat` `{sandboxId, nextDueAt, keepAwakeUntil}` | daemon, every 60 s | Liveness for cleanup and schedule data for the timer |
-| `GET /machines` | laptop | Every machine's power state, sandbox id, connect URLs and tokens, `stoppedAt`, `lastSleep`, `pendingSize`, image count and `memoryFallbacks` |
+| `GET /machines` | laptop | Every machine's power state, sandbox id, connect URLs and tokens, `stoppedAt`, `lastSleep`, `lastSleepOpId`, `pendingSize`, image count and `memoryFallbacks` |
 | `GET /machines/{id}` | laptop | The same for one machine |
 | `POST /machines/{id}/endpoints` | laptop | Makes fresh connect tokens for the running sandbox, stores them and answers 200 with the machine. The old tokens keep working. The laptop calls it after a 401 from Modal. A stopped machine gets 409 `not_running`. A `starting` or `stopping` machine gets 409 `busy`, and so does one that moved to another sandbox while the tokens were made. If Modal won't make a token for the sandbox the machine still runs in, answers 502 `connect_failed` and keeps the old tokens |
-| `POST /machines/{id}/resize` `{size}` | laptop | Sets `pendingSize` |
+| `POST /machines/{id}/resize` `{size}` | laptop | Sets `pendingSize` and answers 200 with the machine. Clears `pendingSize` when `size` matches the current size, except while starting with an earlier `pendingSize` in flight. An unknown size gets 400 `unknown_size` and an unknown machine gets 404 `not_found`. On wake, a fresh boot uses `pendingSize` when set, updates `size` and clears `pendingSize` if unchanged since boot began |
 | `POST /machines/{id}/terminate` | laptop | Ends the sandbox without a snapshot, for "delete anyway" or a stuck sandbox. Keeps the images. Marks the machine `stopping`, ends the sandbox, then marks it `stopped`. Answers 200 when done, and 200 with nothing changed for a stopped machine. If the sandbox won't end, returns the machine to `running` and answers 502 `terminate_failed` |
 | `DELETE /machines/{id}` | laptop | Marks the machine `stopping`, ends the sandbox, and deletes its images, failed images and state. Modal SDK 1.6.4 can't delete a memory snapshot, so it expires 7 days after its chain began (§4.4). Answers 200 when done. The machine stays `stopping` until its state is deleted, so a wake meanwhile gets 409 `busy`. It deletes the state before the images. If the sandbox won't end, returns the machine to `running`. If the state won't go, marks the machine `stopped`. If the sandbox won't end or the state won't go, answers 502 `delete_failed` and deletes no image. If another operation took the machine after its `stopping` mark expired, answers 409 `busy` and keeps the state. An image that fails to delete is logged and skipped, so an image that is already gone can't block a delete |
 | `POST /machines/{id}/import` `{images}` | laptop | Rebuilds a lost state file from the laptop's copy of the image records |
@@ -704,7 +705,7 @@ Rules carried over from t3boat:
 - Any use during `standby` or `draining` cancels the sleep.
 - Use during `quiescing` restarts T3 and cancels the sleep.
 - Use during `stopping` is too late. The proxy waits for `stopped`, then wakes the machine.
-- `t3modal sleep` calls the daemon's `POST /drain`.
+- `t3modal sleep` calls the daemon's `POST /drain` and waits until the controller reports `stopped`. It returns 200 idempotently on an already stopped machine, joins an in-progress sleep when already `stopping` or `quiescing`, and returns 409 if the machine is busy or new activity cancels the drain.
 
 ### 9.4 Detecting a sleeping machine in the proxy
 
@@ -720,10 +721,11 @@ URLs change at every wake, including a memory restore.
 
 ### 9.5 Resize
 
-Modal fixes a sandbox's size at create:
+Modal fixes a sandbox's size at create. `t3modal resize` calls `POST /machines/{id}/resize` on the controller to set `pendingSize`:
 - A sleeping machine gets the new size at its next wake.
-- An idle machine sleeps with `wakeAfter: true` and wakes at the new size, which takes about a minute.
-- A working machine gets the new size after its next sleep.
+- An idle running or standby machine drains with `wakeAfter: true` and wakes at the new size, which takes about a minute. The laptop service checks `lastSleepOpId` on `GET /ops/{opId}` to tell an in-flight sandbox termination apart from a skipped `wakeAfter`. If the 10-minute rate limit or monthly budget skips the wake, `t3modal resize` exits 0 with the stopped machine view, `Pending size` set and a notice telling the user to run `t3modal wake`.
+- A working machine gets 409 `busy` from `POST /drain`, keeps running with `pendingSize` queued and applies the new size after its next sleep.
+- Resizing to the current size clears `pendingSize` without sleeping the machine.
 
 A pending resize forces a disk sleep, because a memory restore must use the same size.
 

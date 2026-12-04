@@ -149,3 +149,66 @@ def test_last_sleep_and_wake_after_log_round_trip_and_default_cleanly_for_older_
     del doc["wakeAfterLog"]
     loaded = Machine.from_json(doc)
     assert (loaded.last_sleep, loaded.wake_after_log) == (None, [])
+
+
+def test_resized_sets_and_clears_pending_size_and_keeps_starting_revert():
+    from t3modal_controller.machines import resized
+
+    stopped = Machine(id="m_1", name="dev", size="default", t3_version="0.1.10", power="stopped")
+    queued = resized(stopped, size="large")
+    assert queued.pending_size == "large"
+
+    cleared = resized(queued, size="default")
+    assert cleared.pending_size is None
+
+    starting_with_pending = Machine(
+        id="m_1", name="dev", size="default", t3_version="0.1.10", power="starting", pending_size="large", start_op_id="op_1"
+    )
+    reverted = resized(starting_with_pending, size="default")
+    assert reverted.pending_size == "default"
+
+    starting_plain = Machine(id="m_1", name="dev", size="default", t3_version="0.1.10", power="starting", start_op_id="op_1")
+    assert resized(starting_plain, size="default").pending_size is None
+
+
+def test_started_applies_booted_size_and_preserves_a_newer_pending_size():
+    starting = Machine(
+        id="m_1", name="dev", size="default", t3_version="0.1.10", power="starting", pending_size="large", start_op_id="op_1"
+    )
+    applied = started(
+        starting, sandbox_id="sb-1", endpoints=ENDPOINTS, resources=resources("large"), now_ms=5_000, op_id="op_1", size="large"
+    )
+    assert (applied.size, applied.pending_size) == ("large", None)
+    assert applied.runs[-1]["cpuLimit"] == 8
+    assert applied.runs[-1]["memLimitGiB"] == 16
+
+    raced = started(
+        starting, sandbox_id="sb-2", endpoints=ENDPOINTS, resources=resources("default"), now_ms=6_000, op_id="op_1", size="default"
+    )
+    assert (raced.size, raced.pending_size) == ("default", "large")
+
+
+def test_last_sleep_op_id_is_recorded_on_sleep_cleared_on_terminate_and_defaults_for_older_files():
+    from t3modal_controller.machines import memory_sleep_failed, memory_slept, slept, stopping, terminated
+
+    running = a_running_machine()
+    m_stopping = stopping(running, sandbox_id="sb-1", now_ms=6_000, op_id="op_sleep_1", sequence=1)
+    m_slept = slept(m_stopping, image=Image(id="im-1", kind="sleep", taken_at=7_000), now_ms=7_000)
+    assert m_slept.last_sleep_op_id == "op_sleep_1"
+
+    doc = m_slept.to_json()
+    assert doc["lastSleepOpId"] == "op_sleep_1"
+    assert Machine.from_json(doc) == m_slept
+    del doc["lastSleepOpId"]
+    assert Machine.from_json(doc).last_sleep_op_id is None
+
+    m_mem_slept = memory_slept(m_stopping, snapshot_id="sn-1", now_ms=7_000)
+    assert m_mem_slept.last_sleep_op_id == "op_sleep_1"
+
+    m_mem_failed = memory_sleep_failed(m_stopping, now_ms=7_000)
+    assert m_mem_failed.last_sleep_op_id == "op_sleep_1"
+
+    m_with_prev = Machine(
+        id="m_1", name="dev", size="default", t3_version="0.1.10", power="stopping", last_sleep_op_id="op_sleep_1"
+    )
+    assert terminated(m_with_prev, now_ms=8_000).last_sleep_op_id is None

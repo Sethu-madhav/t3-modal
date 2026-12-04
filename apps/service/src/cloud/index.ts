@@ -39,6 +39,7 @@ export type Cloud = {
   wake(machineId: string, opts?: { force?: boolean }): Promise<WakeMachineResponse>;
   checkpoint(machineId: string): Promise<{ opId: string }>;
   endpoints(machineId: string): Promise<ControllerMachine>;
+  resize(machineId: string, size: Size): Promise<ControllerMachine>;
   terminate(machineId: string): Promise<ControllerMachine>;
   delete(machineId: string): Promise<void>;
   status(machineId: string): Promise<ControllerMachine>;
@@ -233,6 +234,15 @@ export class ControllerCloud implements Cloud {
     const { body } = await this.requestJson<ControllerMachine>(
       "POST",
       `/machines/${encodeURIComponent(machineId)}/endpoints`,
+    );
+    return body;
+  }
+
+  async resize(machineId: string, size: Size): Promise<ControllerMachine> {
+    const { body } = await this.requestJson<ControllerMachine>(
+      "POST",
+      `/machines/${encodeURIComponent(machineId)}/resize`,
+      { size },
     );
     return body;
   }

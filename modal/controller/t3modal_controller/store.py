@@ -11,6 +11,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 import threading
@@ -177,11 +178,19 @@ class StateStore:
     def _read(self, machine_id: str) -> Machine | None:
         if not _MACHINE_ID.fullmatch(machine_id):
             return None
-        self._volume.reload()
         path = self._dir / f"{machine_id}.json"
-        if not path.exists():
-            return None
-        return Machine.from_json(json.loads(path.read_text()))
+        for attempt in range(3):
+            self._volume.reload()
+            if not path.exists():
+                return None
+            try:
+                return Machine.from_json(json.loads(path.read_text()))
+            except json.JSONDecodeError:
+                if attempt == 2:
+                    raise
+                # Modal Volume v2 can transiently return an empty file right after a cross-container commit.
+                time.sleep(0.05)
+        return None
 
     def _write(self, machine: Machine) -> None:
         if not _MACHINE_ID.fullmatch(machine.id):

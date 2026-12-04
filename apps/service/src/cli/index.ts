@@ -10,7 +10,7 @@ import {
   defaultPlistPath,
   type LaunchctlRunner,
 } from "../launchd/index.ts";
-import type { MachineView } from "../machines/index.ts";
+import type { MachineView, ResizeView } from "../machines/index.ts";
 import { resolveCliApiPort, resolveStateDir, runServiceUntilSignal } from "../service.ts";
 import { readApiToken } from "../state/index.ts";
 
@@ -36,6 +36,8 @@ Commands:
   t3modal list
   t3modal status [name]
   t3modal wake <name> [--force]
+  t3modal sleep <name>
+  t3modal resize <name> <size>
   t3modal delete <name> [--anyway]
   t3modal service [install|uninstall]
 `;
@@ -123,6 +125,28 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
       return 0;
     }
 
+    if (parsedCommand.kind === "sleep") {
+      const slept = await client.request<MachineView>(
+        "POST",
+        `/machines/${encodeURIComponent(parsedCommand.name)}/sleep`,
+      );
+      io.stdout(formatMachineDetail(slept, clock()));
+      return 0;
+    }
+
+    if (parsedCommand.kind === "resize") {
+      const resized = await client.request<ResizeView>(
+        "POST",
+        `/machines/${encodeURIComponent(parsedCommand.name)}/resize`,
+        { size: parsedCommand.size },
+      );
+      io.stdout(formatMachineDetail(resized, clock()));
+      if (resized.wakeSkipped !== undefined) {
+        io.stdout(formatWakeSkippedNotice(resized.name, resized.wakeSkipped));
+      }
+      return 0;
+    }
+
     const query = parsedCommand.anyway ? "?anyway=true" : "";
     await client.request<{ deleted: boolean }>(
       "DELETE",
@@ -141,6 +165,8 @@ type ParsedApiCommand =
   | { kind: "list" }
   | { kind: "status"; target?: string }
   | { kind: "wake"; name: string; force: boolean }
+  | { kind: "sleep"; name: string }
+  | { kind: "resize"; name: string; size: string }
   | { kind: "delete"; name: string; anyway: boolean };
 
 function parseApiCommand(command: string, args: readonly string[]): ParsedApiCommand {
@@ -165,6 +191,12 @@ function parseApiCommand(command: string, args: readonly string[]): ParsedApiCom
   }
   if (command === "wake") {
     return { kind: "wake", ...parseWakeArgs(args) };
+  }
+  if (command === "sleep") {
+    return { kind: "sleep", ...parseSleepArgs(args) };
+  }
+  if (command === "resize") {
+    return { kind: "resize", ...parseResizeArgs(args) };
   }
   if (command === "delete") {
     return { kind: "delete", ...parseDeleteArgs(args) };
@@ -285,6 +317,45 @@ function parseWakeArgs(args: readonly string[]): { name: string; force: boolean 
   return { name, force };
 }
 
+function parseSleepArgs(args: readonly string[]): { name: string } {
+  let name: string | null = null;
+
+  for (const arg of args) {
+    if (arg.startsWith("-")) {
+      throw new CliUsageError(`Unknown option "${arg}" for sleep`);
+    } else if (name === null) {
+      name = arg;
+    } else {
+      throw new CliUsageError(`Unexpected argument "${arg}" for sleep`);
+    }
+  }
+  if (name === null) {
+    throw new CliUsageError("sleep requires a machine name: t3modal sleep <name>");
+  }
+  return { name };
+}
+
+function parseResizeArgs(args: readonly string[]): { name: string; size: string } {
+  let name: string | null = null;
+  let size: string | null = null;
+
+  for (const arg of args) {
+    if (arg.startsWith("-")) {
+      throw new CliUsageError(`Unknown option "${arg}" for resize`);
+    } else if (name === null) {
+      name = arg;
+    } else if (size === null) {
+      size = arg;
+    } else {
+      throw new CliUsageError(`Unexpected argument "${arg}" for resize`);
+    }
+  }
+  if (name === null || size === null) {
+    throw new CliUsageError("resize requires a machine name and size: t3modal resize <name> <size>");
+  }
+  return { name, size };
+}
+
 function parseDeleteArgs(args: readonly string[]): { name: string; anyway: boolean } {
   let name: string | null = null;
   let anyway = false;
@@ -365,7 +436,8 @@ function formatMachineList(machines: readonly MachineView[], nowMs: number): str
     return "No machines.\n";
   }
   const lines = machines.map((m) => {
-    const parts = [m.name, displayPower(m.power), m.size, m.localUrl];
+    const sizeText = m.pendingSize !== null ? `${m.size} -> ${m.pendingSize}` : m.size;
+    const parts = [m.name, displayPower(m.power), sizeText, m.localUrl];
     if (m.t3Url !== null) {
       parts.push(m.t3Url);
     }
@@ -384,8 +456,12 @@ function formatMachineDetail(machine: MachineView, nowMs: number): string {
     `ID: ${machine.id}`,
     `Power: ${displayPower(machine.power)}`,
     `Size: ${machine.size}`,
-    `Local URL: ${machine.localUrl}`,
   ];
+  if (machine.pendingSize !== null) {
+    const when = machine.power === "stopped" ? "next wake" : "after next sleep";
+    lines.push(`Pending size: ${machine.pendingSize} (${when})`);
+  }
+  lines.push(`Local URL: ${machine.localUrl}`);
   if (machine.t3Url !== null) {
     lines.push(`T3 URL: ${machine.t3Url}`);
   }
@@ -401,6 +477,16 @@ function formatMachineDetail(machine: MachineView, nowMs: number): string {
     lines.push(`Error: ${machine.error}`);
   }
   return `${lines.join("\n")}\n`;
+}
+
+function formatWakeSkippedNotice(name: string, reason: string): string {
+  if (reason === "too_soon") {
+    return `Wake skipped because this machine woke less than 10 minutes ago. Run "t3modal wake ${name}" when ready.\n`;
+  }
+  if (reason === "budget_exceeded") {
+    return `Wake skipped because the monthly budget was reached. Run "t3modal wake ${name} --force" to override.\n`;
+  }
+  return `Wake skipped (${reason}). Run "t3modal wake ${name}" when ready.\n`;
 }
 
 function formatCliError(err: unknown): string {
