@@ -4,6 +4,7 @@ import { connect, type AddressInfo } from "node:net";
 import { after, test } from "node:test";
 import { createServer, type Server } from "node:http";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { DB_BACKUP_MARKER_NAME, DB_BACKUP_NAME } from "./backup.ts";
 import { createProvisioner } from "./provision.ts";
 import { loadRestored, saveRestored } from "./restored.ts";
@@ -1153,4 +1154,92 @@ test("POST /provision daemon upgrade keeps maintenance held until exit so POST /
   const drained = await post("/drain");
   assert.equal(drained.status, 409);
   assert.deepEqual(await drained.json(), { error: "busy" });
+});
+
+test("POST /backup copies T3's database and writes the marker while T3 keeps running, for a checkpoint", async () => {
+  const { post, idle, sleepStateDir } = await daemon();
+  idle.db.event("thread.message-sent");
+  idle.db.event("thread.message-sent");
+
+  const r = await post("/backup");
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { backup: "backed_up" });
+  assert.equal(readFileSync(join(sleepStateDir, DB_BACKUP_MARKER_NAME), "utf8"), `${DB_BACKUP_NAME}\n`);
+  const copy = new DatabaseSync(join(sleepStateDir, DB_BACKUP_NAME), { readOnly: true });
+  const rows = (copy.prepare("SELECT COUNT(*) AS n FROM orchestration_events").get() as { n: number }).n;
+  copy.close();
+  assert.equal(rows, 2);
+});
+
+test("POST /backup returns 409 busy and writes nothing while a sleep drains or quiesces, and leaves the drain running", async () => {
+  const { post, call, sleepStateDir } = await daemon({ sleepOverrides: { timers: { drainTimeoutMs: 60_000 } } });
+  assert.equal((await post("/drain")).status, 200);
+  const draining = await post("/backup");
+  assert.equal(draining.status, 409);
+  assert.deepEqual(await draining.json(), { error: "busy" });
+  assert.equal(existsSync(join(sleepStateDir, DB_BACKUP_MARKER_NAME)), false);
+  assert.equal(((await (await call("/status", SECRET)).json()) as { phase: string }).phase, "draining");
+
+  let releaseSync!: () => void;
+  const syncGate = new Promise<void>((resolve) => (releaseSync = resolve));
+  let enteredQuiesce!: () => void;
+  const inQuiesce = new Promise<void>((resolve) => (enteredQuiesce = resolve));
+  const d = await daemon({
+    sleepOverrides: {
+      memorySleep: false,
+      timers: { drainTimeoutMs: 60_000 },
+      sync: async () => {
+        enteredQuiesce();
+        await syncGate;
+      },
+    },
+  });
+  assert.equal((await d.post("/drain")).status, 200);
+  assert.equal((await d.post("/sleep-ack", JSON.stringify({ sequence: 1 }))).status, 200);
+  await inQuiesce;
+  const quiescing = await d.post("/backup");
+  assert.equal(quiescing.status, 409);
+  assert.deepEqual(await quiescing.json(), { error: "busy" });
+  assert.equal(existsSync(join(d.sleepStateDir, DB_BACKUP_MARKER_NAME)), false);
+  releaseSync();
+});
+
+test("POST /drain or a second POST /backup during a checkpoint backup returns 409 busy, and both go ahead after it", async () => {
+  let finishBackup!: () => void;
+  const gate = new Promise<void>((resolve) => (finishBackup = resolve));
+  let started!: () => void;
+  const inBackup = new Promise<void>((resolve) => (started = resolve));
+  const { post } = await daemon({
+    sleepOverrides: {
+      timers: { drainTimeoutMs: 60_000 },
+      backupDb: async () => {
+        started();
+        await gate;
+        return "backed_up";
+      },
+    },
+  });
+  const backup = post("/backup");
+  await inBackup;
+  const during = await post("/drain");
+  assert.equal(during.status, 409);
+  assert.deepEqual(await during.json(), { error: "busy" });
+  const second = await post("/backup");
+  assert.equal(second.status, 409);
+  finishBackup();
+  assert.equal((await backup).status, 200);
+  assert.equal((await post("/backup")).status, 200);
+  assert.equal((await post("/drain")).status, 200);
+});
+
+test("POST /backup that fails answers 500 backup_failed and leaves no marker from an earlier backup", async () => {
+  const dbDir = tempDir();
+  const { post, sleepStateDir } = await daemon({ sleepOverrides: { dbPath: dbDir } });
+  writeFileSync(join(sleepStateDir, DB_BACKUP_MARKER_NAME), `${DB_BACKUP_NAME}\n`);
+  writeFileSync(join(sleepStateDir, DB_BACKUP_NAME), "older copy");
+
+  const r = await post("/backup");
+  assert.equal(r.status, 500);
+  assert.equal((await r.json()).error, "backup_failed");
+  assert.equal(existsSync(join(sleepStateDir, DB_BACKUP_MARKER_NAME)), false);
 });

@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { backupDatabase, clearDatabaseBackup } from "./backup.ts";
+import { backupDatabase, clearDatabaseBackup, type BackupResult } from "./backup.ts";
 import type { IdleStatus } from "./idle.ts";
 import { sign } from "./signing.ts";
 
@@ -61,7 +61,7 @@ export type SleepOptions = {
   releaseAndStart: () => Promise<number>;
   sync?: () => Promise<void>;
   walCheckpoint?: (dbPath: string) => void;
-  backupDb?: () => Promise<void>;
+  backupDb?: () => Promise<BackupResult | void>;
   clearBackup?: () => void;
   memorySleep?: boolean;
   timers?: Partial<SleepTimers>;
@@ -115,9 +115,7 @@ export function createSleeper(opts: SleepOptions) {
   const stateDir = opts.stateDir ?? dirname(opts.sequencePath);
   const syncDisk = opts.sync ?? defaultSync;
   const checkpointWal = opts.walCheckpoint ?? ((path: string) => defaultWalCheckpoint(path, opts.log));
-  const backupDb = opts.backupDb ?? (async () => {
-    await backupDatabase({ dbPath: opts.dbPath, stateDir });
-  });
+  const backupDb = opts.backupDb ?? (() => backupDatabase({ dbPath: opts.dbPath, stateDir }));
   const clearBackup = opts.clearBackup ?? (() => clearDatabaseBackup(stateDir));
   const opPollMs = opts.opPollMs ?? DEFAULT_OP_POLL_MS;
   const opTimeoutMs = opts.opTimeoutMs ?? DEFAULT_OP_TIMEOUT_MS;
@@ -132,6 +130,7 @@ export function createSleeper(opts: SleepOptions) {
   let drainActivitySeq = 0;
   let lastSequence = 0;
   let maintenanceDepth = 0;
+  let backingUp = false;
   let runId = 0;
   let quiesceCancelled = false;
   let cancelController: AbortController | null = null;
@@ -568,6 +567,27 @@ export function createSleeper(opts: SleepOptions) {
     };
   }
 
+  /**
+   * Writes the database backup and marker for a checkpoint, which saves the disk while T3 keeps
+   * running (§9.7). A sleep in progress writes or clears the same files, so the backup waits for
+   * no sleep and refuses with busy instead. While it runs, no drain and no second backup can start,
+   * since both write the same files.
+   */
+  async function checkpointBackup(): Promise<BackupResult | "busy"> {
+    syncCancellation();
+    // beginMaintenance refuses quiescing and stopping, but cancels a drain, which a checkpoint must not do.
+    if (backingUp || phase === "draining") return "busy";
+    const release = beginMaintenance();
+    if (release === null) return "busy";
+    backingUp = true;
+    try {
+      return (await backupDb()) ?? "backed_up";
+    } finally {
+      backingUp = false;
+      release();
+    }
+  }
+
   function restored(newSandboxId: string): void {
     sandboxId = newSandboxId;
     safeClearBackup();
@@ -597,5 +617,5 @@ export function createSleeper(opts: SleepOptions) {
     wake?.();
   }
 
-  return { tick, drain, sleepAck, notifyUse, beginMaintenance, restored, status, close };
+  return { tick, drain, sleepAck, notifyUse, beginMaintenance, checkpointBackup, restored, status, close };
 }
