@@ -158,6 +158,7 @@ function makeFakeDeps(dir: string) {
     async budget(): Promise<BudgetReport> {
       return { monthlyUsd: 20, spentUsd: 0, blockedAt: null };
     },
+    async putCredential() {},
   };
 
   const daemon: DaemonClient = {

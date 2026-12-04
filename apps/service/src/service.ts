@@ -5,6 +5,7 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { Accounts } from "./accounts/index.ts";
 import { startLocalApi, type LocalApiServer } from "./api/index.ts";
 import { ControllerCloud, type Cloud } from "./cloud/index.ts";
 import { HttpDaemonClient, type DaemonClient } from "./daemon/index.ts";
@@ -93,7 +94,8 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
     log,
   });
 
-  const server: LocalApiServer = startLocalApi({ runtime, apiToken, port: config.apiPort });
+  const accounts = new Accounts({ cloud, log });
+  const server: LocalApiServer = startLocalApi({ runtime, accounts, apiToken, port: config.apiPort });
   const portFile = join(stateDir, "api-port");
   writeAtomic(portFile, `${server.port}\n`, 0o600);
 

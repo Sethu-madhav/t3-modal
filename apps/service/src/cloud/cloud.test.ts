@@ -619,4 +619,59 @@ describe("ControllerCloud", () => {
     await expect(cloud.resize("m_missing", "large")).rejects.toThrow(NotFoundError);
     await expect(cloud.resize("m_locked", "large")).rejects.toThrow(StateLockedError);
   });
+
+  test("putCredential sends PUT /credentials/{kind} with the values in a values object", async () => {
+    const seen: Array<{ method: string; path: string; body: unknown }> = [];
+    const baseUrl = startFakeController(async (req, url) => {
+      seen.push({ method: req.method, path: url.pathname, body: await req.json() });
+      return Response.json({});
+    });
+    const cloud = new ControllerCloud({ baseUrl, adminToken: "admin-tok" });
+
+    await cloud.putCredential("claude", { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-wire-test" });
+
+    expect(seen).toEqual([
+      { method: "PUT", path: "/credentials/claude", body: { values: { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-wire-test" } } },
+    ]);
+  });
+
+  test("putCredential removes the values from a refusal and from a transport failure", async () => {
+    const token = "sk-ant-oat01-must-not-leak";
+    const baseUrl = startFakeController(() =>
+      Response.json({ error: "invalid_credential", message: `CLAUDE_CODE_OAUTH_TOKEN ${token} is bad` }, { status: 400 }),
+    );
+    const cloud = new ControllerCloud({ baseUrl, adminToken: "admin-tok" });
+    const refused = await cloud.putCredential("claude", { CLAUDE_CODE_OAUTH_TOKEN: token }).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(ValidationError);
+    expect((refused as Error).message).toContain("CLAUDE_CODE_OAUTH_TOKEN");
+    expect((refused as Error).message).not.toContain(token);
+
+    const failing = new ControllerCloud({
+      baseUrl: "http://127.0.0.1:1",
+      adminToken: "admin-tok",
+      fetch: (async () => {
+        throw new Error(`socket closed while sending ${token}`);
+      }) as unknown as typeof globalThis.fetch,
+    });
+    const transport = await failing.putCredential("claude", { CLAUDE_CODE_OAUTH_TOKEN: token }).catch((e: unknown) => e);
+    expect(transport).toBeInstanceOf(ControllerTransportError);
+    expect((transport as Error).message).not.toContain(token);
+
+    const brokenBody = new ControllerCloud({
+      baseUrl: "http://127.0.0.1:1",
+      adminToken: "admin-tok",
+      fetch: (async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new Error(`stream reset after echoing ${token}`));
+            },
+          }),
+        )) as unknown as typeof globalThis.fetch,
+    });
+    const reading = await brokenBody.putCredential("claude", { CLAUDE_CODE_OAUTH_TOKEN: token }).catch((e: unknown) => e);
+    expect(reading).toBeInstanceOf(ControllerTransportError);
+    expect((reading as Error).message).toContain("reading controller response failed");
+    expect((reading as Error).message).not.toContain(token);
+  });
 });

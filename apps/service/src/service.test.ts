@@ -61,6 +61,44 @@ describe("service startup, shutdown and single compiled binary", () => {
     expect(existsSync(join(dir, "api-port"))).toBe(false);
   });
 
+  test("the started service stores a Claude Code token with the controller's PUT /credentials/claude", async () => {
+    const seen: Array<{ method: string; path: string; body: unknown }> = [];
+    fakeController = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path.startsWith("/credentials/")) {
+          seen.push({ method: req.method, path, body: await req.json() });
+          return Response.json({});
+        }
+        return Response.json({ machines: [] });
+      },
+    });
+    await new BunKeychain(keychainService).set(secretKeys.adminToken(), "svc-admin-tok");
+    running = await startService({
+      env: {
+        T3MODAL_STATE_DIR: dir,
+        T3MODAL_CONTROLLER_URL: `http://127.0.0.1:${fakeController.port}`,
+        T3MODAL_API_PORT: "0",
+        T3MODAL_KEYCHAIN_SERVICE: keychainService,
+      },
+      log: () => {},
+    });
+    const apiToken = readFileSync(join(dir, "api-token"), "utf8").trim();
+
+    const res = await fetch(`http://127.0.0.1:${running.port}/accounts/claude`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ token: "sk-ant-oat01-service-wiring" }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(seen).toEqual([
+      { method: "PUT", path: "/credentials/claude", body: { values: { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-service-wiring" } } },
+    ]);
+  });
+
   test("startService throws clear errors when controllerUrl or admin token is missing", async () => {
     await expect(
       startService({

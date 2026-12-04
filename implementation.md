@@ -807,7 +807,9 @@ t3boat runs `claude auth login` on the machine with `boat exec`. It catches the 
 
 | Provider | Default | How it works | Fallback |
 |---|---|---|---|
-| Claude Code | `claude setup-token` on the laptop, shared by all machines | `t3modal accounts claude` runs `claude setup-token` on the laptop, where its localhost callback works. Claude Code prints a token for the user's subscription, valid about a year. The service sends it to `PUT /credentials/claude` as `CLAUDE_CODE_OAUTH_TOKEN` | Code paste on one machine |
+| Claude Code | `claude setup-token` on the laptop, shared by all machines | `t3modal accounts claude` runs `claude setup-token` on the laptop with the user's terminal attached, where its localhost callback works. Claude Code prints a token for the user's subscription, valid about a year. The CLI then asks the user to paste it, with echo off. The service sends it to `PUT /credentials/claude` as `CLAUDE_CODE_OAUTH_TOKEN` | Code paste on one machine |
+
+The CLI asks for a paste because `claude setup-token` draws a terminal interface. Reading the token from its output would mean parsing text with ANSI codes and wrapped lines. The CLI checks that the service is running before it starts the sign-in. It sends the token to the local API's `PUT /accounts/claude` in the request body, so the token never goes in an argument list. Neither the service nor the CLI logs it, and their error messages remove it.
 
 Phase 0 confirmed the default. With only `CLAUDE_CODE_OAUTH_TOKEN` set, T3 showed Claude as authenticated, and a thread answered 2.6 s after the message. The token can only make model requests. It can't start Remote Control sessions or fetch claude.ai connectors.
 

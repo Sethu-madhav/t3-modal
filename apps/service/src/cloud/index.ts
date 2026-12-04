@@ -48,6 +48,7 @@ export type Cloud = {
   waitOp(opId: string, opts?: WaitOpOptions): Promise<ControllerOp>;
   usage(sinceUnixSec?: number): Promise<UsageReport>;
   budget(): Promise<BudgetReport>;
+  putCredential(kind: string, values: Record<string, string>): Promise<void>;
 };
 
 export class CloudError extends Error {
@@ -198,6 +199,11 @@ export class ControllerCloud implements Cloud {
     this.clock = opts.clock ?? (() => Date.now());
     this.sleepFn = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  }
+
+  /** Stores one credential kind's values in its Secret (§11.3). Errors never contain the values. */
+  async putCredential(kind: string, values: Record<string, string>): Promise<void> {
+    await this.requestJson("PUT", `/credentials/${encodeURIComponent(kind)}`, { values }, this.requestTimeoutMs, Object.values(values));
   }
 
   async version(): Promise<ControllerVersion> {
@@ -384,7 +390,13 @@ export class ControllerCloud implements Cloud {
     return { machines, missingIds };
   }
 
-  private async rawRequest(method: string, path: string, payload?: unknown, timeoutMs = this.requestTimeoutMs): Promise<Response> {
+  private async rawRequest(
+    method: string,
+    path: string,
+    payload?: unknown,
+    timeoutMs = this.requestTimeoutMs,
+    secrets: readonly string[] = [],
+  ): Promise<Response> {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.adminToken}`,
     };
@@ -400,7 +412,7 @@ export class ControllerCloud implements Cloud {
     try {
       return await this.fetchFn(`${this.baseUrl}${path}`, init);
     } catch (e) {
-      const detail = this.redact(e instanceof Error ? e.message : String(e));
+      const detail = this.redact(e instanceof Error ? e.message : String(e), secrets);
       throw new ControllerTransportError(`controller request ${method} ${path} failed: ${detail}`);
     }
   }
@@ -410,18 +422,19 @@ export class ControllerCloud implements Cloud {
     path: string,
     payload?: unknown,
     timeoutMs = this.requestTimeoutMs,
+    secrets: readonly string[] = [],
   ): Promise<{ status: number; body: T }> {
-    const res = await this.rawRequest(method, path, payload, timeoutMs);
-    const body = await this.parseJsonOrThrow<T>(res);
+    const res = await this.rawRequest(method, path, payload, timeoutMs, secrets);
+    const body = await this.parseJsonOrThrow<T>(res, secrets);
     return { status: res.status, body };
   }
 
-  private async parseJsonOrThrow<T>(res: Response): Promise<T> {
+  private async parseJsonOrThrow<T>(res: Response, secrets: readonly string[] = []): Promise<T> {
     let text: string;
     try {
       text = await res.text();
     } catch (e) {
-      const detail = this.redact(e instanceof Error ? e.message : String(e));
+      const detail = this.redact(e instanceof Error ? e.message : String(e), secrets);
       throw new ControllerTransportError(`reading controller response failed: ${detail}`);
     }
     let parsed: unknown = null;
@@ -433,7 +446,7 @@ export class ControllerCloud implements Cloud {
       }
     }
     if (!res.ok) {
-      throw this.mapError(res, parsed, text);
+      throw this.mapError(res, parsed, text, secrets);
     }
     if (parsed === null) {
       throw new CloudError(res.status, "invalid_json", `controller returned non-JSON response (${res.status})`);
@@ -441,11 +454,11 @@ export class ControllerCloud implements Cloud {
     return parsed as T;
   }
 
-  private mapError(res: Response, parsed: unknown, rawText: string): CloudError {
+  private mapError(res: Response, parsed: unknown, rawText: string, secrets: readonly string[] = []): CloudError {
     const obj = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
     const code = typeof obj.error === "string" ? obj.error : `http_${res.status}`;
     const rawMessage = typeof obj.message === "string" ? obj.message : rawText || `controller error ${res.status}`;
-    const message = this.redact(rawMessage);
+    const message = this.redact(rawMessage, secrets);
 
     if (res.status === 400) {
       return new ValidationError(code, message);
@@ -476,8 +489,8 @@ export class ControllerCloud implements Cloud {
     return new CloudError(res.status, code, message);
   }
 
-  private redact(text: string): string {
-    return redactSecrets(text, [this.adminToken]);
+  private redact(text: string, secrets: readonly string[] = []): string {
+    return redactSecrets(text, [this.adminToken, ...secrets]);
   }
 }
 
