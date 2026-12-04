@@ -30,7 +30,7 @@ SNAPSHOT_TIMEOUT_S = 600
 # CONTROLLER_REVISION: bump it by 1 on every change to what the controller deploys, so setup
 # redeploys (§6.1). That covers modal/controller, modal/sandbox/daemon.mjs, modal/sandbox/init.sh
 # and the machine image's build, because the image copies modal/sandbox in at deploy.
-REVISION = "24"
+REVISION = "26"
 CLAUDE_CODE_VERSION = "2.1.329"  # pinned per release (§7.1)
 NODE_VERSION = "22.23.5"  # pinned per release (§7.1), as NodeSource's nodejs package NODE_VERSION-1nodesource1
 STATE_ROOT = "/state"
@@ -274,6 +274,22 @@ class ModalCloud:
             machine_id = group.tags.get(SANDBOX_TAG)
             if machine_id:
                 found[machine_id] = found.get(machine_id, 0.0) + float(group.cost)
+        return found
+
+    def app_cost_by_day(self, *, since_ms: int, until_ms: int) -> dict[str, float]:
+        from datetime import datetime, timezone
+
+        def utc(ms: int) -> datetime:
+            return datetime.fromtimestamp(ms / 1000, timezone.utc)
+
+        # The report has one row per object, such as an app, per UTC day, and leaves out the day still
+        # running. The controller app's rows include the sandboxes it runs (§6.5). Rows match by the
+        # app's name, since a stopped app gets a new id at its next deploy.
+        found: dict[str, float] = {}
+        for item in modal.Workspace.from_context().billing.report(start=utc(since_ms), end=utc(until_ms), resolution="d"):
+            if item.description == APP_NAME:
+                day = item.interval_start.astimezone(timezone.utc).strftime("%Y-%m-%d")
+                found[day] = found.get(day, 0.0) + float(item.cost)
         return found
 
     def terminate(self, sandbox_id: str) -> None:

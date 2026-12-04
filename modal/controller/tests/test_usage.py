@@ -624,3 +624,98 @@ def test_a_machine_whose_sleep_is_saving_its_disk_counts_as_awake(tmp_path):
 
     assert c.machine(m)["power"] == "stopping"
     assert machine_usage(usage(c), m)["estimatedUsd"] == pytest.approx(0.22)  # 1 hour and 1.2 hours at $0.10
+
+
+def test_the_controllers_cost_is_its_billed_days_minus_its_sandboxes_costs_on_those_days(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_19 + 5 * HOUR
+    m = a_running_machine(c.client)[0]
+    c.cloud.bill(m, NOV_19 + 5 * HOUR, 0.5)
+    c.cloud.bill(m, NOV_20 + HOUR, 0.25)  # today's, which the daily report doesn't cover yet
+    c.cloud.app_billed = {"2025-11-18": 9.0, "2025-11-19": 0.875}
+    c.now_ms = NOV_20 + 2 * HOUR + 5 * MINUTE
+    c.tick()
+
+    u = usage(c)
+
+    assert u["controllerUsd"] == pytest.approx(0.375)
+    assert c.cloud.billing_calls == [(NOV_19, NOV_20 + 2 * HOUR + 5 * MINUTE)]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("billing is down"), TimeoutError()])
+def test_a_failed_billing_read_gives_no_controller_cost_and_the_rest_of_the_usage(tmp_path, error, capsys):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_19 + 5 * HOUR
+    m = a_running_machine(c.client)[0]
+    c.cloud.bill(m, NOV_19 + 5 * HOUR, 0.5)
+    c.now_ms = NOV_20 + 2 * HOUR + 5 * MINUTE
+    c.tick()
+    c.cloud.billing_error = error
+    capsys.readouterr()
+
+    u = usage(c)
+
+    assert u["controllerUsd"] is None
+    assert costs(u) == {m: {"2025-11-19": 0.5}}
+    assert type(error).__name__ in capsys.readouterr().err
+
+
+def test_usage_over_more_than_31_days_gives_no_controller_cost(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_20
+
+    assert usage(c, since_ms=NOV_20 - 32 * DAY)["controllerUsd"] is None
+
+
+def test_no_controller_cost_before_the_billing_report_has_a_row_for_the_controller(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_19 + 5 * HOUR
+    m = a_running_machine(c.client)[0]
+    c.cloud.bill(m, NOV_19 + 5 * HOUR, 0.5)
+    c.now_ms = NOV_20 + 2 * HOUR + 5 * MINUTE
+    c.tick()
+
+    assert usage(c)["controllerUsd"] is None
+
+
+def test_the_controllers_cost_is_never_negative_when_its_sandboxes_cost_more_than_its_bill(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_19 + 5 * HOUR
+    m = a_running_machine(c.client)[0]
+    c.cloud.bill(m, NOV_19 + 5 * HOUR, 0.5)
+    c.cloud.app_billed = {"2025-11-19": 0.25}  # Modal's bill and its stats can disagree
+    c.now_ms = NOV_20 + 2 * HOUR + 5 * MINUTE
+    c.tick()
+
+    assert usage(c)["controllerUsd"] == 0
+
+
+def test_the_billing_report_is_read_at_most_once_an_hour_for_the_same_day(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_20 + 2 * HOUR
+    c.cloud.app_billed = {"2025-11-19": 0.5}
+    assert usage(c)["controllerUsd"] == 0.5
+    c.cloud.app_billed = {"2025-11-19": 0.75}
+
+    c.now_ms += HOUR - 1
+    assert usage(c)["controllerUsd"] == 0.5
+    assert usage(c, since_ms=NOV_20)["controllerUsd"] is None  # another day is another read
+    c.now_ms += 1
+    assert usage(c)["controllerUsd"] == 0.75
+
+    assert c.cloud.billing_calls == [(NOV_19, NOV_20 + 2 * HOUR), (NOV_20, NOV_20 + 3 * HOUR - 1), (NOV_19, NOV_20 + 3 * HOUR)]
+
+
+def test_a_failed_billing_read_waits_an_hour_before_the_next_try(tmp_path):
+    c = Controllers(tmp_path)
+    c.now_ms = NOV_20 + 2 * HOUR
+    c.cloud.billing_error = RuntimeError("billing is down")
+    assert usage(c)["controllerUsd"] is None
+    c.cloud.billing_error = None
+    c.cloud.app_billed = {"2025-11-19": 0.5}
+
+    c.now_ms += HOUR - 1
+    assert usage(c)["controllerUsd"] is None
+    c.now_ms += 1
+    assert usage(c)["controllerUsd"] == 0.5
+    assert len(c.cloud.billing_calls) == 2

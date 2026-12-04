@@ -389,7 +389,7 @@ Authentication:
 | `POST /machines/{id}/terminate` | laptop | Ends the sandbox without a snapshot, for "delete anyway" or a stuck sandbox. Keeps the images. Marks the machine `stopping`, ends the sandbox, then marks it `stopped`. Answers 200 when done, and 200 with nothing changed for a stopped machine. If the sandbox won't end, returns the machine to `running` and answers 502 `terminate_failed` |
 | `DELETE /machines/{id}` | laptop | Marks the machine `stopping`, ends the sandbox, and deletes its images, failed images and state. Modal SDK 1.6.4 can't delete a memory snapshot, so it expires 7 days after its chain began (§4.4). Answers 200 when done. The machine stays `stopping` until its state is deleted, so a wake meanwhile gets 409 `busy`. It deletes the state before the images. If the sandbox won't end, returns the machine to `running`. If the state won't go, marks the machine `stopped`. If the sandbox won't end or the state won't go, answers 502 `delete_failed` and deletes no image. If another operation took the machine after its `stopping` mark expired, answers 409 `busy` and keeps the state. An image that fails to delete is logged and skipped, so an image that is already gone can't block a delete |
 | `POST /machines/{id}/import` `{images}` | laptop | Rebuilds a lost state file from the laptop's copy of the image records |
-| `GET /usage?since=<unix>` | laptop | Dollars per machine from `costByDay` for the UTC days from `since`, by default the start of the UTC month, plus an estimate for awake time the stats don't cover yet (§6.5). Answers `{statsUntil, machines, totalUsd}`. Each machine has `id`, `name`, `deleted`, `costByDay`, `reportedUsd` and `estimatedUsd`. Includes machines deleted since `since`, and a machine deleted earlier that cost something on a day from `since`. A `since` before 0 or after the year 9999 gets 400 `invalid_since` |
+| `GET /usage?since=<unix>` | laptop | Dollars per machine from `costByDay` for the UTC days from `since`, by default the start of the UTC month, plus an estimate for awake time the stats don't cover yet (§6.5). Answers `{statsUntil, machines, totalUsd, controllerUsd}`. `controllerUsd` is the controller's own cost, which §6.5 describes. Each machine has `id`, `name`, `deleted`, `costByDay`, `reportedUsd` and `estimatedUsd`. Includes machines deleted since `since`, and a machine deleted earlier that cost something on a day from `since`. A `since` before 0 or after the year 9999 gets 400 `invalid_since` |
 | `GET /budget`, `PUT /budget` `{monthlyUsd}` | laptop | Reads or sets the monthly budget. Both answer `{monthlyUsd, spentUsd, blockedAt}`, where `spentUsd` is the UTC month's spending and `blockedAt` is null unless the budget refused a wake this month. A `monthlyUsd` that isn't a number from 0 to 100,000 gets 400 `invalid_budget`. A `PUT` clears `blockedAt` |
 | `PUT /credentials/{kind}` `{values}` | laptop | Creates or replaces the Secret `t3modal-<kind>`, where kind is `github` or `claude`. `values` must hold exactly the kind's keys. For `claude` that is `CLAUDE_CODE_OAUTH_TOKEN`, which must be printable ASCII with no spaces. A token copied from a wrapped terminal line holds spaces, and Anthropic refuses it. For `github` it is `GH_TOKEN`, under the same rule, with the commit name and email in `GIT_USER_NAME` and `GIT_USER_EMAIL` (§12.2). Values travel in the HTTPS body, never on a command line. An unknown kind gets 404 and a bad body gets 400, and neither answer repeats the body |
 | `DELETE /credentials/{kind}` | laptop | Deletes that Secret, or answers 404 if it isn't set |
@@ -421,6 +421,12 @@ The test deploy, `t3modal-controller-it`, has no schedule. A schedule there woul
 - The estimate charges the machine's average cost per awake hour over the 7 UTC days through its `statsUntil`. It charges $0.10 an hour for a machine with no stats yet, one awake less than 1 hour in those days, and one whose stats show no cost there yet. Modal can list a sandbox before its cost.
 - A run whose `end` is still 0 counts until now, but never past the next run's start or 24 hours after its own start, when Modal ends the sandbox. A stopped machine's open run counts until `stoppedAt`. Runs stay open only in state files from before runs ended at sleep, or when Modal ended a sandbox the controller didn't.
 - Credits, snapshot storage and the controller's own runs are outside the budget. `t3modal status` shows the controller's cost as a separate estimate.
+- `GET /usage` reads the controller's cost from Modal's daily billing report, `Workspace.billing.report`, with the deployed function's own credentials. The report has one row per app per UTC day.
+  - The controller takes the rows whose app name is its own, so a stopped app's earlier ids still count. It then subtracts its sandboxes' `costByDay` on those days. The app's row includes the sandboxes it runs. That comes from Phase 0's sandbox-only app, whose row held its sandboxes' cost. The result never goes below 0, since the bill and the per-tag stats are separate reports.
+  - Modal bills a day only once it ends, so the cost runs to yesterday. A day's row can arrive later still.
+  - A failed read, a range over Modal's 31-day limit, or a report with no row yet answers `controllerUsd: null`. `GET /usage` still answers 200 with the rest.
+  - Each API container reads the report at most once an hour for the same first day, failures included, and keeps it in memory.
+  - In #34's real-Modal test, the first `GET /usage` after a deploy took 11.9 s with a cold container. A warm one took 1.7 s, with a read that failed or found no row.
 - At 80%, the laptop service shows a notification once a month.
 - At 100%, the controller refuses new wakes with 402 `budget_exceeded`. Spending exactly equal to the budget blocks. That covers wakes from the laptop, due wakes and the wake half of a rollover. A wake that joins a starting machine's operation, or finds the machine running, boots nothing and is never refused. Running machines finish their work and sleep as usual.
 - A create boots a sandbox as a wake does, so it is refused the same way.
@@ -626,7 +632,7 @@ The `t3modal` binary is both the service and the CLI. A machine name is one word
 | `t3modal setup` | Setup and upgrades (§14) |
 | `t3modal create <name> [--size]` | Creates a machine and pairs it with T3 Code |
 | `t3modal list` | Power state, size, URLs, "restarts in X h" |
-| `t3modal status [name]` | What `list` shows, plus each machine's cost this month from `GET /usage`. That cost is the reported stats plus the estimate. Without a name, it ends with the month's total, which counts deleted machines and names their share. If the controller can't report usage, it still shows the machines and says the cost is unavailable |
+| `t3modal status [name]` | What `list` shows, plus each machine's cost this month from `GET /usage`. That cost is the reported stats plus the estimate. Without a name, it ends with the controller's total for the month. That total counts deleted machines, and `status` names their share and the share of machines this laptop doesn't list. A last line gives the controller's own cost as an estimate outside the budget, or says it is unavailable. If the controller can't report usage, it still shows the machines and says the cost is unavailable |
 | `t3modal wake <name> [--force]` | Wakes a machine. `--force` overrides the budget block. A refused wake names the budget, the spend this month and the `--force` command. A refused create does the same |
 | `t3modal sleep <name>` | Asks the daemon to drain now |
 | `t3modal resize <name> <size>` | §9.5 |
@@ -905,7 +911,11 @@ The rejected mode A requested a fixed size, such as 2 cores and 8 GiB for $0.48 
 
 The $20 default budget buys about 200 awake hours at that average. Starter includes $30 of credits a month, so the default budget stays inside them.
 
-Costs come from `app.sandboxes.stats` grouped by the `t3modal` tag, which Phase 0 matched against the expected cost to within $0.0001 (§6.4). Snapshot storage has no published price. Phase 3 reads it from the workspace's usage page, as §18 says for Q4. `t3modal status` shows it if it matters. The budget counts gross sandbox cost only (§6.5).
+Costs come from `app.sandboxes.stats` grouped by the `t3modal` tag, which Phase 0 matched against the expected cost to within $0.0001 (§6.4). The budget counts gross sandbox cost only (§6.5).
+
+Snapshot storage has no published price. Modal's pricing page lists only compute and Volumes at $0.09 per GiB a month, and it doesn't tie Volumes to snapshots. In #34, the workspace's daily billing report showed only CPU, Memory, Network Egress and GPU lines over 30 days. Those days included Phase 0's snapshots. No row named storage, snapshots or images. So `t3modal status` shows no storage cost. The workspace's usage page itself was not checked. The controller saves images with `ttl=None`, so they never expire, and storage grows with each machine's image count until the controller deletes old images.
+
+The timer function sets no `scaledown_window`, so it keeps Modal's default of 60 seconds. It runs every minute, so its container may never scale down. Kept warm all month at Modal's smallest function size of 0.125 cores and 128 MiB, it would cost about $15 a month. A container that scales down after each run of about 3 seconds would cost about $0.75. #34 could not measure this, because the real controller wasn't deployed in the test workspace. `t3modal status` now reports the real figure, and this issue changes nothing about it.
 
 ---
 
@@ -1059,7 +1069,7 @@ Still open:
 
 | # | Question | Needed by | If the answer is bad |
 |---|---|---|---|
-| 4 | What snapshot storage costs. Modal publishes no price | §13, Phase 3 | Fewer images, shown in costs |
+| 4 | What snapshot storage costs. Modal publishes no price. #34 found no storage line in the daily billing report over 30 days that included Phase 0's snapshots. The usage page itself was not checked (§13) | §13, Phase 3 | Fewer images, shown in costs |
 | 15 | Every call T3 Code makes on connect, from a recorded session | §10.4, Phase 4 | Wake on any call the capture lacks |
 | 20 | Does Claude's sign-in show the "Paste code here" step when nothing answers on its localhost port? | §11.2, Phase 2 | An Anthropic API key as the fallback |
 

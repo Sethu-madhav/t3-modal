@@ -101,6 +101,8 @@ export type UsageReport = {
   statsUntil: number | null;
   machines: UsageMachine[];
   totalUsd: number;
+  /** The controller's own cost through yesterday, from Modal's daily bill. Null when the bill can't be read or has no row yet. Absent from a controller before revision 26. */
+  controllerUsd?: number | null;
 };
 
 /** Response from GET /budget and PUT /budget (§6.3). */

@@ -11,6 +11,7 @@ NEW_MACHINE_USD_PER_HOUR = 0.10  # the estimate for a machine with too little hi
 AVERAGE_DAYS = 7  # the estimate uses the machine's average hourly cost over this many UTC days
 MIN_AVERAGED_MS = HOUR_MS  # with less awake time than this in those days, a machine counts as new
 SANDBOX_LIMIT_MS = DAY_MS  # Modal ends a sandbox this long after it starts (§9.2)
+BILLING_READ_EVERY_MS = HOUR_MS  # GET /usage reads Modal's daily billing report at most this often
 
 
 @dataclass(frozen=True)
@@ -121,3 +122,11 @@ def estimate(u: Usage, *, since_ms: int, now_ms: int) -> float:
     start = since_ms if u.stats_until is None else max(since_ms, u.stats_until)
     awake = awake_ms(u.runs, start=start, end=now_ms, now_ms=now_ms)
     return awake / HOUR_MS * hourly_rate(u, now_ms=now_ms)
+
+
+def controller_usd(app_by_day: dict[str, float], usages: list[Usage]) -> float:
+    """The controller's own cost on the billed days: the controller app's bill, which includes its
+    sandboxes, minus the sandboxes' costs on those days, and never below 0. The bill and the per-tag
+    stats are separate reports, so they can disagree (§6.5)."""
+    sandboxes = sum(usd for u in usages for d, usd in u.cost_by_day.items() if d in app_by_day)
+    return max(0.0, sum(app_by_day.values()) - sandboxes)

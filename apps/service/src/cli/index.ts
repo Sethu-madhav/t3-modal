@@ -153,6 +153,7 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
         }
         io.stdout(formatMachineList(res.machines, clock(), usage));
         io.stdout(formatCostTotal(usage, res.machines));
+        io.stdout(formatControllerCost(usage));
         return 0;
       }
       const machine = await client.request<MachineView>(
@@ -774,6 +775,14 @@ async function readUsage(client: LocalApiClient): Promise<UsageReport | Error> {
 
 function formatUsageUnavailable(err: Error): string {
   return `Cost this month is unavailable. ${err.message}\n`;
+}
+
+/** The controller's own cost, which Modal bills by the day, so it runs to yesterday and is outside the budget (§6.5). */
+function formatControllerCost(usage: UsageReport): string {
+  if (typeof usage.controllerUsd !== "number") {
+    return "Controller cost is unavailable.\n";
+  }
+  return `Controller: about ${formatUsd(usage.controllerUsd)} this month to yesterday, outside the budget\n`;
 }
 
 /** The controller's total, naming the shares of deleted machines and of machines this laptop doesn't list. */
