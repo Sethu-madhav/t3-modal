@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { DaemonStatus } from "@t3modal/shared";
 import {
+  DaemonBusyError,
   DaemonError,
   DaemonLockedOutError,
   DaemonRestartingError,
@@ -433,6 +434,90 @@ describe("HttpDaemonClient", () => {
       expect(msg).not.toContain(machineSecret);
       expect(msg).not.toContain("extra-tok");
       expect(msg).toContain("[REDACTED]");
+    }
+  });
+
+  test("drain sends POST /drain with wakeAfter, refreshes token on 401, maps 409 busy and 404 ended, and redacts secrets", async () => {
+    const seen: Array<{ method: string; path: string; tok: string | null; auth: string | null; body: unknown }> = [];
+    let attempt = 0;
+    const baseUrl = startFakeServer(async (req, url) => {
+      attempt += 1;
+      const body = await req.json();
+      seen.push({
+        method: req.method,
+        path: url.pathname,
+        tok: url.searchParams.get("_modal_connect_token"),
+        auth: req.headers.get("authorization"),
+        body,
+      });
+      if (attempt === 1) {
+        return new Response("Unauthorized", { status: 401, headers: { "content-type": "text/plain" } });
+      }
+      if (attempt === 2) {
+        return Response.json(sampleDaemonStatus({ phase: "draining" }));
+      }
+      if (attempt === 3) {
+        return Response.json(sampleDaemonStatus({ phase: "draining" }));
+      }
+      if (attempt === 4) {
+        return Response.json({ error: "busy", message: "working with secret-drain-tok" }, { status: 409 });
+      }
+      return new Response("Sandbox not found", { status: 404, headers: { "content-type": "text/plain" } });
+    });
+
+    const client = new HttpDaemonClient();
+    const first = await client.drain(
+      {
+        endpoint: { url: baseUrl, token: "old-tok" },
+        machineSecret: "secret-drain-tok",
+        onTokenExpired: async () => ({ url: baseUrl, token: "fresh-tok" }),
+      },
+      { wakeAfter: true },
+    );
+    expect(first.phase).toBe("draining");
+    expect(seen[0]).toEqual({
+      method: "POST",
+      path: "/drain",
+      tok: "old-tok",
+      auth: "Bearer secret-drain-tok",
+      body: { wakeAfter: true },
+    });
+    expect(seen[1]).toEqual({
+      method: "POST",
+      path: "/drain",
+      tok: "fresh-tok",
+      auth: "Bearer secret-drain-tok",
+      body: { wakeAfter: true },
+    });
+
+    const second = await client.drain({ endpoint: { url: baseUrl, token: "fresh-tok" }, machineSecret: "secret-drain-tok" });
+    expect(second.phase).toBe("draining");
+    expect(seen[2]?.body).toEqual({ wakeAfter: false });
+
+    try {
+      await client.drain({ endpoint: { url: baseUrl, token: "fresh-tok" }, machineSecret: "secret-drain-tok" });
+      throw new Error("expected throw");
+    } catch (e) {
+      expect(e).toBeInstanceOf(DaemonBusyError);
+      expect((e as DaemonBusyError).status).toBe(409);
+      expect((e as DaemonBusyError).code).toBe("busy");
+      expect((e as DaemonBusyError).message).not.toContain("secret-drain-tok");
+      expect((e as DaemonBusyError).message).toContain("[REDACTED]");
+    }
+
+    await expect(
+      client.drain({ endpoint: { url: baseUrl, token: "fresh-tok" }, machineSecret: "secret-drain-tok" }),
+    ).rejects.toThrow(SandboxEndedError);
+
+    // Non-busy 409 error must map to DaemonError, not DaemonBusyError.
+    const other409Url = startFakeServer(() => Response.json({ error: "stale_sequence" }, { status: 409 }));
+    try {
+      await client.drain({ endpoint: { url: other409Url, token: "tok" }, machineSecret: "sec" });
+      throw new Error("expected throw");
+    } catch (e) {
+      expect(e).toBeInstanceOf(DaemonError);
+      expect(e).not.toBeInstanceOf(DaemonBusyError);
+      expect((e as DaemonError).code).toBe("stale_sequence");
     }
   });
 });

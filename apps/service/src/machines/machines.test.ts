@@ -20,18 +20,24 @@ import type {
 import {
   BadGatewayError,
   BudgetExceededError,
+  CloudError,
   ConflictError,
+  ControllerTransportError,
   NotFoundError,
+  OpFailedError,
   type Cloud,
   type CreateMachineRequest,
   type ListMachinesResult,
   type WaitOpOptions,
 } from "../cloud/index.ts";
 import {
+  DaemonBusyError,
+  DaemonError,
   DaemonRestartingError,
   SandboxEndedError,
   type DaemonClient,
   type DaemonTarget,
+  type DrainOptions,
   type ProvisionOptions,
   type T3Target,
 } from "../daemon/index.ts";
@@ -43,6 +49,7 @@ import {
   MachineNotFoundError,
   MachineRuntime,
   MachineValidationError,
+  ResizeQueuedError,
   SETTLED_POLL_MS,
   TRANSITION_POLL_MS,
   stripConnectUrl,
@@ -123,6 +130,7 @@ class FakeCloud implements Cloud {
 
   createCalls: CreateMachineRequest[] = [];
   wakeCalls: Array<{ machineId: string; force: boolean }> = [];
+  resizeCalls: Array<{ machineId: string; size: Size }> = [];
   checkpointCalls: string[] = [];
   deleteCalls: string[] = [];
   endpointsCalls: string[] = [];
@@ -130,7 +138,9 @@ class FakeCloud implements Cloud {
 
   onCreate?: (req: CreateMachineRequest) => Promise<CreateMachineResponse>;
   onWake?: (machineId: string, force: boolean) => Promise<WakeMachineResponse>;
+  onResize?: (machineId: string, size: Size) => Promise<ControllerMachine>;
   onWaitOp?: (opId: string) => Promise<ControllerOp>;
+  onOp?: (opId: string) => Promise<ControllerOp>;
   onDelete?: (machineId: string) => Promise<void>;
   onStatus?: (machineId: string) => Promise<ControllerMachine>;
 
@@ -212,6 +222,19 @@ class FakeCloud implements Cloud {
     return refreshed;
   }
 
+  async resize(machineId: string, size: Size): Promise<ControllerMachine> {
+    this.resizeCalls.push({ machineId, size });
+    if (this.onResize) {
+      return this.onResize(machineId, size);
+    }
+    const m = this.machines.get(machineId);
+    if (!m) throw new NotFoundError("not found");
+    const pendingSize = size === m.size && !(m.power === "starting" && m.pendingSize) ? null : size;
+    const updated: ControllerMachine = { ...m, pendingSize };
+    this.machines.set(machineId, updated);
+    return updated;
+  }
+
   async terminate(machineId: string): Promise<ControllerMachine> {
     const m = this.machines.get(machineId);
     if (!m) throw new NotFoundError("not found");
@@ -248,6 +271,9 @@ class FakeCloud implements Cloud {
   }
 
   async op(opId: string): Promise<ControllerOp> {
+    if (this.onOp) {
+      return this.onOp(opId);
+    }
     const o = this.ops.get(opId);
     if (!o) throw new NotFoundError("op not found");
     return o;
@@ -257,7 +283,11 @@ class FakeCloud implements Cloud {
     if (this.onWaitOp) {
       return this.onWaitOp(opId);
     }
-    return this.op(opId);
+    const op = await this.op(opId);
+    if (op.status === "failed") {
+      throw new OpFailedError(opId, op.error ?? "failed", op);
+    }
+    return op;
   }
 
   async usage(): Promise<UsageReport> {
@@ -273,9 +303,11 @@ class FakeDaemon implements DaemonClient {
   statusHandler?: (target: DaemonTarget) => Promise<DaemonStatus>;
   provisionHandler?: (target: DaemonTarget, req: ProvisionOptions) => Promise<ProvisionAnswer>;
   activityHandler?: (target: DaemonTarget) => Promise<DaemonStatus>;
+  drainHandler?: (target: DaemonTarget, opts: DrainOptions) => Promise<DaemonStatus>;
   t3EnvHandler?: (target: T3Target) => Promise<T3EnvironmentDescriptor>;
 
   provisionCalls: ProvisionOptions[] = [];
+  drainCalls: DrainOptions[] = [];
   activityCalls = 0;
   statusCalls = 0;
 
@@ -298,6 +330,12 @@ class FakeDaemon implements DaemonClient {
     this.activityCalls += 1;
     if (this.activityHandler) return this.activityHandler(target);
     return makeDaemonStatus();
+  }
+
+  async drain(target: DaemonTarget, opts: DrainOptions = {}): Promise<DaemonStatus> {
+    this.drainCalls.push(opts);
+    if (this.drainHandler) return this.drainHandler(target, opts);
+    return makeDaemonStatus({ phase: "draining" });
   }
 
   async t3Environment(target: T3Target): Promise<T3EnvironmentDescriptor> {
@@ -1090,5 +1128,747 @@ describe("MachineRuntime", () => {
     const record = stateStore.load().machines[0]!;
     expect(record.environmentId).toBe("env_fresh");
     expect(record.images.map((i) => i.id)).toEqual(["im-concurrent"]);
+  });
+
+  describe("sleep", () => {
+    test("sleeps an idle running machine by draining with wakeAfter false and waiting until stopped", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev", size: "small" });
+
+      let polls = 0;
+      cloud.onStatus = async (id) => {
+        polls += 1;
+        const m = cloud.machines.get(id)!;
+        if (polls === 1) return m;
+        if (polls === 2) return { ...m, power: "running" };
+        if (polls === 3) return { ...m, power: "stopping" };
+        const stopped: ControllerMachine = { ...m, power: "stopped", sandboxId: null, endpoints: null, stoppedAt: now };
+        cloud.machines.set(id, stopped);
+        return stopped;
+      };
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "draining" });
+
+      const slept = await runtime.sleep("dev");
+      expect(slept.power).toBe("stopped");
+      expect(slept.sandboxId).toBeNull();
+      expect(daemon.drainCalls).toEqual([{ wakeAfter: false }]);
+      expect(polls).toBe(4);
+    });
+
+    test("sleeping an already stopped machine returns stopped without calling the daemon", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev" });
+      await cloud.terminate(created.id);
+
+      const slept = await runtime.sleep("dev");
+      expect(slept.power).toBe("stopped");
+      expect(daemon.drainCalls).toEqual([]);
+    });
+
+    test("sleeping a machine that is already stopping on controller or quiescing on daemon joins and waits until stopped", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev" });
+
+      let polls = 0;
+      cloud.onStatus = async (id) => {
+        polls += 1;
+        const m = cloud.machines.get(id)!;
+        if (polls <= 2) return { ...m, power: "stopping" };
+        const stopped: ControllerMachine = { ...m, power: "stopped", sandboxId: null, endpoints: null, stoppedAt: now };
+        cloud.machines.set(id, stopped);
+        return stopped;
+      };
+      const sleptFromStopping = await runtime.sleep("dev");
+      expect(sleptFromStopping.power).toBe("stopped");
+      expect(daemon.drainCalls).toEqual([]);
+
+      // Now test joining when daemon is already quiescing and returns 409 busy.
+      cloud.onStatus = undefined;
+      cloud.machines.set(created.id, makeControllerMachine({ id: created.id, name: "dev", power: "running" }));
+      let statusPolls = 0;
+      cloud.onStatus = async (id) => {
+        statusPolls += 1;
+        const m = cloud.machines.get(id)!;
+        if (statusPolls <= 2) return m;
+        const stopped: ControllerMachine = { ...m, power: "stopped", sandboxId: null, endpoints: null, stoppedAt: now };
+        cloud.machines.set(id, stopped);
+        return stopped;
+      };
+      daemon.drainHandler = async () => {
+        throw new DaemonBusyError("already quiescing");
+      };
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "quiescing" });
+
+      const sleptFromQuiescing = await runtime.sleep("dev");
+      expect(sleptFromQuiescing.power).toBe("stopped");
+    });
+
+    test("sleeping a working machine fails with 409 busy when daemon rejects drain while active", async () => {
+      const runtime = makeRuntime();
+      await runtime.create({ name: "dev" });
+      daemon.drainHandler = async () => {
+        throw new DaemonBusyError("agent working");
+      };
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "active", busy: true, workingThreads: 1 });
+
+      try {
+        await runtime.sleep("dev");
+        throw new Error("expected throw");
+      } catch (e) {
+        expect(e).toBeInstanceOf(ConflictError);
+        expect((e as ConflictError).code).toBe("busy");
+      }
+    });
+
+    test("sleeping a starting machine fails with 409 busy without calling daemon", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev" });
+      cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, power: "starting" });
+
+      try {
+        await runtime.sleep("dev");
+        throw new Error("expected throw");
+      } catch (e) {
+        expect(e).toBeInstanceOf(ConflictError);
+        expect((e as ConflictError).code).toBe("busy");
+      }
+      expect(daemon.drainCalls).toEqual([]);
+    });
+
+    test("sleeping fails with 409 sleep_cancelled when activity cancels drain back to active", async () => {
+      const runtime = makeRuntime();
+      await runtime.create({ name: "dev" });
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "active", busy: true });
+
+      try {
+        await runtime.sleep("dev");
+        throw new Error("expected throw");
+      } catch (e) {
+        expect(e).toBeInstanceOf(ConflictError);
+        expect((e as ConflictError).code).toBe("sleep_cancelled");
+      }
+    });
+
+    test("sleeping succeeds when sandbox ends right before or during drain", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev" });
+      daemon.drainHandler = async () => {
+        throw new SandboxEndedError("sandbox ended");
+      };
+      let polls = 0;
+      cloud.onStatus = async (id) => {
+        polls += 1;
+        const m = cloud.machines.get(id)!;
+        if (polls === 1) return m;
+        const stopped: ControllerMachine = { ...m, power: "stopped", sandboxId: null, endpoints: null, stoppedAt: now };
+        cloud.machines.set(id, stopped);
+        return stopped;
+      };
+
+      const slept = await runtime.sleep("dev");
+      expect(slept.power).toBe("stopped");
+    });
+
+    test("sleeping throws MachineNotFoundError if machine is deleted while waiting and polls at 5 s", async () => {
+      const sched = createFakeScheduler();
+      const runtime = new MachineRuntime({
+        cloud,
+        daemon,
+        secrets,
+        stateStore,
+        clock: () => now,
+        sleep: async (ms) => {
+          now += ms;
+          await Promise.resolve();
+        },
+        setTimer: sched.setTimer,
+        clearTimer: sched.clearTimer,
+        sleepWaitPollMs: 10,
+      });
+      await runtime.create({ name: "dev" });
+      runtime.startPolling();
+      expect(runtime.controllerPollIntervalMs()).toBe(SETTLED_POLL_MS);
+
+      let observedInterval = 0;
+      let statusCalls = 0;
+      cloud.onStatus = async (id) => {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          // Checked before daemon.drain sets phase=draining, proving transitioningCounts drives 5 s polling.
+          observedInterval = runtime.controllerPollIntervalMs();
+        }
+        if (statusCalls === 2) {
+          await runtime.delete("dev", { anyway: true });
+        }
+        return cloud.machines.get(id) ?? makeControllerMachine({ id, name: "dev", power: "stopping" });
+      };
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "draining" });
+
+      await expect(runtime.sleep("dev")).rejects.toThrow(MachineNotFoundError);
+      expect(observedInterval).toBe(TRANSITION_POLL_MS);
+      runtime.stopPolling();
+    });
+
+    test("sleeping rejects immediately when a wake is already in flight locally, cancels on standby or starting, and times out cleanly", async () => {
+      const runtime = new MachineRuntime({
+        cloud,
+        daemon,
+        secrets,
+        stateStore,
+        clock: () => now,
+        sleep: async (ms) => {
+          now += ms;
+          await Promise.resolve();
+        },
+        sleepWaitPollMs: 10,
+        sleepWaitTimeoutMs: 30,
+      });
+      const created = await runtime.create({ name: "dev" });
+      await cloud.terminate(created.id);
+
+      // Concurrent wake in flight blocks sleep before cloud.status.
+      let releaseWake!: () => void;
+      const wakeGate = new Promise<void>((r) => {
+        releaseWake = r;
+      });
+      let wakeEntered!: () => void;
+      const wakeStarted = new Promise<void>((r) => {
+        wakeEntered = r;
+      });
+      cloud.onWake = async (id) => {
+        wakeEntered();
+        await wakeGate;
+        return { status: "running", machine: makeControllerMachine({ id, name: "dev" }) };
+      };
+      let statusChecksDuringWake = 0;
+      cloud.onStatus = async (id) => {
+        statusChecksDuringWake += 1;
+        return cloud.machines.get(id)!;
+      };
+      const waking = runtime.wake("dev");
+      await wakeStarted;
+      await expect(runtime.sleep("dev")).rejects.toThrow(ConflictError);
+      expect(statusChecksDuringWake).toBe(0);
+      releaseWake();
+      await waking;
+
+      // Cancel to standby fails with sleep_cancelled.
+      cloud.onStatus = undefined;
+      cloud.machines.set(created.id, makeControllerMachine({ id: created.id, name: "dev", power: "running" }));
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "standby" });
+      try {
+        await runtime.sleep("dev");
+        throw new Error("expected throw");
+      } catch (e) {
+        expect(e).toBeInstanceOf(ConflictError);
+        expect((e as ConflictError).code).toBe("sleep_cancelled");
+      }
+
+      // Transition to starting while waiting fails with sleep_cancelled.
+      let polls = 0;
+      cloud.onStatus = async (id) => {
+        polls += 1;
+        const m = cloud.machines.get(id)!;
+        return polls === 1 ? m : { ...m, power: "starting" };
+      };
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "draining" });
+      try {
+        await runtime.sleep("dev");
+        throw new Error("expected throw");
+      } catch (e) {
+        expect(e).toBeInstanceOf(ConflictError);
+        expect((e as ConflictError).code).toBe("sleep_cancelled");
+      }
+
+      // Staying stopping past sleepWaitTimeoutMs throws timeout error.
+      cloud.onStatus = async (id) => ({ ...cloud.machines.get(id)!, power: "stopping" });
+      await expect(runtime.sleep("dev")).rejects.toThrow(/did not finish sleeping/);
+
+      // Transient controller 500 during sleep wait is retried until stopped, while 404 fails fast.
+      cloud.machines.set(created.id, makeControllerMachine({ id: created.id, name: "dev", power: "running" }));
+      let transientPolls = 0;
+      cloud.onStatus = async (id) => {
+        transientPolls += 1;
+        const m = cloud.machines.get(id)!;
+        if (transientPolls === 1) return m;
+        if (transientPolls === 2) throw new CloudError(500, "http_500", "Internal Server Error");
+        const stopped: ControllerMachine = { ...m, power: "stopped", sandboxId: null, endpoints: null, stoppedAt: now };
+        cloud.machines.set(id, stopped);
+        return stopped;
+      };
+      const retriedSleep = await runtime.sleep("dev");
+      expect(retriedSleep.power).toBe("stopped");
+      expect(transientPolls).toBe(3);
+
+      cloud.machines.set(created.id, makeControllerMachine({ id: created.id, name: "dev", power: "running" }));
+      let notFoundPolls = 0;
+      cloud.onStatus = async (id) => {
+        notFoundPolls += 1;
+        if (notFoundPolls === 1) return cloud.machines.get(id)!;
+        throw new NotFoundError("gone");
+      };
+      await expect(runtime.sleep("dev")).rejects.toThrow(NotFoundError);
+      expect(notFoundPolls).toBe(2);
+
+      // Only network errors and HTTP 5xx are transient. A TypeError fails at once.
+      cloud.machines.set(created.id, makeControllerMachine({ id: created.id, name: "dev", power: "running" }));
+      let typeErrorPolls = 0;
+      cloud.onStatus = async (id) => {
+        typeErrorPolls += 1;
+        if (typeErrorPolls === 1) return cloud.machines.get(id)!;
+        throw new TypeError("cannot read properties of undefined");
+      };
+      await expect(runtime.sleep("dev")).rejects.toThrow(TypeError);
+      expect(typeErrorPolls).toBe(2);
+
+      cloud.machines.set(created.id, makeControllerMachine({ id: created.id, name: "dev", power: "running" }));
+      let networkPolls = 0;
+      cloud.onStatus = async (id) => {
+        networkPolls += 1;
+        const m = cloud.machines.get(id)!;
+        if (networkPolls === 1) return m;
+        if (networkPolls === 2) throw new ControllerTransportError("controller request GET /machines/m failed: ECONNRESET");
+        const stopped: ControllerMachine = { ...m, power: "stopped", sandboxId: null, endpoints: null, stoppedAt: now };
+        cloud.machines.set(id, stopped);
+        return stopped;
+      };
+      expect((await runtime.sleep("dev")).power).toBe("stopped");
+      expect(networkPolls).toBe(3);
+    });
+  });
+
+  describe("sleep and resize on one machine", () => {
+    function deferred(): { promise: Promise<void>; resolve: () => void } {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    }
+
+    test("resize refuses with busy while a sleep runs on the machine, and sleep refuses while a resize runs", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev", size: "small" });
+
+      // A sleep held in its daemon drain.
+      const sleepDrain = deferred();
+      daemon.drainHandler = async () => {
+        await sleepDrain.promise;
+        const m = cloud.machines.get(created.id)!;
+        cloud.machines.set(created.id, { ...m, power: "stopped", sandboxId: null, endpoints: null, stoppedAt: now });
+        return makeDaemonStatus({ phase: "stopping" });
+      };
+      const sleeping = runtime.sleep("dev");
+      await Promise.resolve();
+      await expect(runtime.resize("dev", "large")).rejects.toMatchObject({ code: "busy" });
+      expect(cloud.resizeCalls).toEqual([]);
+      sleepDrain.resolve();
+      expect((await sleeping).power).toBe("stopped");
+
+      // A resize held in its daemon drain.
+      cloud.machines.set(
+        created.id,
+        makeControllerMachine({ id: created.id, name: "dev", size: "small", power: "running", sandboxId: "sb-2" }),
+      );
+      const resizeDrain = deferred();
+      daemon.drainHandler = async () => {
+        await resizeDrain.promise;
+        throw new DaemonBusyError("agent working");
+      };
+      const resizing = runtime.resize("dev", "large");
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+      expect(daemon.drainCalls).toEqual([{ wakeAfter: false }, { wakeAfter: true }]);
+      await expect(runtime.sleep("dev")).rejects.toMatchObject({ code: "busy" });
+      expect(daemon.drainCalls).toHaveLength(2);
+      resizeDrain.resolve();
+      expect((await resizing).pendingSize).toBe("large");
+
+      // 2 sleeps at once both wait for the same stop.
+      cloud.machines.set(
+        created.id,
+        makeControllerMachine({ id: created.id, name: "dev", size: "small", power: "running", sandboxId: "sb-3" }),
+      );
+      const bothDrain = deferred();
+      daemon.drainHandler = async () => {
+        await bothDrain.promise;
+        const m = cloud.machines.get(created.id)!;
+        cloud.machines.set(created.id, { ...m, power: "stopped", sandboxId: null, endpoints: null, stoppedAt: now });
+        return makeDaemonStatus({ phase: "stopping" });
+      };
+      const first = runtime.sleep("dev");
+      const second = runtime.sleep("dev");
+      bothDrain.resolve();
+      expect((await first).power).toBe("stopped");
+      expect((await second).power).toBe("stopped");
+      cloud.machines.set(
+        created.id,
+        makeControllerMachine({ id: created.id, name: "dev", size: "small", power: "running", sandboxId: "sb-4", pendingSize: "large" }),
+      );
+
+      // With neither running, both work again.
+      daemon.drainHandler = undefined;
+      expect((await runtime.resize("dev", "small")).pendingSize).toBeNull();
+    });
+  });
+
+  describe("resize", () => {
+    test("a resize whose drain fails with a daemon or network error keeps the size queued and says so", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev", size: "small" });
+
+      daemon.drainHandler = async () => {
+        throw new DaemonError(500, "http_500", "daemon blew up");
+      };
+      const err = await runtime.resize("dev", "large").then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(ResizeQueuedError);
+      expect((err as Error).message).toBe(
+        "The new size large is queued for dev and applies at its next sleep. Draining it now failed: daemon blew up",
+      );
+      expect(cloud.machines.get(created.id)!.pendingSize).toBe("large");
+
+      daemon.drainHandler = async () => {
+        throw new Error("ECONNRESET");
+      };
+      await expect(runtime.resize("dev", "large")).rejects.toThrow(
+        "The new size large is queued for dev and applies at its next sleep. Draining it now failed: ECONNRESET",
+      );
+
+      // A delete during the drain reports the machine as gone, not as a queued resize.
+      daemon.drainHandler = async () => {
+        await runtime.delete("dev", { anyway: true });
+        return makeDaemonStatus({ phase: "draining" });
+      };
+      await expect(runtime.resize("dev", "large")).rejects.toBeInstanceOf(MachineNotFoundError);
+    });
+
+    test("resizing a stopped machine sets pendingSize on controller without calling daemon", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev", size: "small" });
+      await cloud.terminate(created.id);
+
+      const resized = await runtime.resize("dev", "large");
+      expect(resized.power).toBe("stopped");
+      expect(resized.size).toBe("small");
+      expect(resized.pendingSize).toBe("large");
+      expect(cloud.resizeCalls).toEqual([{ machineId: created.id, size: "large" }]);
+      expect(daemon.drainCalls).toEqual([]);
+    });
+
+    test("resizing an idle running machine drains with wakeAfter true, waits for new sandbox, and updates local size", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev", size: "small" });
+      const oldSb = created.sandboxId!;
+
+      let polls = 0;
+      cloud.onStatus = async (id) => {
+        polls += 1;
+        const m = cloud.machines.get(id)!;
+        if (polls === 1) return { ...m, power: "running", sandboxId: oldSb, pendingSize: "large" };
+        if (polls === 2) return { ...m, power: "stopping", pendingSize: "large" };
+        if (polls === 3) {
+          cloud.ops.set("op_sleep_1", { id: "op_sleep_1", kind: "sleep", machineId: id, status: "running", error: null });
+          return { ...m, power: "stopped", sandboxId: null, endpoints: null, pendingSize: "large", lastSleepOpId: "op_sleep_1" };
+        }
+        if (polls === 4) {
+          return { ...m, power: "starting", sandboxId: null, endpoints: null, pendingSize: "large", lastSleepOpId: "op_sleep_1" };
+        }
+        const woken: ControllerMachine = {
+          ...m,
+          size: "large",
+          pendingSize: null,
+          power: "running",
+          sandboxId: "sb-resized-2",
+          endpoints: makeEndpoints("resized-2"),
+          lastSleepOpId: "op_sleep_1",
+        };
+        cloud.machines.set(id, woken);
+        return woken;
+      };
+      let daemonStatusPolls = 0;
+      daemon.statusHandler = async () => {
+        daemonStatusPolls += 1;
+        if (daemonStatusPolls === 1) {
+          return makeDaemonStatus({ sandboxId: oldSb, phase: "draining" });
+        }
+        return makeDaemonStatus({ sandboxId: "sb-resized-2", phase: "active" });
+      };
+      daemon.activityHandler = async () => makeDaemonStatus({ sandboxId: "sb-resized-2", phase: "active" });
+
+      const resized = await runtime.resize("dev", "large");
+      expect(daemon.drainCalls).toEqual([{ wakeAfter: true }]);
+      expect(resized.power).toBe("running");
+      expect(resized.size).toBe("large");
+      expect(resized.pendingSize).toBeNull();
+      expect(resized.sandboxId).toBe("sb-resized-2");
+      expect(resized.sandboxId).not.toBe(oldSb);
+      expect(stateStore.load().machines[0]!.size).toBe("large");
+    });
+
+    test("resizing a working machine keeps pendingSize queued when daemon returns 409 busy", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev", size: "small" });
+      daemon.drainHandler = async () => {
+        throw new DaemonBusyError("agent working");
+      };
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "active", busy: true, workingThreads: 1 });
+
+      const resized = await runtime.resize("dev", "large");
+      expect(resized.power).toBe("running");
+      expect(resized.size).toBe("small");
+      expect(resized.pendingSize).toBe("large");
+      expect(resized.sandboxId).toBe(created.sandboxId);
+    });
+
+    test("resizing an idle machine when activity cancels drain returns running view with pendingSize still queued", async () => {
+      const runtime = makeRuntime();
+      await runtime.create({ name: "dev", size: "small" });
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "active", busy: true });
+
+      const resized = await runtime.resize("dev", "large");
+      expect(resized.power).toBe("running");
+      expect(resized.size).toBe("small");
+      expect(resized.pendingSize).toBe("large");
+    });
+
+    test("resizing an idle machine waits past running sleep op on stopped and reports wakeSkipped once op ends", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev", size: "small" });
+
+      let opReads = 0;
+      cloud.onOp = async (opId) => {
+        opReads += 1;
+        if (opReads === 1) {
+          return { id: opId, kind: "sleep", machineId: created.id, status: "running", error: null };
+        }
+        return {
+          id: opId,
+          kind: "sleep",
+          machineId: created.id,
+          status: "done",
+          error: null,
+          mode: "disk",
+          wakeOpId: null,
+          wakeSkipped: "too_soon",
+        };
+      };
+      cloud.onStatus = async (id) => {
+        const m = cloud.machines.get(id)!;
+        const stopped: ControllerMachine = {
+          ...m,
+          power: "stopped",
+          sandboxId: null,
+          endpoints: null,
+          pendingSize: "large",
+          lastSleepOpId: "op_sleep_skip",
+        };
+        cloud.machines.set(id, stopped);
+        return stopped;
+      };
+
+      const resized = await runtime.resize("dev", "large");
+      expect(opReads).toBe(2);
+      expect(resized.power).toBe("stopped");
+      expect(resized.size).toBe("small");
+      expect(resized.pendingSize).toBe("large");
+      expect(resized.wakeSkipped).toBe("too_soon");
+    });
+
+    test("resizing an idle machine surfaces wakeOp failure instead of timing out", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev", size: "small" });
+      cloud.ops.set("op_sleep_wakefail", {
+        id: "op_sleep_wakefail",
+        kind: "sleep",
+        machineId: created.id,
+        status: "done",
+        error: null,
+        mode: "disk",
+        wakeOpId: "op_wake_failed",
+      });
+      cloud.ops.set("op_wake_failed", {
+        id: "op_wake_failed",
+        kind: "wake",
+        machineId: created.id,
+        status: "failed",
+        error: "BootFailed: daemon did not answer",
+      });
+      cloud.onStatus = async (id) => ({
+        ...cloud.machines.get(id)!,
+        power: "stopped",
+        sandboxId: null,
+        endpoints: null,
+        pendingSize: "large",
+        lastSleepOpId: "op_sleep_wakefail",
+        error: "BootFailed: daemon did not answer",
+      });
+
+      await expect(runtime.resize("dev", "large")).rejects.toThrow(OpFailedError);
+    });
+
+    test("resizing to current size clears pendingSize without sleeping the machine", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev", size: "small" });
+      cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, pendingSize: "large" });
+
+      const resized = await runtime.resize("dev", "small");
+      expect(resized.size).toBe("small");
+      expect(resized.pendingSize).toBeNull();
+      expect(daemon.drainCalls).toEqual([]);
+    });
+
+    test("resizing a starting or stopping machine sets pendingSize without calling daemon", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev", size: "small" });
+
+      for (const power of ["starting", "stopping"] as const) {
+        cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, power });
+        const resized = await runtime.resize("dev", "large");
+        expect(resized.power).toBe(power);
+        expect(resized.pendingSize).toBe("large");
+      }
+      expect(daemon.drainCalls).toEqual([]);
+    });
+
+    test("resizing rejects invalid size before calling controller", async () => {
+      const runtime = makeRuntime();
+      await runtime.create({ name: "dev", size: "small" });
+
+      await expect(runtime.resize("dev", "huge")).rejects.toThrow(MachineValidationError);
+      expect(cloud.resizeCalls).toEqual([]);
+    });
+
+    test("resizing handles sandbox ending during drain, stale lastSleepOpId grace fallback, failed sleep op and wake error", async () => {
+      const runtime = new MachineRuntime({
+        cloud,
+        daemon,
+        secrets,
+        stateStore,
+        clock: () => now,
+        sleep: async (ms) => {
+          now += ms;
+          await Promise.resolve();
+        },
+        sleepWaitPollMs: 10,
+        sleepWaitTimeoutMs: 200,
+        wakeAfterGraceMs: 20,
+      });
+      const created = await runtime.create({ name: "dev", size: "small" });
+
+      // 1. SandboxEndedError during drain refreshes controller status and returns stopped view.
+      daemon.drainHandler = async () => {
+        cloud.machines.set(created.id, {
+          ...cloud.machines.get(created.id)!,
+          power: "stopped",
+          sandboxId: null,
+          endpoints: null,
+          pendingSize: "large",
+        });
+        throw new SandboxEndedError("sandbox ended");
+      };
+      const endedResize = await runtime.resize("dev", "large");
+      expect(endedResize.power).toBe("stopped");
+      expect(endedResize.pendingSize).toBe("large");
+
+      // 2. Stale lastSleepOpId matching prevSleepOpId is ignored and falls back to wakeAfterGraceMs.
+      daemon.drainHandler = undefined;
+      cloud.machines.set(
+        created.id,
+        makeControllerMachine({
+          id: created.id,
+          name: "dev",
+          size: "small",
+          power: "running",
+          sandboxId: "sb-stale-test",
+          lastSleepOpId: "op_sleep_old",
+        }),
+      );
+      cloud.ops.set("op_sleep_old", {
+        id: "op_sleep_old",
+        kind: "sleep",
+        machineId: created.id,
+        status: "done",
+        error: null,
+        wakeSkipped: "stale_should_not_be_used",
+      });
+      cloud.onStatus = async (id) => ({
+        ...cloud.machines.get(id)!,
+        power: "stopped",
+        sandboxId: null,
+        endpoints: null,
+        pendingSize: "large",
+        lastSleepOpId: "op_sleep_old",
+      });
+      const graceResult = await runtime.resize("dev", "large");
+      expect(graceResult.power).toBe("stopped");
+      expect(graceResult.wakeSkipped).toBeUndefined();
+
+      // 3. Failed sleep op throws error.
+      cloud.machines.set(
+        created.id,
+        makeControllerMachine({ id: created.id, name: "dev", size: "small", power: "running", sandboxId: "sb-fail-sleep" }),
+      );
+      cloud.ops.set("op_sleep_err", {
+        id: "op_sleep_err",
+        kind: "sleep",
+        machineId: created.id,
+        status: "failed",
+        error: "snapshot boom",
+      });
+      cloud.onStatus = async (id) => ({
+        ...cloud.machines.get(id)!,
+        power: "stopped",
+        sandboxId: null,
+        endpoints: null,
+        pendingSize: "large",
+        lastSleepOpId: "op_sleep_err",
+      });
+      await expect(runtime.resize("dev", "large")).rejects.toThrow(/snapshot boom/);
+
+      // 4. Stopped with current.error and no new lastSleepOpId throws wake error.
+      cloud.machines.set(
+        created.id,
+        makeControllerMachine({ id: created.id, name: "dev", size: "small", power: "running", sandboxId: "sb-wake-err" }),
+      );
+      cloud.onStatus = async (id) => ({
+        ...cloud.machines.get(id)!,
+        power: "stopped",
+        sandboxId: null,
+        endpoints: null,
+        pendingSize: "large",
+        lastSleepOpId: null,
+        error: "VM failed to start",
+      });
+      await expect(runtime.resize("dev", "large")).rejects.toThrow(/VM failed to start/);
+
+      // 5. Transient controller 500 during resize wait is retried until the new sandbox runs.
+      cloud.machines.set(
+        created.id,
+        makeControllerMachine({ id: created.id, name: "dev", size: "small", power: "running", sandboxId: "sb-r500" }),
+      );
+      let resizePolls = 0;
+      cloud.onStatus = async (id) => {
+        resizePolls += 1;
+        if (resizePolls === 1) throw new CloudError(500, "http_500", "Internal Server Error");
+        const woken: ControllerMachine = {
+          ...cloud.machines.get(id)!,
+          size: "large",
+          pendingSize: null,
+          power: "running",
+          sandboxId: "sb-r500-new",
+          endpoints: makeEndpoints("r500-new"),
+        };
+        cloud.machines.set(id, woken);
+        return woken;
+      };
+      daemon.statusHandler = async () => makeDaemonStatus({ sandboxId: "sb-r500-new", phase: "active" });
+      daemon.activityHandler = async () => makeDaemonStatus({ sandboxId: "sb-r500-new", phase: "active" });
+      const retriedResize = await runtime.resize("dev", "large");
+      expect(retriedResize.size).toBe("large");
+      expect(retriedResize.sandboxId).toBe("sb-r500-new");
+      expect(resizePolls).toBe(2);
+    });
   });
 });

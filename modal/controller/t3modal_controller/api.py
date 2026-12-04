@@ -72,6 +72,10 @@ class WakeMachine(BaseModel):
     force: bool = False  # as for a create
 
 
+class ResizeMachine(BaseModel):
+    size: str
+
+
 def signed_path(scope: dict[str, Any]) -> str:
     """The path and query string as the client sent them, which is what the daemon signs. An ASGI
     server may leave raw_path out or set it to None, so the decoded path is the fallback."""
@@ -82,7 +86,7 @@ def signed_path(scope: dict[str, Any]) -> str:
 
 def machine_view(m) -> dict[str, Any]:
     doc = m.to_json()
-    keys = ("id", "name", "size", "power", "sandboxId", "endpoints", "images", "failedImages", "restoredFromPrevious", "stoppedAt", "error", "lastHeartbeatAt", "nextDueAt", "keepAwakeUntil", "memoryFallbacks", "lastSleep")
+    keys = ("id", "name", "size", "pendingSize", "power", "sandboxId", "endpoints", "images", "failedImages", "restoredFromPrevious", "stoppedAt", "error", "lastHeartbeatAt", "nextDueAt", "keepAwakeUntil", "memoryFallbacks", "lastSleep", "lastSleepOpId")
     return {k: doc[k] for k in keys}
 
 
@@ -249,6 +253,16 @@ def create_api(
             return JSONResponse({"error": "not_running", "message": str(e)}, status_code=409)
         except ConnectFailed as e:
             return JSONResponse({"error": "connect_failed", "message": str(e)}, status_code=502)
+        if m is None:
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        return machine_view(m)
+
+    @api.post("/machines/{machine_id}/resize")
+    def resize(machine_id: str, body: ResizeMachine):
+        try:
+            m = controller.resize(machine_id, size=body.size)
+        except UnknownSize as e:
+            return JSONResponse({"error": "unknown_size", "message": str(e)}, status_code=400)
         if m is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
         return machine_view(m)

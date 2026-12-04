@@ -11,6 +11,7 @@ import type {
   CreateMachineResponse,
   DaemonStatus,
   ProvisionAnswer,
+  Size,
   T3EnvironmentDescriptor,
   UsageReport,
   WakeMachineResponse,
@@ -22,9 +23,9 @@ import {
   type CreateMachineRequest,
   type ListMachinesResult,
 } from "../cloud/index.ts";
-import type { DaemonClient } from "../daemon/index.ts";
+import { DaemonBusyError, DaemonError, DaemonLockedOutError, type DaemonClient } from "../daemon/index.ts";
 import type { SecretStore } from "../keychain/index.ts";
-import { MachineRuntime } from "../machines/index.ts";
+import { MachineRuntime, ResizeQueuedError } from "../machines/index.ts";
 import { StateStore } from "../state/index.ts";
 import { MAX_LOCAL_API_BODY_BYTES, startLocalApi, type LocalApiServer } from "./index.ts";
 
@@ -114,6 +115,13 @@ function makeFakeDeps(dir: string) {
       if (!m) throw new NotFoundError("not found");
       return m;
     },
+    async resize(machineId: string, size: Size) {
+      const m = machines.get(machineId);
+      if (!m) throw new NotFoundError("not found");
+      const updated: ControllerMachine = { ...m, pendingSize: size === m.size ? null : size };
+      machines.set(machineId, updated);
+      return updated;
+    },
     async terminate(machineId: string) {
       const m = machines.get(machineId);
       if (!m) throw new NotFoundError("not found");
@@ -181,6 +189,29 @@ function makeFakeDeps(dir: string) {
     },
     async activity() {
       return daemon.status({ endpoint: { url: "", token: "" }, machineSecret: "" });
+    },
+    async drain(_target, opts = {}) {
+      if (workingThreads > 0) {
+        throw new DaemonBusyError("agent working");
+      }
+      for (const [id, m] of machines.entries()) {
+        if (opts.wakeAfter && m.pendingSize) {
+          machines.set(id, {
+            ...m,
+            size: m.pendingSize,
+            pendingSize: null,
+            power: "running",
+            sandboxId: `sb-resized-${++seq}`,
+            endpoints: {
+              t3: { url: `https://t3-resized-${seq}.modal.host`, token: `secret-connect-resized-t3-${seq}` },
+              daemon: { url: `https://daemon-resized-${seq}.modal.host`, token: `secret-connect-resized-daemon-${seq}` },
+            },
+          });
+        } else {
+          machines.set(id, { ...m, power: "stopped", sandboxId: null, endpoints: null });
+        }
+      }
+      return { ...(await daemon.status({ endpoint: { url: "", token: "" }, machineSecret: "" })), phase: "draining" };
     },
     async t3Environment(): Promise<T3EnvironmentDescriptor> {
       return { environmentId: "env_1" };
@@ -417,5 +448,110 @@ describe("Local API", () => {
     expect((await fetch(`${base}/machines/dev`, { method: "DELETE", headers, body: JSON.stringify({ anyway: "yes" }) })).status).toBe(400);
     // Malformed URI encoding.
     expect((await fetch(`${base}/machines/%E0%A4%A`, { headers })).status).toBe(400);
+  });
+
+  test("serves POST /machines/{name}/sleep and POST /machines/{name}/resize with validation, auth, origin check and error mapping", async () => {
+    const deps = makeFakeDeps(dir);
+    const token = "tok-sleep-resize";
+    server = startLocalApi({ runtime: deps.runtime, apiToken: token, port: 0 });
+    const base = `http://127.0.0.1:${server.port}`;
+    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+    expect(
+      (await fetch(`${base}/machines`, { method: "POST", headers, body: JSON.stringify({ name: "dev", size: "small" }) })).status,
+    ).toBe(201);
+
+    // Origin header rejected on sleep and resize.
+    expect(
+      (await fetch(`${base}/machines/dev/sleep`, { method: "POST", headers: { ...headers, Origin: "https://evil.example" } })).status,
+    ).toBe(403);
+    expect(
+      (
+        await fetch(`${base}/machines/dev/resize`, {
+          method: "POST",
+          headers: { ...headers, Origin: "https://evil.example" },
+          body: JSON.stringify({ size: "large" }),
+        })
+      ).status,
+    ).toBe(403);
+
+    // Invalid resize body or size -> 400.
+    expect((await fetch(`${base}/machines/dev/resize`, { method: "POST", headers })).status).toBe(400);
+    const nonStringSize = await fetch(`${base}/machines/dev/resize`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ size: 123 }),
+    });
+    expect(nonStringSize.status).toBe(400);
+    expect(await nonStringSize.json()).toMatchObject({ error: "bad_request" });
+    const badSize = await fetch(`${base}/machines/dev/resize`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ size: "giant" }),
+    });
+    expect(badSize.status).toBe(400);
+    expect(await badSize.json()).toMatchObject({ error: "unknown_size" });
+
+    // Unknown machine -> 404.
+    expect((await fetch(`${base}/machines/missing/sleep`, { method: "POST", headers })).status).toBe(404);
+    expect(
+      (await fetch(`${base}/machines/missing/resize`, { method: "POST", headers, body: JSON.stringify({ size: "large" }) })).status,
+    ).toBe(404);
+
+    // Working machine: sleep -> 409 busy, resize -> 200 with pendingSize queued.
+    deps.setWorkingThreads(1);
+    const busySleep = await fetch(`${base}/machines/dev/sleep`, { method: "POST", headers });
+    expect(busySleep.status).toBe(409);
+    expect(await busySleep.json()).toMatchObject({ error: "busy" });
+
+    const queuedResize = await fetch(`${base}/machines/dev/resize`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ size: "large" }),
+    });
+    expect(queuedResize.status).toBe(200);
+    expect(await queuedResize.json()).toMatchObject({ size: "small", pendingSize: "large", power: "running" });
+
+    // Idle machine: resize -> 200 at new size with no secrets leaked, sleep -> 200 stopped.
+    deps.setWorkingThreads(0);
+    const appliedResize = await fetch(`${base}/machines/dev/resize`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ size: "default" }),
+    });
+    expect(appliedResize.status).toBe(200);
+    const resizedText = await appliedResize.text();
+    expect(resizedText).not.toContain("secret-connect");
+    expect(JSON.parse(resizedText)).toMatchObject({ size: "default", pendingSize: null, power: "running" });
+
+    const slept = await fetch(`${base}/machines/dev/sleep`, { method: "POST", headers });
+    expect(slept.status).toBe(200);
+    expect(await slept.json()).toMatchObject({ power: "stopped" });
+
+    // DaemonLockedOutError maps to 429 with Retry-After, and generic DaemonError maps to 502.
+    deps.runtime.sleep = async () => {
+      throw new DaemonLockedOutError(45, "locked out");
+    };
+    const lockedRes = await fetch(`${base}/machines/dev/sleep`, { method: "POST", headers });
+    expect(lockedRes.status).toBe(429);
+    expect(lockedRes.headers.get("retry-after")).toBe("45");
+
+    deps.runtime.sleep = async () => {
+      throw new DaemonError(500, "daemon_boom", "boom");
+    };
+    const errRes = await fetch(`${base}/machines/dev/sleep`, { method: "POST", headers });
+    expect(errRes.status).toBe(502);
+    expect(await errRes.json()).toMatchObject({ error: "daemon_boom" });
+
+    // A resize queued on the controller whose drain failed maps to 502 resize_queued.
+    deps.runtime.resize = async () => {
+      throw new ResizeQueuedError("dev", "large", new DaemonError(500, "daemon_boom", "boom"));
+    };
+    const queuedErr = await fetch(`${base}/machines/dev/resize`, { method: "POST", headers, body: JSON.stringify({ size: "large" }) });
+    expect(queuedErr.status).toBe(502);
+    expect(await queuedErr.json()).toEqual({
+      error: "resize_queued",
+      message: "The new size large is queued for dev and applies at its next sleep. Draining it now failed: boom",
+    });
   });
 });

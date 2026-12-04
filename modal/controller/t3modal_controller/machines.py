@@ -123,6 +123,7 @@ class Machine:
     wake_log: list[int] = field(default_factory=list)  # ms since epoch of the timer's recent due wakes, newest first
     wake_after_log: list[int] = field(default_factory=list)  # ms since epoch of recent wakeAfter wakes, newest first
     last_sleep: LastSleep | None = None  # sequence and ack status of the last sleep (§6.2)
+    last_sleep_op_id: str | None = None  # the operation id of the last committed sleep, for wakeAfter tracking
     cost_by_day: dict[str, float] = field(default_factory=dict)  # UTC day "YYYY-MM-DD" -> dollars, from per-tag stats (§6.4)
     stats_until: int | None = None  # ms since epoch, the end of the last stats that reached cost_by_day
     pending_size: str | None = None  # applied at the next wake (§9.5)
@@ -161,6 +162,7 @@ class Machine:
             "wakeLog": list(self.wake_log),
             "wakeAfterLog": list(self.wake_after_log),
             "lastSleep": None if self.last_sleep is None else self.last_sleep.to_json(),
+            "lastSleepOpId": self.last_sleep_op_id,
             "costByDay": dict(self.cost_by_day),
             "statsUntil": self.stats_until,
             "pendingSize": self.pending_size,
@@ -200,6 +202,7 @@ class Machine:
             wake_log=list(doc.get("wakeLog", [])),
             wake_after_log=list(doc.get("wakeAfterLog", [])),
             last_sleep=None if doc.get("lastSleep") is None else LastSleep.from_json(doc["lastSleep"]),
+            last_sleep_op_id=doc.get("lastSleepOpId"),
             cost_by_day=dict(doc.get("costByDay", {})),
             stats_until=doc.get("statsUntil"),
             pending_size=doc.get("pendingSize"),
@@ -226,13 +229,16 @@ def started(
     restored: bool = False,
     credentials: dict[str, int] | None = None,
     op_id: str | None = None,
+    size: str | None = None,
 ) -> Machine:
     """failed holds the newer images this wake couldn't boot. They move to failed_images, so a later
     sleep can't prune the image that did boot in their favour. restored marks a memory restore, which
     continues the memory chain. A fresh boot ends it and records credentials, the set time of each
-    credential Secret it got."""
+    credential Secret it got. size names the size this sandbox actually booted with."""
     if m.power != "starting" or (op_id is not None and m.start_op_id != op_id):
         raise IllegalTransition(f"machine {m.id} is {m.power} with operation {m.start_op_id}, not starting with {op_id}")
+    actual_size = m.size if size is None else size
+    pending_size = None if m.pending_size == actual_size else m.pending_size
     run = {
         "sandboxId": sandbox_id,
         "start": now_ms,
@@ -242,6 +248,8 @@ def started(
     }
     return replace(
         m,
+        size=actual_size,
+        pending_size=pending_size,
         power="running",
         sandbox_id=sandbox_id,
         started_at=now_ms,
@@ -338,7 +346,17 @@ def slept(m: Machine, *, image: Image, now_ms: int, last_sleep: LastSleep | None
         sleep_op_id=None,
         sleep_sequence=None,
         last_sleep=last_sleep,
+        last_sleep_op_id=m.sleep_op_id,
     )
+
+
+def resized(m: Machine, *, size: str) -> Machine:
+    """Sets pending_size for the next wake, or clears it when size matches the current size. While
+    starting with an earlier pending_size in flight, keeps size as pending_size so a boot already
+    running at the earlier pending_size still records the requested revert."""
+    if size == m.size and not (m.power == "starting" and m.pending_size is not None):
+        return replace(m, pending_size=None)
+    return replace(m, pending_size=size)
 
 
 def in_memory_chain(m: Machine, *, now_ms: int) -> bool:
@@ -396,6 +414,7 @@ def memory_slept(m: Machine, *, snapshot_id: str, now_ms: int, last_sleep: LastS
         sleep_op_id=None,
         sleep_sequence=None,
         last_sleep=last_sleep,
+        last_sleep_op_id=m.sleep_op_id,
     )
 
 
@@ -420,6 +439,7 @@ def memory_sleep_failed(m: Machine, *, now_ms: int, last_sleep: LastSleep | None
         sleep_op_id=None,
         sleep_sequence=None,
         last_sleep=last_sleep,
+        last_sleep_op_id=m.sleep_op_id,
     )
 
 
@@ -511,6 +531,7 @@ def terminated(m: Machine, *, now_ms: int) -> Machine:
         disk_saved=False,
         sleep_op_id=None,
         sleep_sequence=None,
+        last_sleep_op_id=None,
     )
 
 

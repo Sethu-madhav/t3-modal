@@ -39,6 +39,7 @@ export type Cloud = {
   wake(machineId: string, opts?: { force?: boolean }): Promise<WakeMachineResponse>;
   checkpoint(machineId: string): Promise<{ opId: string }>;
   endpoints(machineId: string): Promise<ControllerMachine>;
+  resize(machineId: string, size: Size): Promise<ControllerMachine>;
   terminate(machineId: string): Promise<ControllerMachine>;
   delete(machineId: string): Promise<void>;
   status(machineId: string): Promise<ControllerMachine>;
@@ -58,6 +59,14 @@ export class CloudError extends Error {
     this.name = "CloudError";
     this.status = status;
     this.code = code;
+  }
+}
+
+/** The controller sent no response, or one whose body couldn't be read, such as after a reset. */
+export class ControllerTransportError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ControllerTransportError";
   }
 }
 
@@ -237,6 +246,15 @@ export class ControllerCloud implements Cloud {
     return body;
   }
 
+  async resize(machineId: string, size: Size): Promise<ControllerMachine> {
+    const { body } = await this.requestJson<ControllerMachine>(
+      "POST",
+      `/machines/${encodeURIComponent(machineId)}/resize`,
+      { size },
+    );
+    return body;
+  }
+
   async terminate(machineId: string): Promise<ControllerMachine> {
     const { body } = await this.requestJson<ControllerMachine>(
       "POST",
@@ -383,7 +401,7 @@ export class ControllerCloud implements Cloud {
       return await this.fetchFn(`${this.baseUrl}${path}`, init);
     } catch (e) {
       const detail = this.redact(e instanceof Error ? e.message : String(e));
-      throw new Error(`controller request ${method} ${path} failed: ${detail}`);
+      throw new ControllerTransportError(`controller request ${method} ${path} failed: ${detail}`);
     }
   }
 
@@ -404,7 +422,7 @@ export class ControllerCloud implements Cloud {
       text = await res.text();
     } catch (e) {
       const detail = this.redact(e instanceof Error ? e.message : String(e));
-      throw new Error(`reading controller response failed: ${detail}`);
+      throw new ControllerTransportError(`reading controller response failed: ${detail}`);
     }
     let parsed: unknown = null;
     if (text !== "") {

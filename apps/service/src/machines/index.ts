@@ -12,8 +12,16 @@ import type {
   MachinePower,
   Size,
 } from "@t3modal/shared";
-import { ConflictError, NotFoundError, redactSecrets, type Cloud } from "../cloud/index.ts";
 import {
+  CloudError,
+  ConflictError,
+  ControllerTransportError,
+  NotFoundError,
+  redactSecrets,
+  type Cloud,
+} from "../cloud/index.ts";
+import {
+  DaemonBusyError,
   DaemonError,
   DaemonRestartingError,
   DaemonUnauthorizedError,
@@ -35,6 +43,9 @@ const DEFAULT_BOOT_POLL_MS = 2_000;
 const DEFAULT_BOOT_TIMEOUT_MS = 180_000;
 const DEFAULT_STOP_WAIT_POLL_MS = 2_000;
 const DEFAULT_STOP_WAIT_TIMEOUT_MS = 120_000;
+const DEFAULT_SLEEP_WAIT_POLL_MS = 2_000;
+const DEFAULT_SLEEP_WAIT_TIMEOUT_MS = 12 * 60_000;
+const DEFAULT_WAKE_AFTER_GRACE_MS = 15_000;
 
 export class MachineValidationError extends Error {
   readonly code: string;
@@ -78,6 +89,7 @@ export type MachineView = {
   id: string;
   name: string;
   size: Size;
+  pendingSize: Size | null;
   t3Version: string;
   power: MachinePower;
   port: number;
@@ -91,6 +103,21 @@ export type MachineView = {
   error: string | null;
   memoryFallbacks: number;
   daemon: MachineDaemonSummary | null;
+};
+
+/** A resize set pendingSize on the controller, but draining the idle machine to apply it now failed. */
+export class ResizeQueuedError extends Error {
+  readonly code = "resize_queued";
+
+  constructor(name: string, size: Size, cause: unknown) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(`The new size ${size} is queued for ${name} and applies at its next sleep. Draining it now failed: ${detail}`);
+    this.name = "ResizeQueuedError";
+  }
+}
+
+export type ResizeView = MachineView & {
+  wakeSkipped?: string;
 };
 
 export type CreateOptions = {
@@ -122,6 +149,9 @@ export type MachineRuntimeOptions = {
   bootTimeoutMs?: number;
   stopWaitPollMs?: number;
   stopWaitTimeoutMs?: number;
+  sleepWaitPollMs?: number;
+  sleepWaitTimeoutMs?: number;
+  wakeAfterGraceMs?: number;
   log?: (line: string) => void;
 };
 
@@ -161,6 +191,9 @@ export class MachineRuntime {
   private readonly bootTimeoutMs: number;
   private readonly stopWaitPollMs: number;
   private readonly stopWaitTimeoutMs: number;
+  private readonly sleepWaitPollMs: number;
+  private readonly sleepWaitTimeoutMs: number;
+  private readonly wakeAfterGraceMs: number;
   private readonly log: (line: string) => void;
 
   /** Connect endpoints stay strictly in memory only (§8.5, ADR 0003). */
@@ -171,6 +204,9 @@ export class MachineRuntime {
   private readonly activeOps = new Set<string>();
   private readonly creatingNames = new Set<string>();
   private readonly deletedIds = new Set<string>();
+  private readonly transitioningCounts = new Map<string, number>();
+  // Which of sleep and resize runs on each machine, so one can refuse while the other runs.
+  private readonly powerCommands = new Map<string, { command: "sleep" | "resize"; count: number }>();
   private readonly inflightWakes = new Map<string, { force: boolean; promise: Promise<MachineView> }>();
 
   private controllerRevision: string | null = null;
@@ -195,6 +231,9 @@ export class MachineRuntime {
     this.bootTimeoutMs = opts.bootTimeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS;
     this.stopWaitPollMs = opts.stopWaitPollMs ?? DEFAULT_STOP_WAIT_POLL_MS;
     this.stopWaitTimeoutMs = opts.stopWaitTimeoutMs ?? DEFAULT_STOP_WAIT_TIMEOUT_MS;
+    this.sleepWaitPollMs = opts.sleepWaitPollMs ?? DEFAULT_SLEEP_WAIT_POLL_MS;
+    this.sleepWaitTimeoutMs = opts.sleepWaitTimeoutMs ?? DEFAULT_SLEEP_WAIT_TIMEOUT_MS;
+    this.wakeAfterGraceMs = opts.wakeAfterGraceMs ?? DEFAULT_WAKE_AFTER_GRACE_MS;
     this.log = opts.log ?? (() => {});
   }
 
@@ -352,6 +391,153 @@ export class MachineRuntime {
     return promise;
   }
 
+  /** Asks the daemon to drain now and waits until the controller reports stopped (§9.3). */
+  async sleep(nameOrId: string): Promise<MachineView> {
+    const record = this.resolveRecord(nameOrId);
+    if (this.activeOps.has(record.id) || this.inflightWakes.has(record.id)) {
+      throw new ConflictError("busy", `machine ${record.id} is currently starting`);
+    }
+
+    this.beginPowerCommand(record, "sleep");
+    try {
+      const remote = await this.cloud.status(record.id);
+      if (this.isDeleted(record.id)) {
+        throw new MachineNotFoundError(record.id);
+      }
+      this.applyControllerMachine(remote);
+
+      if (remote.power === "stopped") {
+        return this.get(record.id);
+      }
+      if (remote.power === "starting") {
+        throw new ConflictError("busy", `machine ${record.id} is starting`);
+      }
+
+      const machineSecret = await this.secrets.get(secretKeys.machineSecret(record.id));
+      if (remote.power === "stopping") {
+        await this.waitForSleepToFinish(record, machineSecret);
+        return this.get(record.id);
+      }
+
+      if (machineSecret === null) {
+        throw new Error(`machine secret for ${record.id} is missing from Keychain`);
+      }
+      if (remote.endpoints === null) {
+        throw new Error(`machine ${record.id} has no connect endpoints`);
+      }
+
+      try {
+        const drained = await this.daemon.drain(this.makeDaemonTarget(record.id, machineSecret), { wakeAfter: false });
+        if (this.isDeleted(record.id)) {
+          throw new MachineNotFoundError(record.id);
+        }
+        this.daemonStatuses.set(record.id, drained);
+        this.rescheduleControllerPoll();
+      } catch (err) {
+        if (err instanceof DaemonBusyError) {
+          let st: DaemonStatus;
+          try {
+            st = await this.daemon.status(this.makeDaemonTarget(record.id, machineSecret));
+          } catch (statusErr) {
+            if (statusErr instanceof SandboxEndedError) {
+              this.endpoints.delete(record.id);
+              this.daemonStatuses.delete(record.id);
+              await this.waitForSleepToFinish(record, machineSecret);
+              return this.get(record.id);
+            }
+            throw new ConflictError("busy", `machine ${record.name} is busy and cannot sleep right now`);
+          }
+          this.daemonStatuses.set(record.id, st);
+          if (st.phase !== "quiescing" && st.phase !== "stopping") {
+            throw new ConflictError("busy", `machine ${record.name} is busy and cannot sleep right now`);
+          }
+        } else if (err instanceof SandboxEndedError) {
+          this.endpoints.delete(record.id);
+          this.daemonStatuses.delete(record.id);
+        } else {
+          throw err;
+        }
+      }
+
+      await this.waitForSleepToFinish(record, machineSecret);
+      return this.get(record.id);
+    } finally {
+      this.endPowerCommand(record.id);
+    }
+  }
+
+  /**
+   * Sets pendingSize on the controller: a sleeping machine gets it at next wake, an idle running
+   * machine sleeps with wakeAfter and wakes at the new size, and a working machine gets it after
+   * its next sleep (§9.5).
+   */
+  async resize(nameOrId: string, rawSize: string): Promise<ResizeView> {
+    const targetSize = validateMachineSize(rawSize);
+    const record = this.resolveRecord(nameOrId);
+
+    this.beginPowerCommand(record, "resize");
+    try {
+      const updated = await this.cloud.resize(record.id, targetSize);
+      if (this.isDeleted(record.id)) {
+        throw new MachineNotFoundError(record.id);
+      }
+      this.applyControllerMachine(updated);
+
+      if (
+        updated.pendingSize === null ||
+        updated.power !== "running" ||
+        updated.sandboxId === null ||
+        updated.endpoints === null
+      ) {
+        return this.get(record.id);
+      }
+
+      const machineSecret = await this.secrets.get(secretKeys.machineSecret(record.id));
+      if (machineSecret === null) {
+        throw new Error(`machine secret for ${record.id} is missing from Keychain`);
+      }
+
+      const oldSandboxId = updated.sandboxId;
+      const prevSleepOpId = updated.lastSleepOpId ?? null;
+
+      try {
+        const drained = await this.daemon.drain(this.makeDaemonTarget(record.id, machineSecret), { wakeAfter: true });
+        if (this.isDeleted(record.id)) {
+          throw new MachineNotFoundError(record.id);
+        }
+        this.daemonStatuses.set(record.id, drained);
+        this.rescheduleControllerPoll();
+      } catch (err) {
+        if (err instanceof DaemonBusyError) {
+          try {
+            const st = await this.daemon.status(this.makeDaemonTarget(record.id, machineSecret));
+            if (!this.isDeleted(record.id)) {
+              this.daemonStatuses.set(record.id, st);
+            }
+          } catch {
+            // Keep the queued pendingSize view even if the best-effort status check fails.
+          }
+          return this.get(record.id);
+        }
+        if (err instanceof SandboxEndedError) {
+          this.endpoints.delete(record.id);
+          this.daemonStatuses.delete(record.id);
+          const fresh = await this.cloud.status(record.id);
+          this.applyControllerMachine(fresh);
+          return this.get(record.id);
+        }
+        if (err instanceof MachineNotFoundError) {
+          throw err;
+        }
+        throw new ResizeQueuedError(record.name, targetSize, err);
+      }
+
+      return await this.waitForResizeCycle(record, machineSecret, oldSandboxId, prevSleepOpId);
+    } finally {
+      this.endPowerCommand(record.id);
+    }
+  }
+
   /** Deletes a machine, refusing while an agent works unless anyway is true (§9.8). */
   async delete(nameOrId: string, opts: DeleteOptions = {}): Promise<void> {
     const record = this.resolveRecord(nameOrId);
@@ -506,7 +692,7 @@ export class MachineRuntime {
 
   /** Computes the controller poll interval: 5 s while any machine changes state, else 60 s (§9.9). */
   controllerPollIntervalMs(): number {
-    if (this.activeOps.size > 0 || this.inflightWakes.size > 0) {
+    if (this.activeOps.size > 0 || this.inflightWakes.size > 0 || this.transitioningCounts.size > 0) {
       return TRANSITION_POLL_MS;
     }
     for (const remote of this.controllerStates.values()) {
@@ -520,6 +706,219 @@ export class MachineRuntime {
       }
     }
     return SETTLED_POLL_MS;
+  }
+
+  /** Refuses with busy while the other of sleep and resize runs on the machine. */
+  private beginPowerCommand(record: LocalMachineRecord, command: "sleep" | "resize"): void {
+    const running = this.powerCommands.get(record.id);
+    if (running !== undefined && running.command !== command) {
+      throw new ConflictError("busy", `machine ${record.name} is busy with a ${running.command} right now`);
+    }
+    this.powerCommands.set(record.id, { command, count: (running?.count ?? 0) + 1 });
+    this.beginTransition(record.id);
+  }
+
+  private endPowerCommand(machineId: string): void {
+    const running = this.powerCommands.get(machineId);
+    if (running !== undefined && running.count > 1) {
+      this.powerCommands.set(machineId, { ...running, count: running.count - 1 });
+    } else {
+      this.powerCommands.delete(machineId);
+    }
+    this.endTransition(machineId);
+  }
+
+  private beginTransition(machineId: string): void {
+    this.transitioningCounts.set(machineId, (this.transitioningCounts.get(machineId) ?? 0) + 1);
+    this.rescheduleControllerPoll();
+  }
+
+  private endTransition(machineId: string): void {
+    const count = (this.transitioningCounts.get(machineId) ?? 0) - 1;
+    if (count <= 0) {
+      this.transitioningCounts.delete(machineId);
+    } else {
+      this.transitioningCounts.set(machineId, count);
+    }
+    this.rescheduleControllerPoll();
+  }
+
+  private async pollTransient<T>(fn: () => Promise<T>, startedAt: number): Promise<{ ok: true; value: T } | { ok: false }> {
+    try {
+      return { ok: true, value: await fn() };
+    } catch (err) {
+      if (!isTransientControllerPollError(err)) {
+        throw err;
+      }
+      const elapsed = this.clock() - startedAt;
+      if (elapsed >= this.sleepWaitTimeoutMs) {
+        throw err;
+      }
+      await this.sleepFn(Math.min(this.sleepWaitPollMs, this.sleepWaitTimeoutMs - elapsed));
+      return { ok: false };
+    }
+  }
+
+  private async waitForSleepToFinish(record: LocalMachineRecord, machineSecret: string | null): Promise<void> {
+    const startedAt = this.clock();
+    for (;;) {
+      if (this.isDeleted(record.id)) {
+        throw new MachineNotFoundError(record.id);
+      }
+      const polled = await this.pollTransient(() => this.cloud.status(record.id), startedAt);
+      if (!polled.ok) {
+        continue;
+      }
+      const current = polled.value;
+      if (this.isDeleted(record.id)) {
+        throw new MachineNotFoundError(record.id);
+      }
+      this.applyControllerMachine(current);
+
+      if (current.power === "stopped") {
+        return;
+      }
+      if (current.power === "starting") {
+        throw new ConflictError("sleep_cancelled", `machine ${record.name} started waking instead of sleeping`);
+      }
+      if (current.power === "running" && current.endpoints !== null && machineSecret !== null) {
+        try {
+          const st = await this.daemon.status(this.makeDaemonTarget(record.id, machineSecret));
+          if (this.isDeleted(record.id)) {
+            throw new MachineNotFoundError(record.id);
+          }
+          this.daemonStatuses.set(record.id, st);
+          if (st.phase === "active" || st.phase === "standby") {
+            throw new ConflictError(
+              "sleep_cancelled",
+              `sleep for machine ${record.name} was cancelled and the machine returned to ${st.phase}`,
+            );
+          }
+        } catch (err) {
+          if (err instanceof SandboxEndedError) {
+            this.endpoints.delete(record.id);
+            this.daemonStatuses.delete(record.id);
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      const elapsed = this.clock() - startedAt;
+      if (elapsed >= this.sleepWaitTimeoutMs) {
+        throw new Error(`machine ${record.id} did not finish sleeping within ${this.sleepWaitTimeoutMs} ms`);
+      }
+      await this.sleepFn(Math.min(this.sleepWaitPollMs, this.sleepWaitTimeoutMs - elapsed));
+    }
+  }
+
+  private async waitForResizeCycle(
+    record: LocalMachineRecord,
+    machineSecret: string,
+    oldSandboxId: string,
+    prevSleepOpId: string | null,
+  ): Promise<ResizeView> {
+    const startedAt = this.clock();
+    let stoppedWithoutOpSince: number | null = null;
+    for (;;) {
+      if (this.isDeleted(record.id)) {
+        throw new MachineNotFoundError(record.id);
+      }
+      const polled = await this.pollTransient(() => this.cloud.status(record.id), startedAt);
+      if (!polled.ok) {
+        continue;
+      }
+      const current = polled.value;
+      if (this.isDeleted(record.id)) {
+        throw new MachineNotFoundError(record.id);
+      }
+      this.applyControllerMachine(current);
+
+      if (
+        current.power === "running" &&
+        current.sandboxId !== null &&
+        current.sandboxId !== oldSandboxId &&
+        current.endpoints !== null
+      ) {
+        const env = await this.waitForT3Environment(record.id, record.environmentId ?? null);
+        if (this.isDeleted(record.id)) {
+          throw new MachineNotFoundError(record.id);
+        }
+        if (record.environmentId === undefined) {
+          record = this.updateLocalEnvironmentId(record.id, env.environmentId);
+        }
+        const revision = await this.getControllerRevision();
+        const initialStatus = await this.waitForDaemonStatus(record.id, machineSecret);
+        await this.ensureProvisioned(record.id, machineSecret, record.t3Version, revision, initialStatus);
+        if (this.isDeleted(record.id)) {
+          throw new MachineNotFoundError(record.id);
+        }
+        const activeStatus = await this.daemon.activity(this.makeDaemonTarget(record.id, machineSecret));
+        if (this.isDeleted(record.id)) {
+          throw new MachineNotFoundError(record.id);
+        }
+        this.daemonStatuses.set(record.id, activeStatus);
+        return this.get(record.id);
+      }
+
+      if (current.power === "stopped") {
+        if (current.lastSleepOpId && current.lastSleepOpId !== prevSleepOpId) {
+          const opId = current.lastSleepOpId;
+          const opPolled = await this.pollTransient(() => this.cloud.op(opId), startedAt);
+          if (!opPolled.ok) {
+            continue;
+          }
+          const sleepOp = opPolled.value;
+          if (sleepOp.status === "done") {
+            if (sleepOp.wakeOpId) {
+              await this.cloud.waitOp(sleepOp.wakeOpId);
+              continue;
+            }
+            return {
+              ...this.get(record.id),
+              ...(sleepOp.wakeSkipped ? { wakeSkipped: sleepOp.wakeSkipped } : {}),
+            };
+          }
+          if (sleepOp.status === "failed") {
+            throw new Error(`sleep for machine ${record.id} failed: ${sleepOp.error ?? "unknown error"}`);
+          }
+        } else if (current.error !== null) {
+          throw new Error(`machine ${record.id} failed to wake after resize: ${current.error}`);
+        } else {
+          stoppedWithoutOpSince ??= this.clock();
+          if (this.clock() - stoppedWithoutOpSince >= this.wakeAfterGraceMs) {
+            return this.get(record.id);
+          }
+        }
+      } else {
+        stoppedWithoutOpSince = null;
+        if (current.power === "running" && current.sandboxId === oldSandboxId && current.endpoints !== null) {
+          try {
+            const st = await this.daemon.status(this.makeDaemonTarget(record.id, machineSecret));
+            if (this.isDeleted(record.id)) {
+              throw new MachineNotFoundError(record.id);
+            }
+            this.daemonStatuses.set(record.id, st);
+            if (st.phase === "active" || st.phase === "standby") {
+              return this.get(record.id);
+            }
+          } catch (err) {
+            if (err instanceof SandboxEndedError) {
+              this.endpoints.delete(record.id);
+              this.daemonStatuses.delete(record.id);
+            } else {
+              throw err;
+            }
+          }
+        }
+      }
+
+      const elapsed = this.clock() - startedAt;
+      if (elapsed >= this.sleepWaitTimeoutMs) {
+        throw new Error(`machine ${record.id} did not finish resizing within ${this.sleepWaitTimeoutMs} ms`);
+      }
+      await this.sleepFn(Math.min(this.sleepWaitPollMs, this.sleepWaitTimeoutMs - elapsed));
+    }
   }
 
   private async runWake(record: LocalMachineRecord, force: boolean): Promise<MachineView> {
@@ -861,6 +1260,7 @@ export class MachineRuntime {
       id: record.id,
       name: record.name,
       size: remote?.size ?? record.size,
+      pendingSize: remote?.pendingSize ?? null,
       t3Version: record.t3Version,
       power,
       port: record.port,
@@ -981,6 +1381,11 @@ function needsProvision(
     return true;
   }
   return false;
+}
+
+/** Only a network failure or an HTTP 5xx from the controller is worth polling again. */
+function isTransientControllerPollError(err: unknown): boolean {
+  return err instanceof ControllerTransportError || (err instanceof CloudError && err.status >= 500);
 }
 
 /** Strips any query parameters and hash from a Modal connect URL so no token is ever exposed. */

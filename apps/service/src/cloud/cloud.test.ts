@@ -6,6 +6,7 @@ import {
   CloudError,
   ConflictError,
   ControllerCloud,
+  ControllerTransportError,
   NotFoundError,
   OpFailedError,
   OpTimeoutError,
@@ -340,6 +341,19 @@ describe("ControllerCloud", () => {
     await expect(cloud.status("e500")).rejects.toThrow(CloudError);
   });
 
+  test("a request that never gets a response throws ControllerTransportError", async () => {
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") });
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+    server.stop(true);
+
+    const err = await new ControllerCloud({ baseUrl, adminToken: "admin-tok" }).version().then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ControllerTransportError);
+    expect((err as Error).message).toMatch(/^controller request GET \/version failed: /);
+  });
+
   test("redacts admin token and secrets from thrown error messages", async () => {
     const adminToken = "super-secret-admin-token-999";
     const baseUrl = startFakeController(() =>
@@ -517,6 +531,7 @@ describe("ControllerCloud", () => {
       await bodyFailCloud.version();
       throw new Error("expected throw");
     } catch (e) {
+      expect(e).toBeInstanceOf(ControllerTransportError);
       expect((e as Error).message).not.toContain(adminToken);
       expect((e as Error).message).toContain("[REDACTED]");
     }
@@ -575,5 +590,33 @@ describe("ControllerCloud", () => {
         expect((e as StateLockedError).retryAfterSecs).toBe(2);
       }
     }
+  });
+
+  test("resize sends POST /machines/{id}/resize with size and maps 400, 404 and 503 errors", async () => {
+    const requests: Array<{ method: string; path: string; body: unknown }> = [];
+    const baseUrl = startFakeController(async (req, url) => {
+      const body = await req.json();
+      requests.push({ method: req.method, path: url.pathname, body });
+      if (url.pathname === "/machines/m_1/resize") {
+        return Response.json(sampleMachine({ id: "m_1", size: "small", pendingSize: "large", lastSleepOpId: null }));
+      }
+      if (url.pathname === "/machines/m_bad/resize") {
+        return Response.json({ error: "unknown_size", message: "unknown size" }, { status: 400 });
+      }
+      if (url.pathname === "/machines/m_locked/resize") {
+        return Response.json({ error: "state_locked", message: "held" }, { status: 503, headers: { "retry-after": "3" } });
+      }
+      return Response.json({ error: "not_found" }, { status: 404 });
+    });
+
+    const cloud = new ControllerCloud({ baseUrl, adminToken: "adm" });
+    const resized = await cloud.resize("m_1", "large");
+    expect(resized.size).toBe("small");
+    expect(resized.pendingSize).toBe("large");
+    expect(requests[0]).toEqual({ method: "POST", path: "/machines/m_1/resize", body: { size: "large" } });
+
+    await expect(cloud.resize("m_bad", "large")).rejects.toThrow(ValidationError);
+    await expect(cloud.resize("m_missing", "large")).rejects.toThrow(NotFoundError);
+    await expect(cloud.resize("m_locked", "large")).rejects.toThrow(StateLockedError);
   });
 });

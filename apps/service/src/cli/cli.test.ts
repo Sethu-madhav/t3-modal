@@ -10,6 +10,7 @@ import type {
   CreateMachineResponse,
   DaemonStatus,
   ProvisionAnswer,
+  Size,
   T3EnvironmentDescriptor,
   UsageReport,
   WakeMachineResponse,
@@ -22,7 +23,7 @@ import {
   type CreateMachineRequest,
   type ListMachinesResult,
 } from "../cloud/index.ts";
-import type { DaemonClient } from "../daemon/index.ts";
+import { DaemonBusyError, type DaemonClient } from "../daemon/index.ts";
 import type { SecretStore } from "../keychain/index.ts";
 import { MachineRuntime } from "../machines/index.ts";
 import { ensureApiToken, StateStore } from "../state/index.ts";
@@ -64,18 +65,23 @@ describe("CLI commands against a live loopback local API", () => {
   let apiToken: string;
   let now: number;
   let machines: Map<string, ControllerMachine>;
+  let ops: Map<string, ControllerOp>;
   let budgetBlocked: boolean;
   let workingThreads: number;
+  let drainError: Error | null;
+  let forceWakeSkipped: string | null;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "t3modal-cli-"));
     apiToken = ensureApiToken(dir);
     now = 1_700_000_000_000 + 2 * 3600_000; // 2 hours after startedAt -> restarts in 22 h
     machines = new Map();
+    ops = new Map();
     budgetBlocked = false;
     workingThreads = 0;
+    drainError = null;
+    forceWakeSkipped = null;
 
-    const ops = new Map<string, ControllerOp>();
     let seq = 0;
 
     const cloud: Cloud = {
@@ -137,6 +143,13 @@ describe("CLI commands against a live loopback local API", () => {
       async endpoints(machineId: string) {
         return machines.get(machineId)!;
       },
+      async resize(machineId: string, size: Size) {
+        const m = machines.get(machineId);
+        if (!m) throw new NotFoundError("not found");
+        const updated: ControllerMachine = { ...m, pendingSize: size === m.size ? null : size };
+        machines.set(machineId, updated);
+        return updated;
+      },
       async terminate(machineId: string) {
         const m = machines.get(machineId)!;
         const stopped: ControllerMachine = { ...m, power: "stopped", sandboxId: null, endpoints: null };
@@ -196,6 +209,45 @@ describe("CLI commands against a live loopback local API", () => {
       },
       async activity() {
         return daemon.status({ endpoint: { url: "", token: "" }, machineSecret: "" });
+      },
+      async drain(_t, opts = {}) {
+        if (drainError !== null) {
+          throw drainError;
+        }
+        if (workingThreads > 0) {
+          throw new DaemonBusyError("agent working");
+        }
+        for (const [id, m] of machines.entries()) {
+          if (opts.wakeAfter && forceWakeSkipped !== null) {
+            const sleepOpId = `op_sleep_skip_${++seq}`;
+            ops.set(sleepOpId, {
+              id: sleepOpId,
+              kind: "sleep",
+              machineId: id,
+              status: "done",
+              error: null,
+              mode: "disk",
+              wakeOpId: null,
+              wakeSkipped: forceWakeSkipped,
+            });
+            machines.set(id, { ...m, power: "stopped", sandboxId: null, endpoints: null, lastSleepOpId: sleepOpId });
+          } else if (opts.wakeAfter && m.pendingSize) {
+            machines.set(id, {
+              ...m,
+              size: m.pendingSize,
+              pendingSize: null,
+              power: "running",
+              sandboxId: `sb-resized-${++seq}`,
+              endpoints: {
+                t3: { url: `https://t3-resized-${seq}.modal.host`, token: "cli-hidden-resized-tok" },
+                daemon: { url: `https://daemon-resized-${seq}.modal.host`, token: "cli-hidden-resized-dtok" },
+              },
+            });
+          } else {
+            machines.set(id, { ...m, power: "stopped", sandboxId: null, endpoints: null });
+          }
+        }
+        return { ...(await daemon.status({ endpoint: { url: "", token: "" }, machineSecret: "" })), phase: "draining" };
       },
       async t3Environment(): Promise<T3EnvironmentDescriptor> {
         return { environmentId: "env_1" };
@@ -406,8 +458,129 @@ describe("CLI commands against a live loopback local API", () => {
       expect(await runCli(["delete", "dev", "--bad"], { env: noTokenEnv, io: badDelete.io })).toBe(1);
       expect(badDelete.stderr()).toContain("--bad");
       expect(badDelete.stderr()).not.toContain("API token");
+
+      const badSleep = captureIo();
+      expect(await runCli(["sleep"], { env: noTokenEnv, io: badSleep.io })).toBe(1);
+      expect(badSleep.stderr()).toContain("sleep requires a machine name");
+      expect(badSleep.stderr()).not.toContain("API token");
+
+      const badSleepFlag = captureIo();
+      expect(await runCli(["sleep", "dev", "--bad"], { env: noTokenEnv, io: badSleepFlag.io })).toBe(1);
+      expect(badSleepFlag.stderr()).toContain('Unknown option "--bad" for sleep');
+
+      const badSleepExtra = captureIo();
+      expect(await runCli(["sleep", "dev", "extra"], { env: noTokenEnv, io: badSleepExtra.io })).toBe(1);
+      expect(badSleepExtra.stderr()).toContain('Unexpected argument "extra" for sleep');
+
+      const badResize = captureIo();
+      expect(await runCli(["resize", "dev"], { env: noTokenEnv, io: badResize.io })).toBe(1);
+      expect(badResize.stderr()).toContain("resize requires a machine name and size");
+      expect(badResize.stderr()).not.toContain("API token");
+
+      const badResizeFlag = captureIo();
+      expect(await runCli(["resize", "dev", "--large"], { env: noTokenEnv, io: badResizeFlag.io })).toBe(1);
+      expect(badResizeFlag.stderr()).toContain('Unknown option "--large" for resize');
+
+      const badResizeExtra = captureIo();
+      expect(await runCli(["resize", "dev", "large", "extra"], { env: noTokenEnv, io: badResizeExtra.io })).toBe(1);
+      expect(badResizeExtra.stderr()).toContain('Unexpected argument "extra" for resize');
     } finally {
       rmSync(emptyStateDir, { recursive: true, force: true });
     }
+  });
+
+  test("sleep puts an idle machine to sleep and prints busy error without --anyway when working", async () => {
+    const c = captureIo();
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+
+    workingThreads = 1;
+    const busy = captureIo();
+    expect(await runCli(["sleep", "dev"], { env: cliEnv(), io: busy.io, clock: () => now })).toBe(1);
+    expect(busy.stderr()).toContain("busy");
+    expect(busy.stderr()).not.toContain("--anyway");
+
+    workingThreads = 0;
+    const slept = captureIo();
+    expect(await runCli(["sleep", "dev"], { env: cliEnv(), io: slept.io, clock: () => now })).toBe(0);
+    expect(slept.stdout()).toContain("Power: stopped");
+  });
+
+  test("resize applies immediately on idle machine, queues pendingSize on working and stopped machines, shows it in list and status, and prints wakeSkipped notice", async () => {
+    const c = captureIo();
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+
+    // Idle resize applies immediately.
+    const idleResize = captureIo();
+    expect(await runCli(["resize", "dev", "default"], { env: cliEnv(), io: idleResize.io, clock: () => now })).toBe(0);
+    expect(idleResize.stdout()).toContain("Size: default");
+    expect(idleResize.stdout()).not.toContain("Pending size");
+    expect(idleResize.stdout()).not.toContain("cli-hidden");
+
+    // Working resize queues pendingSize, visible in status and list.
+    workingThreads = 1;
+    const workingResize = captureIo();
+    expect(await runCli(["resize", "dev", "large"], { env: cliEnv(), io: workingResize.io, clock: () => now })).toBe(0);
+    expect(workingResize.stdout()).toContain("Size: default");
+    expect(workingResize.stdout()).toContain("Pending size: large");
+
+    const statusPending = captureIo();
+    expect(await runCli(["status", "dev"], { env: cliEnv(), io: statusPending.io, clock: () => now })).toBe(0);
+    expect(statusPending.stdout()).toContain("Pending size: large (after next sleep)");
+
+    const listPending = captureIo();
+    expect(await runCli(["list"], { env: cliEnv(), io: listPending.io, clock: () => now })).toBe(0);
+    expect(listPending.stdout()).toContain("default -> large");
+
+    // Skipped wakeAfter exits 0 with stopped view, Pending size (next wake) and a wake notice.
+    workingThreads = 0;
+    forceWakeSkipped = "too_soon";
+    const skippedResize = captureIo();
+    expect(await runCli(["resize", "dev", "small"], { env: cliEnv(), io: skippedResize.io, clock: () => now })).toBe(0);
+    expect(skippedResize.stdout()).toContain("Power: stopped");
+    expect(skippedResize.stdout()).toContain("Pending size: small (next wake)");
+    expect(skippedResize.stdout()).toContain('Run "t3modal wake dev"');
+
+    // Budget-exceeded wakeSkipped prints --force guidance.
+    const m = machines.get("m_1")!;
+    machines.set("m_1", {
+      ...m,
+      power: "running",
+      sandboxId: "sb-again",
+      endpoints: {
+        t3: { url: "https://t3-again.modal.host", token: "cli-hidden-t3-a" },
+        daemon: { url: "https://daemon-again.modal.host", token: "cli-hidden-d-a" },
+      },
+    });
+    forceWakeSkipped = "budget_exceeded";
+    const budgetSkippedResize = captureIo();
+    expect(await runCli(["resize", "dev", "large"], { env: cliEnv(), io: budgetSkippedResize.io, clock: () => now })).toBe(0);
+    expect(budgetSkippedResize.stdout()).toContain("t3modal wake dev --force");
+
+    // A drain that fails after the size was queued exits 1 and says the size is queued.
+    forceWakeSkipped = null;
+    machines.set("m_1", {
+      ...machines.get("m_1")!,
+      size: "small",
+      power: "running",
+      sandboxId: "sb-drain",
+      pendingSize: null,
+      endpoints: {
+        t3: { url: "https://t3-drain.modal.host", token: "cli-hidden-t3-dr" },
+        daemon: { url: "https://daemon-drain.modal.host", token: "cli-hidden-d-dr" },
+      },
+    });
+    drainError = new Error("daemon unreachable");
+    const failedDrainResize = captureIo();
+    expect(await runCli(["resize", "dev", "default"], { env: cliEnv(), io: failedDrainResize.io, clock: () => now })).toBe(1);
+    expect(failedDrainResize.stderr()).toBe(
+      "The new size default is queued for dev and applies at its next sleep. Draining it now failed: daemon unreachable\n",
+    );
+    drainError = null;
+
+    // Usage includes sleep and resize.
+    const help = captureIo();
+    expect(await runCli(["--help"], { env: cliEnv(), io: help.io })).toBe(0);
+    expect(help.stdout()).toContain("t3modal sleep");
+    expect(help.stdout()).toContain("t3modal resize");
   });
 });

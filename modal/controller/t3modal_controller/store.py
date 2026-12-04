@@ -11,11 +11,12 @@ import json
 import os
 import re
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 import threading
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 
 from dataclasses import replace
 
@@ -28,6 +29,10 @@ _lock = threading.Lock()
 # A machine id names a file, so nothing that could leave the folder gets through.
 _MACHINE_ID = re.compile(r"m_[0-9A-Za-z]+")
 
+# Modal Volume v2 can show a file as empty right after another container commits it. A read that
+# doesn't parse reloads and tries again after each of these waits, in seconds, then raises.
+READ_RETRY_BACKOFF_S = (0.05, 0.1, 0.2, 0.4)
+
 
 def is_machine_id(value: str) -> bool:
     return bool(_MACHINE_ID.fullmatch(value))
@@ -39,13 +44,22 @@ class Volume(Protocol):
 
 
 class StateStore:
-    def __init__(self, root: Path, volume: Volume, *, lock: threading.Lock = _lock, lease: Lease | None = None):
+    def __init__(
+        self,
+        root: Path,
+        volume: Volume,
+        *,
+        lock: threading.Lock = _lock,
+        lease: Lease | None = None,
+        sleep: Callable[[float], Any] = time.sleep,
+    ):
         self._root = Path(root)
         self._dir = self._root / "machines"
         self._deleted_dir = self._root / "deleted"  # what each deleted machine spent (§9.8)
         self._volume = volume
         self._lock = lock
         self._lease = lease
+        self._sleep = sleep
 
     def get(self, machine_id: str) -> Machine | None:
         with self._lock:
@@ -111,9 +125,11 @@ class StateStore:
         whose machine still has a state file is left out, so nothing counts twice."""
         with self._lock:
             self._volume.reload()
-            found = [_usage_of(Machine.from_json(_load(p))) for p in _files(self._dir)]
+            docs = [d for d in map(self._load_retrying, _files(self._dir)) if d is not None]
+            found = [_usage_of(Machine.from_json(d)) for d in docs]
             ids = {u.id for u in found}
-            found += [r for r in (Usage.from_json(_load(p)) for p in _files(self._deleted_dir)) if r.id not in ids]
+            records = [d for d in map(self._load_retrying, _files(self._deleted_dir)) if d is not None]
+            found += [r for r in map(Usage.from_json, records) if r.id not in ids]
             return found
 
     def update_usage(self, machine_id: str, change: Callable[[Usage], Usage | None], *, new_record_at: int | None = None) -> None:
@@ -134,7 +150,8 @@ class StateStore:
                 return
             self._volume.reload()
             path = self._deleted_dir / f"{machine_id}.json"
-            before = Usage.from_json(_load(path)) if path.exists() else None
+            doc = self._load_retrying(path)
+            before = None if doc is None else Usage.from_json(doc)
             if before is None and new_record_at is None:
                 # Another timer run dropped the record after this one read it.
                 return
@@ -149,8 +166,7 @@ class StateStore:
         """A document at the root of the state, such as usage.json."""
         with self._lock:
             self._volume.reload()
-            path = self._root / f"{name}.json"
-            return _load(path) if path.exists() else None
+            return self._load_retrying(self._root / f"{name}.json")
 
     def put_doc(self, name: str, doc: dict) -> None:
         with self._lock:
@@ -163,7 +179,7 @@ class StateStore:
         with self._leased(name), self._lock:
             self._volume.reload()
             path = self._root / f"{name}.json"
-            before = _load(path) if path.exists() else {}
+            before = self._load_retrying(path) or {}
             after = change(before)
             if after != before:
                 self._write_json(path, after)
@@ -178,10 +194,25 @@ class StateStore:
         if not _MACHINE_ID.fullmatch(machine_id):
             return None
         self._volume.reload()
-        path = self._dir / f"{machine_id}.json"
-        if not path.exists():
-            return None
-        return Machine.from_json(json.loads(path.read_text()))
+        doc = self._load_retrying(self._dir / f"{machine_id}.json")
+        return None if doc is None else Machine.from_json(doc)
+
+    def _load_retrying(self, path: Path) -> dict | None:
+        """The JSON at path, read after the caller's reload, or None if there is no file. A file
+        that doesn't parse reloads and retries after each wait in READ_RETRY_BACKOFF_S, logging the
+        file name, then raises JSONDecodeError."""
+        for wait in (*READ_RETRY_BACKOFF_S, None):
+            if not path.exists():
+                return None
+            try:
+                return _load(path)
+            except json.JSONDecodeError:
+                if wait is None:
+                    raise
+                print(f"state file {path.name} did not parse, reloading in {int(wait * 1000)} ms", flush=True)
+                self._sleep(wait)
+                self._volume.reload()
+        raise AssertionError("unreachable")
 
     def _write(self, machine: Machine) -> None:
         if not _MACHINE_ID.fullmatch(machine.id):

@@ -21,11 +21,16 @@ export type ProvisionOptions = {
   mintUpstream?: boolean;
 };
 
+export type DrainOptions = {
+  wakeAfter?: boolean;
+};
+
 /** Boundary for talking to a running machine's daemon and T3 environment. */
 export type DaemonClient = {
   status(target: DaemonTarget): Promise<DaemonStatus>;
   provision(target: DaemonTarget, req: ProvisionOptions): Promise<ProvisionAnswer>;
   activity(target: DaemonTarget): Promise<DaemonStatus>;
+  drain(target: DaemonTarget, opts?: DrainOptions): Promise<DaemonStatus>;
   t3Environment(target: T3Target): Promise<T3EnvironmentDescriptor>;
 };
 
@@ -79,6 +84,13 @@ export class DaemonRestartingError extends DaemonError {
   }
 }
 
+export class DaemonBusyError extends DaemonError {
+  constructor(message: string) {
+    super(409, "busy", message);
+    this.name = "DaemonBusyError";
+  }
+}
+
 export type HttpDaemonClientOptions = {
   fetch?: typeof globalThis.fetch;
   timeoutMs?: number;
@@ -129,6 +141,18 @@ export class HttpDaemonClient implements DaemonClient {
       endpoint: target.endpoint,
       machineSecret: target.machineSecret,
       onTokenExpired: target.onTokenExpired,
+      timeoutMs: this.timeoutMs,
+    });
+  }
+
+  async drain(target: DaemonTarget, opts: DrainOptions = {}): Promise<DaemonStatus> {
+    return this.requestJson<DaemonStatus>({
+      method: "POST",
+      path: "/drain",
+      endpoint: target.endpoint,
+      machineSecret: target.machineSecret,
+      onTokenExpired: target.onTokenExpired,
+      body: { wakeAfter: Boolean(opts.wakeAfter) },
       timeoutMs: this.timeoutMs,
     });
   }
@@ -285,6 +309,9 @@ function mapDaemonError(res: Response, parsed: unknown, text: string, secrets: r
   const rawMessage = typeof obj.message === "string" ? obj.message : text || `daemon error ${res.status}`;
   const message = redactSecrets(rawMessage, secrets);
 
+  if (res.status === 409 && code === "busy") {
+    return new DaemonBusyError(message);
+  }
   if (res.status === 429) {
     const header = res.headers.get("retry-after");
     const parsedRetry = header !== null ? Number(header) : Number.NaN;
