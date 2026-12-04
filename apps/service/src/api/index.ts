@@ -14,8 +14,9 @@ import {
   ValidationError,
   redactSecrets,
 } from "../cloud/index.ts";
-import { InvalidTokenError, validateClaudeToken, type Accounts } from "../accounts/index.ts";
+import { InvalidTokenError, validateClaudeToken, validateGithubToken, type Accounts } from "../accounts/index.ts";
 import { DaemonError, DaemonLockedOutError } from "../daemon/index.ts";
+import { GitHubError, GitHubTokenRejectedError } from "../github/index.ts";
 import {
   AgentWorkingError,
   MachineNotFoundError,
@@ -175,6 +176,25 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
           return jsonResponse(200, {});
         }
 
+        if (method === "PUT" && pathname === "/accounts/github" && opts.accounts !== undefined) {
+          const body = await readJsonObject(req, true);
+          const token = requireToken(body, validateGithubToken);
+          secrets.push(token);
+          const gitIdentity = body.gitIdentity ?? "github";
+          let stored;
+          if (gitIdentity === "github") {
+            stored = await opts.accounts.setGithub({ token, gitIdentity });
+          } else if (gitIdentity === "laptop") {
+            if (typeof body.name !== "string" || typeof body.email !== "string") {
+              throw new BadRequestError('name and email must be strings when gitIdentity is "laptop"');
+            }
+            stored = await opts.accounts.setGithub({ token, gitIdentity, name: body.name, email: body.email });
+          } else {
+            throw new BadRequestError('gitIdentity must be "github" or "laptop"');
+          }
+          return jsonResponse(200, stored);
+        }
+
         return jsonResponse(404, { error: "not_found" });
       } catch (err) {
         return errorResponse(err, secrets);
@@ -272,6 +292,12 @@ async function readJsonObject(req: Request, required: boolean): Promise<Record<s
 function errorResponse(err: unknown, secrets: readonly string[]): Response {
   if (err instanceof BodyTooLargeError) {
     return jsonResponse(400, { error: "body_too_large", message: err.message }, { Connection: "close" });
+  }
+  if (err instanceof GitHubTokenRejectedError) {
+    return jsonResponse(400, { error: err.code, message: redactSecrets(err.message, secrets) });
+  }
+  if (err instanceof GitHubError) {
+    return jsonResponse(502, { error: err.code, message: redactSecrets(err.message, secrets) });
   }
   if (err instanceof BadRequestError || err instanceof InvalidTokenError) {
     return jsonResponse(400, { error: "bad_request", message: err.message });

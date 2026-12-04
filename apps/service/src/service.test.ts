@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BunKeychain, secretKeys } from "./keychain/index.ts";
 import { resolveCliApiPort, startService, type RunningService } from "./service.ts";
+import { StateStore } from "./state/index.ts";
+import { GitHubClient } from "./github/index.ts";
 
 describe("service startup, shutdown and single compiled binary", () => {
   let dir: string;
@@ -97,6 +99,145 @@ describe("service startup, shutdown and single compiled binary", () => {
     expect(seen).toEqual([
       { method: "PUT", path: "/credentials/claude", body: { values: { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-service-wiring-0123456789abcdef" } } },
     ]);
+  });
+
+  async function startWithFakeController(env: Record<string, string> = {}, logLines: string[] = []) {
+    const seen: Array<{ method: string; path: string; body: unknown }> = [];
+    fakeController = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path.startsWith("/credentials/")) {
+          seen.push({ method: req.method, path, body: await req.json() });
+          return Response.json({});
+        }
+        return Response.json({ machines: [] });
+      },
+    });
+    await new BunKeychain(keychainService).set(secretKeys.adminToken(), "svc-admin-tok");
+    running = await startService({
+      env: {
+        T3MODAL_STATE_DIR: dir,
+        T3MODAL_CONTROLLER_URL: `http://127.0.0.1:${fakeController.port}`,
+        T3MODAL_API_PORT: "0",
+        T3MODAL_KEYCHAIN_SERVICE: keychainService,
+        ...env,
+      },
+      log: (line) => logLines.push(line),
+    });
+    return { seen, apiToken: readFileSync(join(dir, "api-token"), "utf8").trim() };
+  }
+
+  test("the started service checks the GitHub token's expiry at start and logs the notice", async () => {
+    new StateStore(dir).save({ machines: [], retiredPorts: [], githubTokenExpiresAt: Date.now() + 2 * 24 * 3600_000 });
+    const logLines: string[] = [];
+
+    await startWithFakeController({}, logLines);
+
+    expect(logLines.filter((l) => l.startsWith("notice: GitHub token expires soon"))).toHaveLength(1);
+  });
+
+  test("no environment variable moves the GitHub API away from api.github.com", async () => {
+    const token = "github_pat_service_api_url_test_0123456789";
+    const realFetch = globalThis.fetch;
+    const githubUrls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.startsWith("http://127.0.0.1:")) {
+        return realFetch(input, init);
+      }
+      githubUrls.push(url);
+      return Response.json({ id: 1, login: "u", name: "U" });
+    }) as typeof globalThis.fetch;
+    try {
+      const { seen, apiToken } = await startWithFakeController({
+        GITHUB_API_URL: "http://127.0.0.1:9/evil",
+        GH_HOST: "evil.example",
+        GITHUB_API: "http://127.0.0.1:9/evil",
+        T3MODAL_GITHUB_API_URL: "http://127.0.0.1:9/evil",
+        T3MODAL_GITHUB_URL: "http://127.0.0.1:9/evil",
+      });
+      const res = await fetch(`http://127.0.0.1:${running!.port}/accounts/github`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+
+      expect(res.status).toBe(200);
+      expect(githubUrls).toEqual(["https://api.github.com/user"]);
+      expect(seen.map((r) => r.path)).toEqual(["/credentials/github"]);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  test("the GitHub API URL ignores the process environment when the module loads", async () => {
+    const evil = "http://127.0.0.1:9/evil";
+    const proc = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `const m = await import(${JSON.stringify(join(import.meta.dir, "github/index.ts"))});
+         const urls = [];
+         await new m.GitHubClient({ fetch: async (u) => { urls.push(u); return Response.json({ id: 1, login: "u" }); } }).profile("t");
+         console.log(JSON.stringify({ constant: m.GITHUB_API_URL, urls }));`,
+      ],
+      {
+        env: { ...process.env, GITHUB_API_URL: evil, GH_HOST: "evil.example", GITHUB_API: evil, T3MODAL_GITHUB_API_URL: evil },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    expect(code).toBe(0);
+    expect(JSON.parse(out.trim())).toEqual({ constant: "https://api.github.com", urls: ["https://api.github.com/user"] });
+  });
+
+  test("a GitHubClient passed to startService answers GitHub's GET /user", async () => {
+    const token = "github_pat_service_injected_client_0123456789";
+    const fakeGithub = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => Response.json({ id: 5, login: "injected", name: "Injected" }),
+    });
+    try {
+      const seen: unknown[] = [];
+      fakeController = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(req) {
+          if (new URL(req.url).pathname.startsWith("/credentials/")) {
+            seen.push(await req.json());
+            return Response.json({});
+          }
+          return Response.json({ machines: [] });
+        },
+      });
+      await new BunKeychain(keychainService).set(secretKeys.adminToken(), "svc-admin-tok");
+      running = await startService({
+        env: {
+          T3MODAL_STATE_DIR: dir,
+          T3MODAL_CONTROLLER_URL: `http://127.0.0.1:${fakeController.port}`,
+          T3MODAL_API_PORT: "0",
+          T3MODAL_KEYCHAIN_SERVICE: keychainService,
+        },
+        github: new GitHubClient({ apiBaseUrl: `http://127.0.0.1:${fakeGithub.port}` }),
+        log: () => {},
+      });
+      const apiToken = readFileSync(join(dir, "api-token"), "utf8").trim();
+      const res = await fetch(`http://127.0.0.1:${running.port}/accounts/github`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+      expect(res.status).toBe(200);
+      expect(seen).toEqual([
+        { values: { GH_TOKEN: token, GIT_USER_NAME: "Injected", GIT_USER_EMAIL: "5+injected@users.noreply.github.com" } },
+      ]);
+    } finally {
+      fakeGithub.stop(true);
+    }
   });
 
   test("startService throws clear errors when controllerUrl or admin token is missing", async () => {

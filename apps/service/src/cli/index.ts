@@ -4,7 +4,7 @@
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { validateClaudeToken } from "../accounts/index.ts";
+import { validateClaudeToken, validateGithubToken } from "../accounts/index.ts";
 import { redactSecrets } from "../cloud/index.ts";
 import {
   LaunchdManager,
@@ -47,6 +47,7 @@ Commands:
   t3modal resize <name> <size>
   t3modal delete <name> [--anyway]
   t3modal accounts claude
+  t3modal accounts github [--git-identity github|laptop]
   t3modal service [install|uninstall]
 `;
 
@@ -99,6 +100,16 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
     if (parsedCommand.kind === "accounts-claude") {
       return await setUpClaude(
         client,
+        env,
+        io,
+        opts.prompt ?? createTerminalPrompt(process.stdin, (t) => process.stderr.write(t)),
+        opts.stdinIsTTY ?? process.stdin.isTTY === true,
+      );
+    }
+    if (parsedCommand.kind === "accounts-github") {
+      return await setUpGithub(
+        client,
+        parsedCommand.gitIdentity,
         env,
         io,
         opts.prompt ?? createTerminalPrompt(process.stdin, (t) => process.stderr.write(t)),
@@ -186,7 +197,8 @@ type ParsedApiCommand =
   | { kind: "sleep"; name: string }
   | { kind: "resize"; name: string; size: string }
   | { kind: "delete"; name: string; anyway: boolean }
-  | { kind: "accounts-claude" };
+  | { kind: "accounts-claude" }
+  | { kind: "accounts-github"; gitIdentity: "github" | "laptop" };
 
 function parseApiCommand(command: string, args: readonly string[]): ParsedApiCommand {
   if (command === "create") {
@@ -401,13 +413,33 @@ function parseDeleteArgs(args: readonly string[]): { name: string; anyway: boole
 
 function parseAccountsArgs(args: readonly string[]): ParsedApiCommand {
   const which = args[0];
+  if (which === "github") {
+    return { kind: "accounts-github", gitIdentity: parseGitIdentityArgs(args.slice(1)) };
+  }
   if (which !== "claude") {
-    throw new CliUsageError("accounts requires an account: t3modal accounts claude");
+    throw new CliUsageError("accounts requires an account: t3modal accounts claude|github");
   }
   if (args.length > 1) {
     throw new CliUsageError(`Unexpected argument "${args[1]}" for accounts ${which}`);
   }
   return { kind: "accounts-claude" };
+}
+
+function parseGitIdentityArgs(args: readonly string[]): "github" | "laptop" {
+  let gitIdentity: "github" | "laptop" = "github";
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg !== "--git-identity") {
+      throw new CliUsageError(`Unexpected argument "${arg}" for accounts github`);
+    }
+    const value = args[i + 1];
+    if (value !== "github" && value !== "laptop") {
+      throw new CliUsageError("--git-identity requires github or laptop");
+    }
+    gitIdentity = value;
+    i += 1;
+  }
+  return gitIdentity;
 }
 
 type LocalApiClient = ReturnType<typeof createLocalApiClient>;
@@ -452,6 +484,106 @@ async function setUpClaude(
   await client.request("PUT", "/accounts/claude", { token }, [token]);
   io.stdout("Stored the Claude Code token. Machines get it at their next create or wake.\n");
   return 0;
+}
+
+/**
+ * Stores a GitHub token for all machines (§12.2). The token is pasted, or read from this laptop's
+ * gh login after the user says yes. It goes to the service in a request body only.
+ */
+async function setUpGithub(
+  client: LocalApiClient,
+  gitIdentity: "github" | "laptop",
+  env: Record<string, string | undefined>,
+  io: CliIo,
+  prompt: CliPrompt,
+  stdinIsTTY: boolean,
+): Promise<number> {
+  if (!stdinIsTTY) {
+    throw new Error("t3modal accounts github needs a terminal. Run it in one.");
+  }
+  await client.request("GET", "/health");
+  // Read the laptop's identity before the token, so a missing value asks the user for nothing.
+  const laptop =
+    gitIdentity === "laptop"
+      ? { name: await readGlobalGitConfig(env, "user.name"), email: await readGlobalGitConfig(env, "user.email") }
+      : {};
+  let token = (
+    await prompt("Paste a fine-grained GitHub token, or press Enter to use this laptop's gh login: ", { secret: true })
+  ).trim();
+  if (token === "") {
+    // Reading the laptop's gh login needs an explicit yes. The default answer is no.
+    const answer = (await prompt("Read this laptop's GitHub login with gh auth token? [y/N] ", { secret: false }))
+      .trim()
+      .toLowerCase();
+    if (answer !== "y" && answer !== "yes") {
+      throw new Error("No token was given. Nothing was stored.");
+    }
+    token = await readGhToken(env);
+  }
+  validateGithubToken(token);
+  const stored = await client.request<{ login: string; name: string; email: string; expiresAt: number | null }>(
+    "PUT",
+    "/accounts/github",
+    { token, gitIdentity, ...laptop },
+    [token],
+  );
+  io.stdout(`Stored the GitHub token for ${stored.login}. Machines commit as ${stored.name} <${stored.email}>.\n`);
+  io.stdout(
+    stored.expiresAt === null
+      ? "The token has no expiry date.\n"
+      : `The token expires on ${new Date(stored.expiresAt).toISOString().slice(0, 10)}.\n`,
+  );
+  return 0;
+}
+
+/** Reads one value from the laptop's `git config --global`. */
+async function readGlobalGitConfig(env: Record<string, string | undefined>, key: string): Promise<string> {
+  const git = Bun.which("git", { PATH: env.PATH ?? "" });
+  if (git === null) {
+    throw new Error("git is not on PATH. Nothing was stored.");
+  }
+  const child = Bun.spawn([git, "config", "--global", "--get", key], {
+    env: env as Record<string, string>,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+  const value = output.trim();
+  if (code !== 0 || value === "") {
+    throw new Error(`git config --global ${key} is not set. Set it, or leave out --git-identity laptop. Nothing was stored.`);
+  }
+  return value;
+}
+
+/** Runs `gh auth token` with its output on a pipe, so the token never reaches the terminal or a log. */
+const GH_TOKEN_VARIABLES = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
+
+async function readGhToken(env: Record<string, string | undefined>): Promise<string> {
+  const gh = Bun.which("gh", { PATH: env.PATH ?? "" });
+  if (gh === null) {
+    throw new Error("gh is not on PATH. Paste a fine-grained token instead. Nothing was stored.");
+  }
+  // gh prints a token variable ahead of the laptop's own login, so the child runs without them.
+  const childEnv = { ...env };
+  for (const name of GH_TOKEN_VARIABLES) {
+    delete childEnv[name];
+  }
+  const child = Bun.spawn([gh, "auth", "token"], {
+    env: childEnv as Record<string, string>,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+  if (code !== 0) {
+    throw new Error(`gh auth token exited with code ${code}. Run gh auth login first. Nothing was stored.`);
+  }
+  const token = output.trim();
+  if (token === "") {
+    throw new Error("gh auth token printed no token. Nothing was stored.");
+  }
+  return token;
 }
 
 /** The parts of stdin the terminal prompt uses. */

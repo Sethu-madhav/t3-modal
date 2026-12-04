@@ -9,6 +9,7 @@ import { Accounts } from "./accounts/index.ts";
 import { startLocalApi, type LocalApiServer } from "./api/index.ts";
 import { ControllerCloud, type Cloud } from "./cloud/index.ts";
 import { HttpDaemonClient, type DaemonClient } from "./daemon/index.ts";
+import type { GitHubClient } from "./github/index.ts";
 import { BunKeychain, DEFAULT_KEYCHAIN_SERVICE, secretKeys, type SecretStore } from "./keychain/index.ts";
 import { MachineRuntime } from "./machines/index.ts";
 import {
@@ -31,6 +32,8 @@ export type StartServiceOptions = {
   secrets?: SecretStore;
   cloud?: Cloud;
   daemon?: DaemonClient;
+  /** For tests only, to answer GitHub's GET /user locally. The service never reads it from env. */
+  github?: GitHubClient;
   log?: (line: string) => void;
 };
 
@@ -94,7 +97,7 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
     log,
   });
 
-  const accounts = new Accounts({ cloud, log });
+  const accounts = new Accounts({ cloud, log, stateStore, ...(opts.github ? { github: opts.github } : {}) });
   const server: LocalApiServer = startLocalApi({ runtime, accounts, apiToken, port: config.apiPort });
   const portFile = join(stateDir, "api-port");
   writeAtomic(portFile, `${server.port}\n`, 0o600);
@@ -106,6 +109,7 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
     log(`initial controller sync failed: ${err instanceof Error ? err.message : String(err)}`);
   }
   runtime.startPolling();
+  const stopExpiryChecks = accounts.startExpiryChecks();
 
   let stopped = false;
   return {
@@ -118,6 +122,7 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
       }
       stopped = true;
       runtime.stopPolling();
+      stopExpiryChecks();
       server.stop();
       try {
         rmSync(portFile, { force: true });
