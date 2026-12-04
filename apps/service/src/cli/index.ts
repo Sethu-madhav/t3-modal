@@ -152,7 +152,7 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
           return 0;
         }
         io.stdout(formatMachineList(res.machines, clock(), usage));
-        io.stdout(formatCostTotal(usage));
+        io.stdout(formatCostTotal(usage, res.machines));
         return 0;
       }
       const machine = await client.request<MachineView>(
@@ -367,7 +367,7 @@ function parseBudgetArgs(args: readonly string[]): { monthlyUsd?: number } {
   if (value === undefined) {
     return {};
   }
-  if (!BUDGET_RE.test(value)) {
+  if (!BUDGET_RE.test(value) || !Number.isFinite(Number(value))) {
     throw new CliUsageError(`Budget "${value}" must be a number of dollars, such as 5. Leave out the "$".`);
   }
   return { monthlyUsd: Number(value) };
@@ -776,9 +776,17 @@ function formatUsageUnavailable(err: Error): string {
   return `Cost this month is unavailable. ${err.message}\n`;
 }
 
-function formatCostTotal(usage: UsageReport): string {
-  const deleted = usage.machines.filter((u) => u.deleted).reduce((sum, u) => sum + u.reportedUsd + u.estimatedUsd, 0);
-  const including = deleted > 0 ? `, including ${formatUsd(deleted)} for deleted machines` : "";
+/** The controller's total, naming the shares of deleted machines and of machines this laptop doesn't list. */
+function formatCostTotal(usage: UsageReport, machines: readonly MachineView[]): string {
+  const known = new Set(machines.map((m) => m.id));
+  const share = (entries: UsageReport["machines"]) => entries.reduce((sum, u) => sum + u.reportedUsd + u.estimatedUsd, 0);
+  const deleted = share(usage.machines.filter((u) => u.deleted));
+  const other = share(usage.machines.filter((u) => !u.deleted && !known.has(u.id)));
+  const parts = [
+    ...(deleted > 0 ? [`${formatUsd(deleted)} for deleted machines`] : []),
+    ...(other > 0 ? [`${formatUsd(other)} for other machines`] : []),
+  ];
+  const including = parts.length > 0 ? `, including ${parts.join(" and ")}` : "";
   return `Total this month: ${formatUsd(usage.totalUsd)}${including}\n`;
 }
 
@@ -841,7 +849,8 @@ function formatBudget(report: BudgetReport): string {
   const spent = `Spent this month: ${formatUsd(report.spentUsd)}`;
   const lines = [
     `Budget: ${formatUsd(report.monthlyUsd)} a month`,
-    report.monthlyUsd > 0 ? `${spent}, ${Math.round((report.spentUsd / report.monthlyUsd) * 100)}% of the budget` : spent,
+    // Floored, so the share reads 100% only once the budget blocks wakes.
+    report.monthlyUsd > 0 ? `${spent}, ${Math.floor((report.spentUsd / report.monthlyUsd) * 100)}% of the budget` : spent,
   ];
   if (report.blockedAt !== null) {
     lines.push(`The budget refused a wake on ${new Date(report.blockedAt).toISOString().slice(0, 10)} UTC.`);
@@ -859,19 +868,31 @@ function formatWakeSkippedNotice(name: string, reason: string): string {
   return `Wake skipped (${reason}). Run "t3modal wake ${name}" when ready.\n`;
 }
 
+/** The wake or create the budget refused, as the command that repeats it, without --force. */
+function forcedCommand(command: ParsedApiCommand | null): { verb: string; name: string; args: string } | null {
+  if (command?.kind === "wake") {
+    return { verb: "wake", name: command.name, args: `wake ${command.name}` };
+  }
+  if (command?.kind === "create") {
+    const { name, size, t3Version } = command.body;
+    const options = [...(size !== undefined ? [`--size ${size}`] : []), ...(t3Version !== undefined ? [`--t3-version ${t3Version}`] : [])];
+    return { verb: "create", name, args: ["create", name, ...options].join(" ") };
+  }
+  return null;
+}
+
 function formatCliError(err: unknown, command: ParsedApiCommand | null): string {
   if (err instanceof LocalApiClientError) {
     const { spentUsd, monthlyUsd } = err.details;
-    const forced =
-      command?.kind === "wake" ? { verb: "wake", name: command.name } : command?.kind === "create" ? { verb: "create", name: command.body.name } : null;
+    const forced = forcedCommand(command);
     if (err.code === "budget_exceeded" && forced !== null && typeof spentUsd === "number" && typeof monthlyUsd === "number") {
       return (
         `The ${formatUsd(monthlyUsd)} monthly budget is reached, with ${formatUsd(spentUsd)} spent this month. ` +
-        `Run "t3modal ${forced.verb} ${forced.name} --force" to ${forced.verb} ${forced.name} anyway.`
+        `Run "t3modal ${forced.args} --force" to ${forced.verb} ${forced.name} anyway.`
       );
     }
     if (err.code === "budget_exceeded" && !err.message.includes("--force")) {
-      return `${err.message}. Pass --force to override the monthly budget for one wake.`;
+      return `${err.message}. Pass --force to override the monthly budget for one ${forced?.verb ?? "wake"}.`;
     }
     if (err.code === "agent_working" && !err.message.includes("--anyway")) {
       return `${err.message}. Pass --anyway to delete anyway.`;

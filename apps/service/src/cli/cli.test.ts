@@ -354,10 +354,15 @@ describe("CLI commands against a live loopback local API", () => {
     expect(await runCli(["budget"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
     expect(c.stdout()).toBe("Budget: $20.00 a month\nSpent this month: $3.21, 16% of the budget\n");
 
-    budgetReport = { monthlyUsd: 20, spentUsd: 3.39, blockedAt: null };
-    const up = captureIo();
-    expect(await runCli(["budget"], { env: cliEnv(), io: up.io, clock: () => now })).toBe(0);
-    expect(up.stdout()).toContain("$3.39, 17% of the budget");
+    budgetReport = { monthlyUsd: 20, spentUsd: 19.996, blockedAt: null };
+    const under = captureIo();
+    expect(await runCli(["budget"], { env: cliEnv(), io: under.io, clock: () => now })).toBe(0);
+    expect(under.stdout()).toContain(", 99% of the budget");
+
+    budgetReport = { monthlyUsd: 20, spentUsd: 20, blockedAt: null };
+    const reached = captureIo();
+    expect(await runCli(["budget"], { env: cliEnv(), io: reached.io, clock: () => now })).toBe(0);
+    expect(reached.stdout()).toContain("$20.00, 100% of the budget");
   });
 
   test("budget refuses a monthlyUsd that isn't a number at the local API", async () => {
@@ -397,6 +402,11 @@ describe("CLI commands against a live loopback local API", () => {
         expect(await runCli(["budget", bad], { env: noTokenEnv, io: c.io })).toBe(1);
         expect(c.stderr()).toBe(`Budget "${bad}" must be a number of dollars, such as 5. Leave out the "$".\n`);
       }
+      const huge = "9".repeat(400);
+      const tooBig = captureIo();
+      expect(await runCli(["budget", huge], { env: noTokenEnv, io: tooBig.io })).toBe(1);
+      expect(tooBig.stderr()).toBe(`Budget "${huge}" must be a number of dollars, such as 5. Leave out the "$".\n`);
+
       const extra = captureIo();
       expect(await runCli(["budget", "5", "6"], { env: noTokenEnv, io: extra.io })).toBe(1);
       expect(extra.stderr()).toBe('Unexpected argument "6" for budget\n');
@@ -407,9 +417,13 @@ describe("CLI commands against a live loopback local API", () => {
 
   test("budget shows the controller's refusal of a budget over its limit", async () => {
     const c = captureIo();
-    expect(await runCli(["budget", "100001"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(1);
+    expect(await runCli(["budget", "100000.01"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(1);
     expect(c.stderr()).toBe("monthlyUsd must be a number of dollars from 0 to 100000\n");
     expect(budgetReport.monthlyUsd).toBe(20);
+
+    const top = captureIo();
+    expect(await runCli(["budget", "100000"], { env: cliEnv(), io: top.io, clock: () => now })).toBe(0);
+    expect(budgetReport.monthlyUsd).toBe(100_000);
   });
 
   test("budget shows the UTC day the budget first refused a wake this month", async () => {
@@ -443,6 +457,29 @@ describe("CLI commands against a live loopback local API", () => {
     const l = captureIo();
     expect(await runCli(["list"], { env: cliEnv(), io: l.io, clock: () => now })).toBe(0);
     expect(l.stdout()).not.toContain("this month");
+  });
+
+  test("status names the share of machines the laptop doesn't know and keeps the controller's total", async () => {
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    usageReport = {
+      statsUntil: now,
+      machines: [
+        { id: "m_1", name: "dev", deleted: false, costByDay: {}, reportedUsd: 1, estimatedUsd: 0 },
+        { id: "m_elsewhere", name: "far", deleted: false, costByDay: {}, reportedUsd: 0.5, estimatedUsd: 0.25 },
+        { id: "m_old", name: "old", deleted: true, costByDay: {}, reportedUsd: 0.25, estimatedUsd: 0 },
+      ],
+      totalUsd: 2.01,
+    };
+    const s = captureIo();
+    expect(await runCli(["status"], { env: cliEnv(), io: s.io, clock: () => now })).toBe(0);
+    expect(s.stdout()).toEndWith(
+      "  $1.00 this month\nTotal this month: $2.01, including $0.25 for deleted machines and $0.75 for other machines\n",
+    );
+
+    usageReport = { ...usageReport, machines: usageReport.machines.slice(0, 2), totalUsd: 1.75 };
+    const only = captureIo();
+    expect(await runCli(["status"], { env: cliEnv(), io: only.io, clock: () => now })).toBe(0);
+    expect(only.stdout()).toEndWith("\nTotal this month: $1.75, including $0.75 for other machines\n");
   });
 
   test("status with a name shows that machine's cost this month", async () => {
@@ -519,12 +556,35 @@ describe("CLI commands against a live loopback local API", () => {
     const blocked = captureIo();
     expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: blocked.io, clock: () => now })).toBe(1);
     expect(blocked.stderr()).toBe(
-      'The $20.00 monthly budget is reached, with $20.50 spent this month. Run "t3modal create dev --force" to create dev anyway.\n',
+      'The $20.00 monthly budget is reached, with $20.50 spent this month. Run "t3modal create dev --size small --force" to create dev anyway.\n',
     );
 
     const forced = captureIo();
     expect(await runCli(["create", "dev", "--force"], { env: cliEnv(), io: forced.io, clock: () => now })).toBe(0);
     expect(forced.stdout()).toContain("running");
+  });
+
+  test("a refused create suggests the full create command with its size and T3 version", async () => {
+    budgetBlocked = true;
+    const c = captureIo();
+    expect(
+      await runCli(["create", "big", "--size", "large", "--t3-version", "0.1.10"], { env: cliEnv(), io: c.io, clock: () => now }),
+    ).toBe(1);
+    expect(c.stderr()).toBe(
+      'The $20.00 monthly budget is reached, with $20.50 spent this month. Run "t3modal create big --size large --t3-version 0.1.10 --force" to create big anyway.\n',
+    );
+
+    const plain = captureIo();
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: plain.io, clock: () => now })).toBe(1);
+    expect(plain.stderr()).toContain('Run "t3modal create dev --force" to create dev anyway.');
+  });
+
+  test("a create refusal that lacks the spend or the budget names create in the --force hint", async () => {
+    budgetBlocked = true;
+    budgetNumbers = [Number.NaN, Number.NaN];
+    const c = captureIo();
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(1);
+    expect(c.stderr()).toBe("over budget. Pass --force to override the monthly budget for one create.\n");
   });
 
   test("delete refuses while an agent works with --anyway hint and deletes with --anyway", async () => {
