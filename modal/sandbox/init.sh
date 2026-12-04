@@ -35,7 +35,7 @@ chown "$T3_USER:$T3_USER" "$STATE"
 T3_KEEPS="CLAUDE_CODE_OAUTH_TOKEN GH_TOKEN"
 # DAEMON_KEEPS: the variables the daemon reads, the names in apps/daemon/src/main.ts. Neither token
 # is among them, so a sign-in the daemon runs, such as gh auth login, never meets GH_TOKEN.
-DAEMON_KEEPS="T3MODAL_MACHINE_ID T3MODAL_MACHINE_SECRET T3MODAL_CONTROLLER_URL MODAL_SANDBOX_ID"
+DAEMON_KEEPS="T3MODAL_MACHINE_ID T3MODAL_MACHINE_SECRET T3MODAL_CONTROLLER_URL T3MODAL_STARTED_AT MODAL_SANDBOX_ID"
 
 # keep_only <name...>: unsets every exported variable but these. It handles names only, so no value
 # reaches a command line. env -0 ends each variable with a NUL, and tr turns the newlines inside
@@ -112,6 +112,13 @@ clean_boot_state() {
 # db-backup.marker before T3 starts, and deletes stale -wal, -shm, and -journal sidecars.
 restore_db_backup() {
   if [ ! -e "$DB_BACKUP_MARKER" ] && [ ! -L "$DB_BACKUP_MARKER" ]; then
+    return 0
+  fi
+  # A controller takeover that couldn't remove the marker sets this. Its backup may be a
+  # checkpoint's, older than the live database, which survives the snapshot as after a power cut.
+  if [ "${T3MODAL_DB_BACKUP_STALE:-}" = 1 ]; then
+    echo "$(date -u +%FT%TZ) ignoring the database backup, which the controller marked stale" >>"$LOGS/supervisor.log"
+    rm -f "$DB_BACKUP_MARKER"
     return 0
   fi
   if [ -L "$DB_BACKUP_MARKER" ] || [ ! -f "$DB_BACKUP_MARKER" ]; then

@@ -43,6 +43,9 @@ export type SleepIdle = {
   idleMs: () => number;
   activitySeq: () => number;
   resetIdle: () => void;
+  /** When this sandbox started, ms since epoch. A memory restore moves it (§4.4, §9.6). */
+  startedAt: () => number;
+  personIdleMs: () => number;
 };
 
 export type SleepOptions = {
@@ -92,6 +95,10 @@ export const DEFAULT_OP_TIMEOUT_MS = 20 * 60_000;
 export const DEFAULT_STOPPING_RECOVERY_MS = 5 * 60_000;
 /** A checkpoint backup holds off sleeps until the controller's snapshot ends, or this long (§9.7). */
 export const DEFAULT_CHECKPOINT_HOLD_MS = 10 * 60_000;
+/** From this sandbox age, the next idle moment sleeps the machine (§9.6). */
+export const ROLLOVER_SOFT_MS = 23 * 60 * 60_000;
+/** At this sandbox age, the machine rolls over even if an agent is working (§9.6). */
+export const ROLLOVER_FORCED_MS = (23 * 60 + 40) * 60_000;
 /** Brief retry delays for transient 5xx or network errors on POST /machines/{id}/sleep. */
 export const DEFAULT_POST_RETRY_DELAYS_MS = [2_000, 4_000];
 
@@ -132,6 +139,14 @@ export function createSleeper(opts: SleepOptions) {
   let standbyActivitySeq = 0;
   let activeDrain: DrainManifest | null = null;
   let drainActivitySeq = 0;
+  /**
+   * What started the active drain. A rollover's drain from 23 hours isn't cancelled by a keep-awake
+   * or due work, since they only decide wakeAfter. Only an agent or a person cancels it. Nothing
+   * cancels a forced rollover's drain (§9.6).
+   */
+  let drainKind: "sleep" | "rollover" | "forced" = "sleep";
+  /** When the active drain began, on the monotonic clock. */
+  let drainStartedMono = 0;
   let lastSequence = 0;
   let maintenanceDepth = 0;
   /** Monotonic time the checkpoint hold ends, or null with no hold (§9.7). */
@@ -245,8 +260,9 @@ export function createSleeper(opts: SleepOptions) {
     });
   }
 
-  /** Cancels standby, draining, or quiescing. Never cancels stopping. */
+  /** Cancels standby, draining, or quiescing. Never cancels stopping or a forced rollover. */
   function cancelToActive(reason: string): void {
+    if (drainKind === "forced" && (phase === "draining" || phase === "quiescing")) return;
     if (phase === "standby") {
       phase = "active";
       standbySince = null;
@@ -278,11 +294,23 @@ export function createSleeper(opts: SleepOptions) {
         cancelToActive("machine became active");
       }
     } else if (phase === "draining") {
-      const seq = opts.idle.activitySeq();
-      if (maintenanceDepth > 0 || opts.idle.status().busy || seq !== drainActivitySeq) {
-        cancelToActive("machine became active");
-      }
+      if (drainCancelled(opts.idle.status(), opts.idle.activitySeq())) cancelToActive("machine became active");
     }
+  }
+
+  /** Whether an agent holds the machine. A keep-awake or due work doesn't count (§9.6). */
+  function agentsHold(idleStatus: IdleStatus): boolean {
+    return idleStatus.workingThreads + idleStatus.workingSubagents > 0 || idleStatus.agentsUnknown || idleStatus.cpuBusy;
+  }
+
+  /**
+   * Whether use since the drain began cancels it. cancelToActive ignores the answer for a forced
+   * rollover, and startDrain sets drainKind, so it never outlives its drain.
+   */
+  function drainCancelled(idleStatus: IdleStatus, seq: number): boolean {
+    if (maintenanceDepth > 0) return true;
+    if (drainKind === "rollover") return agentsHold(idleStatus) || opts.idle.personIdleMs() <= opts.monotonic() - drainStartedMono;
+    return idleStatus.busy || seq !== drainActivitySeq;
   }
 
   async function recoverToActive(myRun: number, resetIdle: boolean, mode: SleepMode): Promise<void> {
@@ -377,8 +405,10 @@ export function createSleeper(opts: SleepOptions) {
     }
   }
 
-  function startDrain(wakeAfter: boolean, mode: SleepMode): void {
+  function startDrain(wakeAfter: boolean, mode: SleepMode, kind: typeof drainKind = "sleep"): void {
     const myRun = ++runId;
+    drainKind = kind;
+    drainStartedMono = opts.monotonic();
     const cfg = readConfig();
     const now = opts.clock();
     const sequence = nextSequence();
@@ -429,10 +459,25 @@ export function createSleeper(opts: SleepOptions) {
 
     // 2. Quiesce. Disk sleep stops T3, checkpoints WAL, clears stale backups, and syncs.
     // Memory sleep keeps T3 running, runs SQLite online backup + marker, and syncs.
-    const mode = activeDrain.mode;
+    let mode = activeDrain.mode;
     phase = "quiescing";
     opts.log(`quiescing for ${mode} sleep sequence ${activeDrain.sequence} (acked=${activeDrain.acked})`);
     try {
+      if (mode === "memory") {
+        try {
+          await backupDb();
+        } catch (e) {
+          // A forced rollover can't wait for the next try, so it saves the disk with T3 stopped (§9.6).
+          if (drainKind !== "forced" || quiesceCancelled || myRun !== runId || closed) throw e;
+          opts.log(`database backup failed, so the rollover sleeps to disk: ${e instanceof Error ? e.message : String(e)}`);
+          mode = "disk";
+          activeDrain = { ...activeDrain!, mode };
+        }
+        if (quiesceCancelled || myRun !== runId || closed) {
+          await recoverToActive(myRun, false, mode);
+          return;
+        }
+      }
       if (mode === "disk") {
         await opts.stopAndHold(ac.signal);
         if (quiesceCancelled || myRun !== runId || closed) {
@@ -441,12 +486,6 @@ export function createSleeper(opts: SleepOptions) {
         }
         checkpointWal(opts.dbPath);
         safeClearBackup();
-        if (quiesceCancelled || myRun !== runId || closed) {
-          await recoverToActive(myRun, false, mode);
-          return;
-        }
-      } else {
-        await backupDb();
         if (quiesceCancelled || myRun !== runId || closed) {
           await recoverToActive(myRun, false, mode);
           return;
@@ -465,8 +504,8 @@ export function createSleeper(opts: SleepOptions) {
       return;
     }
 
+    const manifest = { ...activeDrain! };
     // 3. Stopping: point of no return. Ask the controller for a sleep and poll the op.
-    const manifest = { ...activeDrain };
     const stopAc = new AbortController();
     phase = "stopping";
     cancelController = stopAc;
@@ -494,6 +533,30 @@ export function createSleeper(opts: SleepOptions) {
     const idleMs = opts.idle.idleMs();
     const cfg = readConfig();
     const defaultMode: SleepMode = cfg.memorySleep ? "memory" : "disk";
+    const age = opts.clock() - opts.idle.startedAt();
+    if (age >= ROLLOVER_FORCED_MS && maintenanceDepth === 0 && !checkpointHeld()) {
+      if (phase === "draining" && drainKind === "rollover") {
+        forceDrain();
+        return;
+      }
+      if (phase === "draining" && drainKind === "sleep" && activeDrain !== null) {
+        // A person's sleep keeps its wakeAfter. It ends the sandbox anyway, so nothing may cancel it.
+        drainKind = "forced";
+        opts.log(`keeping sleep sequence ${activeDrain.sequence} going even if the machine gets busy, since the sandbox is near its limit`);
+        return;
+      }
+      if (phase === "active" || phase === "standby") {
+        standbySince = null;
+        opts.log("rolling over even if the machine is busy");
+        startDrain(true, defaultMode, "forced");
+        return;
+      }
+    }
+    if ((phase === "active" || phase === "standby") && rolloverIsDue(idleStatus, cfg)) {
+      standbySince = null;
+      startDrain(idleStatus.keepAwakeForever || idleStatus.keepAwakeSecs > 0 || idleStatus.workDue, defaultMode, "rollover");
+      return;
+    }
     if (phase === "active") {
       if (maintenanceDepth === 0 && !idleStatus.busy && idleMs >= cfg.idleBeforeStandbyMs) {
         // A checkpoint's snapshot is running. The sleep waits for it, and the next tick tries again.
@@ -514,10 +577,18 @@ export function createSleeper(opts: SleepOptions) {
         startDrain(false, defaultMode);
       }
     } else if (phase === "draining") {
-      if (maintenanceDepth > 0 || idleStatus.busy || seq !== drainActivitySeq) {
-        cancelToActive("machine became active");
-      }
+      if (drainCancelled(idleStatus, seq)) cancelToActive("machine became active");
     }
+  }
+
+  /**
+   * From 23 hours, a machine that no agent holds sleeps once its idle period has passed, without
+   * waiting for standby (§9.6).
+   */
+  function rolloverIsDue(idleStatus: IdleStatus, cfg: SleepConfig): boolean {
+    if (opts.clock() - opts.idle.startedAt() < ROLLOVER_SOFT_MS) return false;
+    if (maintenanceDepth > 0 || checkpointHeld()) return false;
+    return !agentsHold(idleStatus) && opts.idle.personIdleMs() >= cfg.idleBeforeStandbyMs;
   }
 
   function drain(req: { wakeAfter?: boolean; mode?: SleepMode } = {}): { ok: true } | { ok: false; error: "busy" } {
@@ -545,6 +616,31 @@ export function createSleeper(opts: SleepOptions) {
     return { ok: true };
   }
 
+  /** Turns the drain under way into a forced rollover, which nothing cancels and which wakes after. */
+  function forceDrain(): void {
+    if (activeDrain === null) return;
+    drainKind = "forced";
+    activeDrain = { ...activeDrain, wakeAfter: true };
+    opts.log(`rolling over sequence ${activeDrain.sequence} even if the machine is busy`);
+  }
+
+  /**
+   * POST /rollover: the controller's timer asks for a rollover, in case the daemon missed its own
+   * (§9.6). It rolls over now, even if the machine is busy, and joins a sleep already under way.
+   */
+  function rollover(): { ok: true; rollover: "started" | "joined" } | { ok: false; error: "busy" } {
+    if (phase === "quiescing" || phase === "stopping") return { ok: true, rollover: "joined" };
+    if (phase === "draining") {
+      if (drainKind !== "forced") forceDrain();
+      return { ok: true, rollover: "joined" };
+    }
+    if (maintenanceDepth > 0 || checkpointHeld()) return { ok: false, error: "busy" };
+    standbySince = null;
+    opts.log("rolling over at the controller's request, even if the machine is busy");
+    startDrain(true, readConfig().memorySleep ? "memory" : "disk", "forced");
+    return { ok: true, rollover: "started" };
+  }
+
   function sleepAck(sequence: number): { ok: true } | { ok: false; error: "stale_sequence" } {
     syncCancellation();
     if (phase !== "draining" || activeDrain === null || activeDrain.sequence !== sequence) {
@@ -564,6 +660,7 @@ export function createSleeper(opts: SleepOptions) {
   /** Guards /provision and /restart-t3 against overlapping quiescing or stopping. */
   function beginMaintenance(): (() => void) | null {
     if (phase === "quiescing" || phase === "stopping") return null;
+    if (phase === "draining" && drainKind === "forced") return null;
     if (phase === "standby" || phase === "draining") cancelToActive("maintenance");
     maintenanceDepth++;
     let released = false;
@@ -634,5 +731,5 @@ export function createSleeper(opts: SleepOptions) {
     wake?.();
   }
 
-  return { tick, drain, sleepAck, notifyUse, beginMaintenance, checkpointBackup, checkpointDone, restored, status, close };
+  return { tick, drain, rollover, sleepAck, notifyUse, beginMaintenance, checkpointBackup, checkpointDone, restored, status, close };
 }

@@ -47,3 +47,16 @@ export function loadRestored(path: string, bootId: string): RestoredIdentity | n
   if (!Number.isSafeInteger(startedAt) || (startedAt as number) <= 0) return null;
   return { sandboxId, startedAt: startedAt as number };
 }
+
+/**
+ * When this sandbox started, ms since epoch, which every rollover check reads (§9.6). A memory
+ * restore's start from restored.json comes first, then T3MODAL_STARTED_AT, which the controller
+ * sets when the wake's operation began, before Modal started the sandbox. Without a usable one, the
+ * kernel's boot time stands in, which a daemon restart doesn't move.
+ */
+export function sandboxStart(input: { saved: RestoredIdentity | null; env: string | undefined; now: number; uptimeMs: number }): number {
+  if (input.saved) return input.saved.startedAt;
+  const env = input.env !== undefined && /^[1-9][0-9]*$/.test(input.env) ? Number(input.env) : NaN;
+  if (Number.isSafeInteger(env) && env <= input.now) return env;
+  return Number.isFinite(input.uptimeMs) ? input.now - input.uptimeMs : input.now;
+}

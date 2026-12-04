@@ -287,6 +287,17 @@ export function createIdle(opts: IdleOptions) {
     hold();
   }
 
+  /**
+   * Last time a person used the machine, on the monotonic clock. Unlike the idle time, an agent, a
+   * keep-awake in force or due work doesn't restart it. The rollover from 23 hours waits on it (§9.6).
+   */
+  let lastPersonAt = opts.monotonic();
+
+  function personUse(): void {
+    lastPersonAt = opts.monotonic();
+    touch();
+  }
+
   /** Busy and total jiffies across all cores since boot, from the first line of /proc/stat. */
   function readCpu() {
     const fields = opts.readProcStat().split("\n")[0].trim().split(/\s+/).slice(1).map(Number);
@@ -499,7 +510,7 @@ export function createIdle(opts: IdleOptions) {
       saveKeepAwake(0);
       cpuLoad = 0;
       cpuPrev = null;
-      touch();
+      personUse();
     }
     lastSeenAt = now;
     return now;
@@ -509,12 +520,12 @@ export function createIdle(opts: IdleOptions) {
   function keepAwake(minutes: number | null): void {
     const now = wallClock();
     saveKeepAwake(minutes === null ? Infinity : minutes > 0 ? now + minutes * 60_000 : 0);
-    if (minutes !== 0) touch();
+    if (minutes !== 0) personUse();
   }
 
   function activity(): void {
     wallClock();
-    touch();
+    personUse();
   }
 
   /**
@@ -528,7 +539,7 @@ export function createIdle(opts: IdleOptions) {
     saveKeepAwake(0);
     cpuLoad = 0;
     cpuPrev = null;
-    touch();
+    personUse();
   }
 
   /**
@@ -559,8 +570,9 @@ export function createIdle(opts: IdleOptions) {
     } finally {
       t3db.close();
     }
+    // A person who writes while an agent works is present too, so this comes first.
+    if (personActed) return personUse();
     if (agentsWorking()) return touch();
-    if (personActed) return touch();
     if (kept) return touch();
     const mono = opts.monotonic();
     if (cpuBusy(mono)) return hold();
@@ -594,10 +606,16 @@ export function createIdle(opts: IdleOptions) {
     return opts.monotonic() - lastActivityAt;
   }
 
+  /** How long since a person last used the machine, on the monotonic clock. */
+  function personIdleMs(): number {
+    wallClock();
+    return opts.monotonic() - lastPersonAt;
+  }
+
   function activitySeq(): number {
     wallClock();
     return useSeq;
   }
 
-  return { tick, status, activity, keepAwake, schedule, restored, idleMs, activitySeq, resetIdle: hold };
+  return { tick, status, activity, keepAwake, schedule, restored, idleMs, activitySeq, resetIdle: hold, startedAt: () => startedAt, personIdleMs };
 }

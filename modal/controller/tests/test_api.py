@@ -97,6 +97,12 @@ class FakeCloud:
         # Each POST /backup/done that releases the daemon's hold: (sandbox id, snapshots taken before it).
         self.backup_dones: list[tuple[str, int]] = []
         self.backup_done_error: Exception | None = None
+        # Rollovers (§9.6): (sandbox id, daemon url, machine secret) of each POST /rollover.
+        self.rollovers: list[tuple[str, str, str]] = []
+        self.rollover_result = "started"  # "busy" for a 409, "too_old" for a 404, "failed" for another answer
+        self.rollover_error: Exception | None = None  # raised as when the daemon can't be reached
+        self.cleared_backups: list[str] = []  # each sandbox whose database backup marker was removed
+        self.clear_backup_errors: list[Exception] = []  # raised in turn by the next removals of the backup marker
 
     def restore(self, snapshot_id: str, *, args: dict) -> str:
         """As Modal's _experimental_from_snapshot under the machine's name, which keeps the same size."""
@@ -119,6 +125,19 @@ class FakeCloud:
         """As the daemon's POST /backup, which the controller retries for up to 2 minutes."""
         self.backups.append((sandbox_id, daemon.url, machine_secret, len(self.snapshots)))
         return self.backup_result
+
+    def rollover(self, sandbox_id: str, daemon: Endpoint, machine_secret: str) -> str:
+        """As the daemon's POST /rollover."""
+        self.rollovers.append((sandbox_id, daemon.url, machine_secret))
+        if self.rollover_error:
+            raise self.rollover_error
+        return self.rollover_result
+
+    def clear_db_backup(self, sandbox_id: str) -> None:
+        """Removes the database backup marker from the running sandbox's disk."""
+        self.cleared_backups.append(sandbox_id)
+        if self.clear_backup_errors:
+            raise self.clear_backup_errors.pop(0)
 
     def backup_done(self, sandbox_id: str, daemon: Endpoint, machine_secret: str) -> None:
         """As the daemon's POST /backup/done, which ends the hold a backup took."""
@@ -302,7 +321,7 @@ def test_creating_a_machine_returns_its_secret_once(client):
     assert all(secret not in later_r.text for later_r in later)
 
 
-def test_the_sandbox_env_carries_the_machine_id_secret_and_controller_url(client, cloud):
+def test_the_sandbox_env_carries_the_machine_id_secret_controller_url_and_start(client, cloud):
     r = create(client)
 
     [req] = cloud.created
@@ -310,6 +329,7 @@ def test_the_sandbox_env_carries_the_machine_id_secret_and_controller_url(client
         "T3MODAL_MACHINE_ID": r.json()["id"],
         "T3MODAL_MACHINE_SECRET": r.json()["machineSecret"],
         "T3MODAL_CONTROLLER_URL": CONTROLLER_URL,
+        "T3MODAL_STARTED_AT": str(NOW_MS),
     }
 
 

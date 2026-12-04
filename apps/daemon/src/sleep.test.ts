@@ -17,6 +17,8 @@ import {
 } from "./sleep.ts";
 import { alive, cleanUp, fakeSupervisor, runningThread, T0, tempDir, tracker } from "./testkit.ts";
 
+const HOUR = 60 * 60_000;
+
 const SECRET = "b3fb340d8e907cf8e3f170ae47ddae81133e3fe4de72f292a82333dfb7f25289";
 
 type SeenReq = { method: string; url: string; headers: IncomingHttpHeaders; body: Buffer };
@@ -112,8 +114,10 @@ async function setup(overrides: Partial<SleepOptions> & {
   controller?: Awaited<ReturnType<typeof fakeController>>;
   withSupervisor?: boolean;
   ignoreTerm?: boolean;
+  /** When the sandbox started, ms since epoch. The clocks start at T0. */
+  startedAt?: number;
 } = {}) {
-  const tr = await tracker();
+  const tr = await tracker(overrides.startedAt === undefined ? {} : { startedAt: overrides.startedAt });
   const ctrl = overrides.controller ?? (await fakeController());
   const logs: string[] = [];
   let syncCalls = 0;
@@ -1090,4 +1094,329 @@ test("a checkpoint backup during standby keeps the machine in standby", async ()
 
   assert.equal(await s.sleeper.checkpointBackup(), "backed_up");
   assert.equal(s.sleeper.status().phase, "standby");
+});
+
+test("from 23 hours an idle machine drains at the end of its idle period and skips standby", async () => {
+  const s = await setup({ startedAt: T0 - 23 * HOUR + 5 * 60_000, timers: { drainTimeoutMs: 60_000 } });
+
+  await s.advance(5 * 60_000 - 5_000);
+  assert.equal(s.sleeper.status().phase, "active");
+  await s.advance(5_000);
+
+  const st = s.sleeper.status();
+  assert.equal(st.phase, "draining");
+  assert.equal(st.drain?.mode, "memory");
+  assert.equal(st.drain?.wakeAfter, false);
+});
+
+test("a machine just under 23 hours old enters standby as usual", async () => {
+  const s = await setup({ startedAt: T0 - 23 * HOUR + 5 * 60_000 + 1, timers: { drainTimeoutMs: 60_000 } });
+
+  await s.advance(5 * 60_000);
+
+  assert.equal(s.sleeper.status().phase, "standby");
+});
+
+test("from 23 hours a kept-awake machine drains with wakeAfter once no one has used it for its idle period", async () => {
+  for (const minutes of [60, null]) {
+    const s = await setup({ startedAt: T0 - 23 * HOUR, timers: { drainTimeoutMs: 60_000 } });
+    s.tr.idle.keepAwake(minutes);
+    s.sleeper.notifyUse();
+
+    await s.advance(5 * 60_000 - 5_000);
+    assert.equal(s.sleeper.status().phase, "active", String(minutes));
+    await s.advance(5_000);
+
+    assert.equal(s.sleeper.status().phase, "draining", String(minutes));
+    assert.equal(s.sleeper.status().drain?.wakeAfter, true, String(minutes));
+  }
+});
+
+test("from 23 hours a machine with work due drains with wakeAfter", async () => {
+  const s = await setup({ startedAt: T0 - 23 * HOUR, timers: { drainTimeoutMs: 60_000 } });
+  s.tr.db.task("task-1", new Date(T0 + 7 * 60_000).toISOString());
+
+  await s.advance(5 * 60_000);
+
+  assert.equal(s.sleeper.status().phase, "draining");
+  assert.equal(s.sleeper.status().drain?.wakeAfter, true);
+});
+
+test("from 23 hours a person's use restarts the idle period before the rollover", async () => {
+  const s = await setup({ startedAt: T0 - 23 * HOUR, timers: { drainTimeoutMs: 60_000 } });
+  s.tr.idle.keepAwake(60);
+  await s.advance(2 * 60_000);
+  s.tr.idle.activity();
+  s.sleeper.notifyUse();
+
+  await s.advance(5 * 60_000 - 5_000);
+  assert.equal(s.sleeper.status().phase, "active");
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+});
+
+test("from 23 hours a working agent, CPU load or can't-tell holds off the rollover without starting a drain", async () => {
+  type S = Awaited<ReturnType<typeof setup>>;
+  const causes: [string, (s: S) => void, (s: S) => void][] = [
+    ["working agent", (s) => (s.tr.t3.threads = [runningThread("t1")]), (s) => (s.tr.t3.threads = [])],
+    ["CPU load", (s) => (s.tr.cpu.cores = 2), (s) => (s.tr.cpu.cores = 0)],
+    ["can't tell", (s) => (s.tr.t3.status = 500), (s) => (s.tr.t3.status = 200)],
+  ];
+  for (const [name, cause, end] of causes) {
+    const s = await setup({ startedAt: T0 - 23 * HOUR, timers: { drainTimeoutMs: 60 * 60_000 } });
+    s.tr.idle.keepAwake(60);
+    s.sleeper.notifyUse();
+    await s.advance(5_000);
+    cause(s);
+    await s.advance(10 * 60_000);
+    assert.equal(s.sleeper.status().phase, "active", name);
+
+    end(s);
+    for (let i = 0; i < 12 && s.sleeper.status().phase === "active"; i++) await s.advance(5_000);
+    assert.equal(s.sleeper.status().phase, "draining", name);
+    assert.equal(s.sleeper.status().drain?.sequence, 1, name);
+  }
+});
+
+test("from 23 hours the rollover waits for maintenance or a checkpoint hold without starting a drain", async () => {
+  const s = await setup({ startedAt: T0 - 23 * HOUR, timers: { drainTimeoutMs: 60 * 60_000 } });
+  s.tr.idle.keepAwake(60);
+  const release = s.sleeper.beginMaintenance()!;
+  await s.advance(6 * 60_000);
+  assert.equal(s.sleeper.status().phase, "active");
+  release();
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+  assert.equal(s.sleeper.status().drain?.sequence, 1);
+
+  const t = await setup({ startedAt: T0 - 23 * HOUR, timers: { drainTimeoutMs: 60 * 60_000 } });
+  t.tr.idle.keepAwake(60);
+  assert.equal(await t.sleeper.checkpointBackup(), "backed_up");
+  await t.advance(6 * 60_000);
+  assert.equal(t.sleeper.status().phase, "active");
+  t.sleeper.checkpointDone();
+  await t.advance(5_000);
+  assert.equal(t.sleeper.status().phase, "draining");
+  assert.equal(t.sleeper.status().drain?.sequence, 1);
+});
+
+test("a person's event in T3 during a rollover's drain cancels it", async () => {
+  const s = await setup({ startedAt: T0 - 23 * HOUR, timers: { drainTimeoutMs: 60_000 } });
+  s.tr.idle.keepAwake(60);
+  await s.advance(5 * 60_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+
+  s.tr.db.event("thread.visited");
+  await s.advance(5_000);
+
+  assert.equal(s.sleeper.status().phase, "active");
+});
+
+test("an agent starting during a rollover's drain cancels it", async () => {
+  const s = await setup({ startedAt: T0 - 23 * HOUR, timers: { drainTimeoutMs: 60_000 } });
+  s.tr.idle.keepAwake(60);
+  await s.advance(5 * 60_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+
+  s.tr.t3.threads = [runningThread("t1")];
+  await s.advance(5_000);
+
+  assert.equal(s.sleeper.status().phase, "active");
+});
+
+const FORCED = 23 * HOUR + 40 * 60_000;
+
+test("at 23 hours 40 minutes a person's sleep under way keeps its wakeAfter and nothing cancels it", async () => {
+  const s = await setup({ startedAt: T0 - FORCED + 3_000, timers: { drainTimeoutMs: 60_000 } });
+  assert.deepEqual(s.sleeper.drain({}), { ok: true });
+
+  await s.advance(5_000);
+  s.tr.t3.threads = [runningThread("t1")];
+  await s.advance(5_000);
+
+  assert.equal(s.sleeper.status().phase, "draining");
+  assert.equal(s.sleeper.status().drain?.sequence, 1);
+  assert.equal(s.sleeper.status().drain?.wakeAfter, false);
+});
+
+test("at 23 hours 40 minutes a rollover's drain under way becomes a forced rollover with wakeAfter", async () => {
+  const s = await setup({ startedAt: T0 - FORCED + 10 * 60_000, timers: { drainTimeoutMs: 60 * 60_000 } });
+  await s.advance(10 * 60_000 - 5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+  assert.equal(s.sleeper.status().drain?.wakeAfter, false);
+
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().drain?.wakeAfter, true);
+  s.tr.t3.threads = [runningThread("t1")];
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+  assert.equal(s.sleeper.status().drain?.sequence, 1);
+});
+
+test("at 23 hours 40 minutes a busy machine drains with wakeAfter", async () => {
+  const s = await setup({ startedAt: T0 - FORCED + 10_000, timers: { drainTimeoutMs: 60_000 } });
+  s.tr.t3.threads = [runningThread("t1")];
+
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "active");
+  await s.advance(5_000);
+
+  const st = s.sleeper.status();
+  assert.equal(st.phase, "draining");
+  assert.equal(st.drain?.mode, "memory");
+  assert.equal(st.drain?.wakeAfter, true);
+});
+
+test("use and busy states don't cancel a forced rollover", async () => {
+  const s = await setup({ startedAt: T0 - FORCED, timers: { drainTimeoutMs: 50 } });
+  s.tr.t3.threads = [runningThread("t1")];
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+
+  s.tr.idle.activity();
+  s.sleeper.notifyUse();
+  s.tr.idle.keepAwake(30);
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+
+  const req = await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+  assert.equal(JSON.parse(req.body.toString()).wakeAfter, true);
+});
+
+test("a forced rollover waits for a checkpoint hold and starts at the first tick after it ends", async () => {
+  const s = await setup({ startedAt: T0 - FORCED, timers: { drainTimeoutMs: 60_000 } });
+  s.tr.t3.threads = [runningThread("t1")];
+  assert.equal(await s.sleeper.checkpointBackup(), "backed_up");
+
+  await s.advance(60_000);
+  assert.equal(s.sleeper.status().phase, "active");
+
+  s.sleeper.checkpointDone();
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+});
+
+test("a forced rollover waits for maintenance, and maintenance gets busy once it runs", async () => {
+  const s = await setup({ startedAt: T0 - FORCED, timers: { drainTimeoutMs: 60_000 } });
+  const release = s.sleeper.beginMaintenance()!;
+
+  await s.advance(30_000);
+  assert.equal(s.sleeper.status().phase, "active");
+
+  release();
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+  assert.equal(s.sleeper.beginMaintenance(), null);
+  assert.equal(s.sleeper.status().phase, "draining");
+});
+
+test("a forced memory rollover whose backup fails falls back to a disk sleep with wakeAfter", async () => {
+  const s = await setup({
+    startedAt: T0 - FORCED,
+    timers: { drainTimeoutMs: 20 },
+    backupDb: async () => {
+      throw new Error("disk full");
+    },
+  });
+  s.tr.t3.threads = [runningThread("t1")];
+  await s.advance(5_000);
+
+  const req = await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+  const body = JSON.parse(req.body.toString());
+  assert.equal(body.mode, "disk");
+  assert.equal(body.wakeAfter, true);
+  assert.equal(s.stopHoldCalls, 1);
+  assert.equal(s.syncCalls, 1);
+});
+
+test("a forced rollover's backup that fails after the sleeper closed doesn't fall back to a disk sleep or restart T3", async () => {
+  let fail: (e: Error) => void = () => {};
+  const s = await setup({
+    startedAt: T0 - FORCED,
+    timers: { drainTimeoutMs: 20 },
+    backupDb: () => new Promise((_, reject) => (fail = reject)),
+  });
+  await s.advance(5_000);
+  await waitUntil(() => s.sleeper.status().phase === "quiescing");
+
+  s.sleeper.close();
+  fail(new Error("disk full"));
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.equal(s.stopHoldCalls, 0);
+  assert.equal(s.releaseCalls, 0);
+});
+
+test("a forced rollover the controller refuses returns to active and starts again at the next tick", async () => {
+  const ctrl = await fakeController({ sleepStatuses: [409] });
+  const s = await setup({ controller: ctrl, startedAt: T0 - FORCED, timers: { drainTimeoutMs: 20 } });
+  s.tr.t3.threads = [runningThread("t1")];
+  await s.advance(5_000);
+  await ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+  await waitUntil(() => s.sleeper.status().phase === "active");
+
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+  assert.equal(s.sleeper.status().drain?.sequence, 2);
+});
+
+test("after a memory restore the rollover counts from the new start", async () => {
+  const s = await setup({ startedAt: T0 - FORCED, timers: { drainTimeoutMs: 60_000 } });
+  s.tr.t3.threads = [runningThread("t1")];
+  s.tr.idle.restored(T0);
+  s.sleeper.restored("sb-2");
+
+  await s.advance(60_000);
+
+  assert.equal(s.sleeper.status().phase, "active");
+});
+
+test("rollover starts a forced rollover at any age, with wakeAfter", async () => {
+  const s = await setup({ timers: { drainTimeoutMs: 60_000 } });
+  s.tr.t3.threads = [runningThread("t1")];
+  await s.advance(5_000);
+
+  assert.deepEqual(s.sleeper.rollover(), { ok: true, rollover: "started" });
+
+  assert.equal(s.sleeper.status().phase, "draining");
+  assert.equal(s.sleeper.status().drain?.wakeAfter, true);
+  assert.equal(s.sleeper.status().drain?.mode, "memory");
+  s.sleeper.notifyUse();
+  assert.equal(s.sleeper.status().phase, "draining");
+});
+
+test("rollover joins a forced rollover or a sleep already under way", async () => {
+  const s = await setup({ memorySleep: false, timers: { drainTimeoutMs: 60_000 } });
+  assert.equal(s.sleeper.rollover().ok, true);
+  assert.deepEqual(s.sleeper.rollover(), { ok: true, rollover: "joined" });
+
+  const t = await setup({ memorySleep: false, timers: { drainTimeoutMs: 20 } });
+  assert.deepEqual(t.sleeper.drain({}), { ok: true });
+  await t.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+  assert.equal(t.sleeper.status().phase, "stopping");
+  assert.deepEqual(t.sleeper.rollover(), { ok: true, rollover: "joined" });
+});
+
+test("rollover turns a running drain into a forced one with wakeAfter", async () => {
+  const s = await setup({ timers: { drainTimeoutMs: 60_000 } });
+  assert.deepEqual(s.sleeper.drain({}), { ok: true });
+
+  assert.deepEqual(s.sleeper.rollover(), { ok: true, rollover: "joined" });
+
+  assert.equal(s.sleeper.status().drain?.wakeAfter, true);
+  s.tr.t3.threads = [runningThread("t1")];
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+});
+
+test("rollover answers busy during maintenance or a checkpoint hold", async () => {
+  const s = await setup({ timers: { drainTimeoutMs: 60_000 } });
+  const release = s.sleeper.beginMaintenance()!;
+  assert.deepEqual(s.sleeper.rollover(), { ok: false, error: "busy" });
+  release();
+
+  assert.equal(await s.sleeper.checkpointBackup(), "backed_up");
+  assert.deepEqual(s.sleeper.rollover(), { ok: false, error: "busy" });
+  s.sleeper.checkpointDone();
+  assert.deepEqual(s.sleeper.rollover(), { ok: true, rollover: "started" });
 });

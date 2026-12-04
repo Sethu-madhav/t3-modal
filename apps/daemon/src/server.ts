@@ -20,6 +20,7 @@ export type IdleRoutes = {
 export type SleepRoutes = {
   status: () => { phase: SleepPhase; drain: DrainManifest | null };
   drain: (req: { wakeAfter?: boolean; mode?: SleepMode }) => { ok: true } | { ok: false; error: "busy" };
+  rollover: () => { ok: true; rollover: "started" | "joined" } | { ok: false; error: "busy" };
   sleepAck: (sequence: number) => { ok: true } | { ok: false; error: "stale_sequence" };
   notifyUse: () => void;
   beginMaintenance: () => (() => void) | null;
@@ -72,6 +73,7 @@ export const MAX_KEEP_AWAKE_MINUTES = 24 * 60;
 const PASSIVE_SLEEPER: SleepRoutes = {
   status: () => ({ phase: "active", drain: null }),
   drain: () => ({ ok: false, error: "busy" }),
+  rollover: () => ({ ok: false, error: "busy" }),
   sleepAck: () => ({ ok: false, error: "stale_sequence" }),
   notifyUse: () => {},
   beginMaintenance: () => () => {},
@@ -154,6 +156,10 @@ export function createDaemon(opts: DaemonOptions): Server {
     if (req.method === "POST" && path === "/restored") return void restored(req, res, opts, sleeper, status);
     if (req.method === "POST" && path === "/restart-t3") return provisionRoute.restartT3(res);
     if (req.method === "POST" && path === "/backup") return void checkpointBackup(res, opts, sleeper);
+    if (req.method === "POST" && path === "/rollover") {
+      const result = sleeper.rollover();
+      return result.ok ? send(res, 200, { rollover: result.rollover }) : send(res, 409, { error: result.error });
+    }
     if (req.method === "POST" && path === "/backup/done") return send(res, 200, { released: sleeper.checkpointDone() });
     return send(res, 404, { error: "not_found" });
   });
