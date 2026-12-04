@@ -4,6 +4,7 @@
  * (apps/server/src/persistence/Migrations in T3 at 315b06c5ec), trimmed to the columns used here.
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -329,6 +330,7 @@ export async function tracker(overrides: Partial<IdleOptions> = {}, opts: { toke
  * daemon bundle and the controller's revision, and a stand-in `t3` program. The stand-in records
  * each call's arguments, prints `version` for --version, and prints a new random token for
  * `auth session issue`, or what the file `issue-output` holds. It writes its environment's names to `env.json`. It fails that call while `fail-issue` exists.
+ * With --json, it records each session with its label, and `auth session list --json` lists the ones not revoked.
  */
 export function machineFiles() {
   const dir = tempDir();
@@ -354,8 +356,27 @@ fs.writeFileSync(dir + "/env.json", JSON.stringify(Object.keys(process.env).sort
 if (args[0] === "--version") process.stdout.write(fs.readFileSync(dir + "/version", "utf8"));
 else if (args.slice(0, 3).join(" ") === "auth session issue") {
   if (fs.existsSync(dir + "/fail-issue")) process.exit(3);
+  const token = "t3tok-" + randomBytes(16).toString("hex");
   if (fs.existsSync(dir + "/issue-output")) process.stdout.write(fs.readFileSync(dir + "/issue-output", "utf8"));
-  else process.stdout.write("t3tok-" + randomBytes(16).toString("hex") + "\\n");
+  else if (args.includes("--json")) {
+    const label = args[args.indexOf("--label") + 1];
+    const session = { sessionId: "sess-" + randomBytes(4).toString("hex"), token, label };
+    fs.appendFileSync(dir + "/sessions.jsonl", JSON.stringify(session) + "\\n");
+    process.stdout.write(JSON.stringify({ ...session, method: "bearer-access-token" }) + "\\n");
+  } else process.stdout.write(token + "\\n");
+} else if (args.slice(0, 3).join(" ") === "auth session revoke") {
+  if (fs.existsSync(dir + "/fail-revoke")) process.exit(4);
+  fs.appendFileSync(dir + "/revoked.jsonl", JSON.stringify(args[3]) + "\\n");
+} else if (args.slice(0, 3).join(" ") === "auth session list") {
+  if (fs.existsSync(dir + "/fail-list")) process.exit(5);
+  if (fs.existsSync(dir + "/list-output")) {
+    process.stdout.write(fs.readFileSync(dir + "/list-output", "utf8"));
+    process.exit(0);
+  }
+  const read = (f) => (fs.existsSync(dir + f) ? fs.readFileSync(dir + f, "utf8").trim().split("\\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+  const revoked = new Set(read("/revoked.jsonl"));
+  const live = read("/sessions.jsonl").filter((s) => !revoked.has(s.sessionId));
+  process.stdout.write(JSON.stringify(live.map((s) => ({ sessionId: s.sessionId, method: "bearer-access-token", client: { label: s.label, deviceType: "bot" } }))) + "\\n");
 } else process.exit(2);
 `,
     { mode: 0o755 },
@@ -368,7 +389,16 @@ else if (args.slice(0, 3).join(" ") === "auth session issue") {
       return [];
     }
   };
+  /** Each session minted with --json, as {sessionId, token, label}. */
+  const sessions = (): { sessionId: string; token: string; label: string }[] => {
+    try {
+      return readFileSync(join(cli, "sessions.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    } catch {
+      return [];
+    }
+  };
   return {
+    sessions,
     dir,
     home,
     source,
@@ -488,4 +518,181 @@ export function installs(cli: string): string[] {
   } catch {
     return [];
   }
+}
+
+/** One message T3's WebSocket RPC got, with the RPC id, tag and payload when it is a request. */
+export type RpcMessage = { _tag: string; id?: string; tag?: string; requestId?: string; payload?: Record<string, unknown> };
+
+/**
+ * T3's project calls: POST /api/auth/websocket-ticket, GET /api/projects, POST /api/projects/mutate,
+ * and the WebSocket RPC at /ws with projectClone.start and subscribeProjectClones, in the JSON wire
+ * format that T3 0.1.10 speaks. The WebSocket side is a small RFC 6455 server, since Node has no
+ * WebSocket server. `clone(phase, error)` sends a clone event for the last started clone.
+ * `startFailure` makes projectClone.start fail with that detail. Only tokens `accept` takes pass auth.
+ */
+export async function fakeT3Projects() {
+  const state = {
+    /** Whether T3 accepts a bearer token. Tests point it at the stand-in t3's sessions. */
+    accept: (_token: string) => false,
+    tickets: new Map<string, string>(),
+    ticketRequests: [] as (string | undefined)[],
+    wsQueries: [] as URLSearchParams[],
+    received: [] as RpcMessage[],
+    projects: [] as { id: string; workspaceRoot: string; deletedAt: string | null }[],
+    mutations: [] as Record<string, unknown>[],
+    startFailure: null as string | null,
+    ticketStatus: 200,
+    /** Ends the WebSocket after projectClone.start answers, before any clone event. */
+    dropAfterStart: false,
+    /** Never answers projectClone.start. */
+    silentStart: false,
+    /** Answers projectClone.start with no projectId. */
+    startWithoutId: false,
+    /** Reports the clone done before it answers projectClone.start. */
+    doneBeforeExit: false,
+    /** Every clone's latest snapshot, which a new subscription gets first. */
+    snapshots: [] as Record<string, unknown>[],
+    /** Never answers projectClone.cancel. */
+    silentCancel: false,
+    /** Sends a clone-events chunk that holds no list before the first real one. */
+    junkChunkFirst: false,
+    sockets: [] as import("node:stream").Duplex[],
+  };
+  let lastClone: { projectId: string; send: (snapshot: Record<string, unknown>) => void; raw: (values: unknown) => void } | null = null;
+  const authorized = (h: string | undefined) => h !== undefined && h.startsWith("Bearer ") && state.accept(h.slice(7));
+  const server = createServer((req, res) => {
+    const json = (status: number, body: unknown) => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    let text = "";
+    req.on("data", (c) => (text += c));
+    req.on("end", () => {
+      if (!authorized(req.headers.authorization)) return json(401, { code: "auth_invalid" });
+      if (req.method === "POST" && req.url === "/api/auth/websocket-ticket") {
+        state.ticketRequests.push(req.headers.authorization);
+        if (state.ticketStatus !== 200) return json(state.ticketStatus, { code: "nope" });
+        const ticket = `ticket-${state.tickets.size + 1}`;
+        state.tickets.set(ticket, req.headers.authorization!.slice(7));
+        return json(200, { ticket, expiresAt: "2026-12-04T17:00:00.000Z" });
+      }
+      if (req.method === "GET" && req.url === "/api/projects") return json(200, { projects: state.projects, updatedAt: "x" });
+      if (req.method === "POST" && req.url === "/api/projects/mutate") {
+        const body = JSON.parse(text) as Record<string, unknown>;
+        state.mutations.push(body);
+        const project = state.projects.find((p) => p.id === body.projectId);
+        if (body.type === "project.delete" && project) project.deletedAt = "2026-12-04T17:00:00.000Z";
+        return json(200, project ?? {});
+      }
+      json(404, {});
+    });
+  });
+  server.on("upgrade", (req, socket) => {
+    const url = new URL(req.url ?? "/", "http://t3");
+    state.wsQueries.push(url.searchParams);
+    state.sockets.push(socket);
+    const ticket = url.searchParams.get("wsTicket");
+    if (url.pathname !== "/ws" || ticket === null || !state.tickets.has(ticket) || url.searchParams.get("orchestrationProtocol") !== "2") {
+      socket.end("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n");
+      return;
+    }
+    const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+    const sendText = (value: unknown) => {
+      if (socket.destroyed) return;
+      const payload = Buffer.from(JSON.stringify(value));
+      const head =
+        payload.length < 126
+          ? Buffer.from([0x81, payload.length])
+          : Buffer.from([0x81, 126, payload.length >> 8, payload.length & 0xff]);
+      socket.write(Buffer.concat([head, payload]));
+    };
+    let subscription: string | null = null;
+    let buffered = Buffer.alloc(0);
+    socket.on("data", (chunk: Buffer) => {
+      buffered = Buffer.concat([buffered, chunk]);
+      for (;;) {
+        if (buffered.length < 2) return;
+        const opcode = buffered[0]! & 0x0f;
+        let length = buffered[1]! & 0x7f;
+        let offset = 2;
+        if (length === 126) {
+          length = buffered.readUInt16BE(2);
+          offset = 4;
+        } else if (length === 127) {
+          length = Number(buffered.readBigUInt64BE(2));
+          offset = 10;
+        }
+        if (buffered.length < offset + 4 + length) return;
+        const mask = buffered.subarray(offset, offset + 4);
+        const payload = Buffer.from(buffered.subarray(offset + 4, offset + 4 + length));
+        for (let i = 0; i < payload.length; i++) payload[i] = payload[i]! ^ mask[i % 4]!;
+        buffered = buffered.subarray(offset + 4 + length);
+        if (opcode === 8) {
+          socket.end(Buffer.from([0x88, 0]));
+          return;
+        }
+        if (opcode !== 1) continue;
+        const message = JSON.parse(payload.toString("utf8")) as RpcMessage;
+        state.received.push(message);
+        if (message._tag === "Request" && message.tag === "subscribeProjectClones") {
+          subscription = message.id!;
+          if (state.junkChunkFirst) sendText({ _tag: "Chunk", requestId: subscription, values: ["junk"] });
+          sendText({ _tag: "Chunk", requestId: subscription, values: [state.snapshots] });
+        }
+        if (message._tag === "Request" && message.tag === "projectClone.cancel") {
+          if (state.silentCancel) continue;
+          const snapshot = state.snapshots.find((s) => s.projectId === message.payload!.projectId);
+          if (snapshot) snapshot.phase = "cancelled";
+          sendText({ _tag: "Exit", requestId: message.id, exit: { _tag: "Success", value: { applied: snapshot !== undefined } } });
+        }
+        if (message._tag === "Request" && message.tag === "projectClone.start") {
+          if (state.silentStart) continue;
+          if (state.startFailure !== null) {
+            sendText({ _tag: "Exit", requestId: message.id, exit: { _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "SourceControlRepositoryError", detail: state.startFailure } }] } });
+            continue;
+          }
+          const projectId = `proj-${state.projects.length + 1}`;
+          const payloadIn = message.payload!;
+          state.projects.push({ id: projectId, workspaceRoot: String(payloadIn.destinationPath), deletedAt: null });
+          if (state.startWithoutId) {
+            sendText({ _tag: "Exit", requestId: message.id, exit: { _tag: "Success", value: { cwd: payloadIn.destinationPath } } });
+            continue;
+          }
+          if (state.doneBeforeExit && subscription !== null) sendText({ _tag: "Chunk", requestId: subscription, values: [[{ projectId, phase: "done", error: null }]] });
+          sendText({ _tag: "Exit", requestId: message.id, exit: { _tag: "Success", value: { projectId, cwd: payloadIn.destinationPath, remoteUrl: payloadIn.remoteUrl, repository: null } } });
+          if (state.dropAfterStart) {
+            socket.destroy();
+            return;
+          }
+          const base = { projectId, remoteUrl: payloadIn.remoteUrl, destinationPath: payloadIn.destinationPath };
+          state.snapshots.push({ ...base, phase: "running" });
+          lastClone = {
+            projectId,
+            send: (snapshot) => {
+              const at = state.snapshots.findIndex((s) => s.projectId === projectId);
+              state.snapshots[at] = { ...base, ...snapshot };
+              if (subscription !== null) sendText({ _tag: "Chunk", requestId: subscription, values: [state.snapshots] });
+            },
+            raw: (values) => subscription !== null && sendText({ _tag: "Chunk", requestId: subscription, values }),
+          };
+          lastClone.send({ phase: "running", stage: "connecting", error: null });
+        }
+      }
+    });
+    socket.on("error", () => {});
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  cleanups.push(() => {
+    for (const s of state.sockets) s.destroy();
+    server.close();
+  });
+  const clone = (phase: "done" | "failed" | "cancelled" | "running", error: string | null = null) => {
+    lastClone!.send({ phase, stage: "checkout", error });
+  };
+  /** Sends a clone-events chunk with these values as they are. */
+  const rawChunk = (values: unknown) => lastClone!.raw(values);
+  /** Ends every WebSocket, as T3 restarting would. */
+  const dropSockets = () => state.sockets.forEach((s) => s.destroy());
+  return Object.assign(state, { clone, rawChunk, dropSockets, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
 }

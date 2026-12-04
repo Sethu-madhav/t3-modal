@@ -7,11 +7,13 @@ import { availableParallelism, homedir } from "node:os";
 import { join } from "node:path";
 import { createHeartbeat } from "./heartbeat.ts";
 import { createIdle } from "./idle.ts";
+import { createProjects } from "./projects.ts";
 import { createProvisioner } from "./provision.ts";
 import { loadRestored, sandboxStart } from "./restored.ts";
 import { createRestarter, KILL_AFTER_MS, START_TIMEOUT_MS } from "./restart.ts";
 import { createDaemon } from "./server.ts";
-import { createSleeper } from "./sleep.ts";
+import { createSleeper, ROLLOVER_FORCED_MS } from "./sleep.ts";
+import { createT3Projects } from "./t3projects.ts";
 
 const PORT = 3774;
 /** The idle tracker looks at T3 and the CPU this often. */
@@ -96,6 +98,14 @@ const provisioner = createProvisioner({
   log,
 });
 
+const projects = createProjects({
+  home,
+  t3: createT3Projects({ t3Url: "http://127.0.0.1:3773", t3Bin: join(home, ".local", "bin", "t3"), home, log }),
+  beginMaintenance: sleeper.beginMaintenance,
+  untilForcedRollover: () => idle.startedAt() + ROLLOVER_FORCED_MS - Date.now(),
+  log,
+});
+
 const server = createDaemon({
   secret: env.T3MODAL_MACHINE_SECRET,
   machineId: env.T3MODAL_MACHINE_ID,
@@ -109,6 +119,7 @@ const server = createDaemon({
   sleeper,
   provisioner,
   restartT3: restarter.restart,
+  projects,
   restartSelf: () => {
     log("exiting, so init.sh starts the daemon provisioning installed");
     process.exit(0);

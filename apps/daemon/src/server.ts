@@ -4,6 +4,7 @@
  */
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { ProjectsHandler } from "./projects.ts";
 import type { ProvisionRequest, ProvisionResult, Provisioned } from "./provision.ts";
 import { SANDBOX_ID, saveRestored } from "./restored.ts";
 import type { DrainManifest, SleepMode, SleepPhase } from "./sleep.ts";
@@ -54,6 +55,8 @@ export type DaemonOptions = {
   /** Where to persist {sandboxId, startedAt, bootId} across daemon restarts on the same boot. */
   restoredPath?: string;
   bootId?: string;
+  /** POST /projects, GET /projects/clones/:id and POST /projects/env (projects.ts). */
+  projects?: ProjectsHandler;
 };
 
 /** After MAX_FAILURES failed requests within FAILURE_WINDOW_MS, every request gets 429 for LOCKOUT_MS. */
@@ -161,6 +164,7 @@ export function createDaemon(opts: DaemonOptions): Server {
       return result.ok ? send(res, 200, { rollover: result.rollover }) : send(res, 409, { error: result.error });
     }
     if (req.method === "POST" && path === "/backup/done") return send(res, 200, { released: sleeper.checkpointDone() });
+    if (opts.projects && (path === "/projects" || path.startsWith("/projects/"))) return opts.projects(req, res, path);
     return send(res, 404, { error: "not_found" });
   });
 }
@@ -342,7 +346,7 @@ function provisionRequest(body: unknown): ProvisionRequest | null {
  * empty body is null. A body within the limit is read to its end, so the answer never races the
  * upload. One over the limit resolves as soon as it passes it, and the rest is never kept.
  */
-function readJson(req: IncomingMessage): Promise<unknown> {
+export function readJson(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -377,7 +381,7 @@ function digest(text: string): Buffer {
   return createHash("sha256").update(text).digest();
 }
 
-function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
+export function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
   res.writeHead(status, { "content-type": "application/json", ...headers });
   res.end(JSON.stringify(body));
 }

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { DB_BACKUP_MARKER_NAME, DB_BACKUP_NAME } from "./backup.ts";
+import { createProjects } from "./projects.ts";
 import { createRestarter } from "./restart.ts";
 import { sign } from "./signing.ts";
 import {
@@ -13,6 +14,7 @@ import {
   DEFAULT_DRAIN_TIMEOUT_MS,
   DEFAULT_IDLE_BEFORE_STANDBY_MS,
   DEFAULT_STANDBY_MS,
+  ROLLOVER_FORCED_MS,
   type SleepOptions,
 } from "./sleep.ts";
 import { alive, cleanUp, fakeSupervisor, runningThread, T0, tempDir, tracker } from "./testkit.ts";
@@ -1419,4 +1421,43 @@ test("rollover answers busy during maintenance or a checkpoint hold", async () =
   assert.deepEqual(s.sleeper.rollover(), { ok: false, error: "busy" });
   s.sleeper.checkpointDone();
   assert.deepEqual(s.sleeper.rollover(), { ok: true, rollover: "started" });
+});
+
+test("a clone's hold, wired as main.ts wires it, ends at the forced rollover, which then starts", async () => {
+  // The sandbox is 200 ms short of its forced rollover, so the clone may hold off sleep that long.
+  const s = await setup({ startedAt: T0 - FORCED + 200, timers: { drainTimeoutMs: 60_000 } });
+  assert.equal(ROLLOVER_FORCED_MS, FORCED);
+  const home = tempDir();
+  const projects = createProjects({
+    home,
+    t3: {
+      // A clone that never ends.
+      startClone: async () => ({ projectId: "proj-1", finished: new Promise(() => {}) }),
+      cloneRunning: async () => true,
+      revokeLeftovers: async () => {},
+      findProject: async () => null,
+      deleteProject: async () => {},
+    },
+    beginMaintenance: s.sleeper.beginMaintenance,
+    untilForcedRollover: () => s.tr.idle.startedAt() + ROLLOVER_FORCED_MS - s.tr.clock.wall,
+    log: (l) => s.logs.push(l),
+  });
+  const server = createServer((req, res) => projects(req, res, new URL(req.url ?? "/", "http://d").pathname));
+  closers.push(() => server.close());
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/projects`, {
+    method: "POST",
+    body: JSON.stringify({ repo: "octocat/Hello-World" }),
+    headers: { "content-type": "application/json" },
+  });
+  assert.equal(res.status, 202);
+
+  // Past 23:40 with the clone's hold still on, the forced rollover waits.
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "active");
+
+  // The hold ends at the time it had left, and the next tick starts the forced rollover.
+  await waitUntil(() => s.logs.some((l) => l.includes("at the forced rollover")));
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
 });
