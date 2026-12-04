@@ -557,13 +557,20 @@ async function readGlobalGitConfig(env: Record<string, string | undefined>, key:
 }
 
 /** Runs `gh auth token` with its output on a pipe, so the token never reaches the terminal or a log. */
+const GH_TOKEN_VARIABLES = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
+
 async function readGhToken(env: Record<string, string | undefined>): Promise<string> {
   const gh = Bun.which("gh", { PATH: env.PATH ?? "" });
   if (gh === null) {
     throw new Error("gh is not on PATH. Paste a fine-grained token instead. Nothing was stored.");
   }
+  // gh prints a token variable ahead of the laptop's own login, so the child runs without them.
+  const childEnv = { ...env };
+  for (const name of GH_TOKEN_VARIABLES) {
+    delete childEnv[name];
+  }
   const child = Bun.spawn([gh, "auth", "token"], {
-    env: env as Record<string, string>,
+    env: childEnv as Record<string, string>,
     stdin: "ignore",
     stdout: "pipe",
     stderr: "ignore",

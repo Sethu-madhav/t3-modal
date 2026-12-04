@@ -2,7 +2,7 @@
  * Agent and GitHub accounts that every machine shares (implementation.md §11.2, §12.2).
  * The service sends them to the controller's PUT /credentials/{kind}. It never logs a token.
  */
-import type { Cloud } from "../cloud/index.ts";
+import { ValidationError, type Cloud } from "../cloud/index.ts";
 import { GitHubClient } from "../github/index.ts";
 import type { StateStore } from "../state/index.ts";
 
@@ -52,6 +52,16 @@ export function validateGithubToken(token: string): void {
       "The GitHub token must start with github_pat_, ghp_, gho_, ghu_ or ghs_, be at least 36 characters, and hold only printable ASCII with no spaces.",
     );
   }
+}
+
+// Mirrors _GIT_NAME in modal/controller/t3modal_controller/controller.py. Change both together.
+// 1 to 256 code points with no control characters and no < or >, and at least 1 character that
+// isn't whitespace or the punctuation git strips from a name's ends.
+const GIT_NAME = /^(?=.*[^\s.,:;"\\'])[^\x00-\x1f\x7f-\x9f<>]{1,256}$/su;
+
+/** Whether the controller accepts name as GIT_USER_NAME. */
+export function gitNameIsValid(name: string): boolean {
+  return GIT_NAME.test(name);
 }
 
 const DAY_MS = 24 * 3600_000;
@@ -105,16 +115,33 @@ export class Accounts {
       req.gitIdentity === "laptop"
         ? req
         : {
-            name: profile.name !== null && profile.name.trim() !== "" ? profile.name : profile.login,
+            name: profile.name !== null && gitNameIsValid(profile.name) ? profile.name : profile.login,
             email: `${profile.id}+${profile.login}@users.noreply.github.com`,
           };
-    await this.cloud.putCredential("github", { GH_TOKEN: req.token, GIT_USER_NAME: name, GIT_USER_EMAIL: email });
+    try {
+      await this.cloud.putCredential("github", { GH_TOKEN: req.token, GIT_USER_NAME: name, GIT_USER_EMAIL: email });
+    } catch (err) {
+      if (
+        req.gitIdentity === "github" &&
+        err instanceof ValidationError &&
+        err.code === "invalid_credential" &&
+        err.message.includes("GIT_USER_")
+      ) {
+        throw new ValidationError(err.code, `${err.message} Try t3modal accounts github --git-identity laptop.`);
+      }
+      throw err;
+    }
     this.log(`stored the GitHub token for ${profile.login}`);
     if (profile.unreadableExpiry !== null) {
       this.log(`GitHub's token expiry ${JSON.stringify(profile.unreadableExpiry)} could not be read, so no expiry check runs`);
     }
-    const { githubTokenExpiresAt: _old, ...state } = this.stateStore.load();
-    this.stateStore.save(profile.expiresAt === null ? state : { ...state, githubTokenExpiresAt: profile.expiresAt });
+    try {
+      const { githubTokenExpiresAt: _old, ...state } = this.stateStore.load();
+      this.stateStore.save(profile.expiresAt === null ? state : { ...state, githubTokenExpiresAt: profile.expiresAt });
+    } catch (err) {
+      this.log(`saving the GitHub token expiry failed: ${err instanceof Error ? err.message : String(err)}`);
+      throw new Error("The token is stored, but t3modal couldn't save its expiry date. Run t3modal accounts github again.");
+    }
     return { login: profile.login, name, email, expiresAt: profile.expiresAt };
   }
 

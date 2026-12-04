@@ -76,12 +76,17 @@ export class GitHubClient {
           "User-Agent": "t3modal",
           "X-GitHub-Api-Version": "2022-11-28",
         },
+        // A redirect would carry the token to another host, so it isn't followed.
+        redirect: "manual",
         signal: AbortSignal.timeout(30_000),
       });
       body = res.ok ? await res.json() : null;
     } catch (e) {
       const detail = redactSecrets(e instanceof Error ? e.message : String(e), [token]);
       throw new GitHubError(`GitHub could not be reached: ${detail}`);
+    }
+    if (res.status >= 300 && res.status < 400) {
+      throw new GitHubError("GitHub answered with a redirect, so t3modal didn't follow it with the token.");
     }
     if (res.status === 401) {
       throw new GitHubTokenRejectedError();

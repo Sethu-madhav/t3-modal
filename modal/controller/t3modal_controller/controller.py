@@ -110,7 +110,8 @@ _TOKEN = (re.compile(r"[!-~]+"), "must be printable ASCII with no spaces or line
 # init.sh writes the commit name and email to /etc/gitconfig at every boot (§12.2). Git drops < and >
 # from an identity, and the 256-character cap keeps a pasted file out of the config. Git 2.39, the
 # image's, strips spaces and . , : ; < > " \ ' from both ends of a name, and refuses to commit with a
-# name it strips to nothing.
+# name it strips to nothing. gitNameIsValid in apps/service/src/accounts/index.ts mirrors this rule,
+# so change both together.
 _GIT_NAME = (
     re.compile(r"(?=.*[^\s.,:;\"\\'])[^\x00-\x1f\x7f-\x9f<>]{1,256}"),
     "must be 1 to 256 characters with no control characters, < or >, and not only spaces and . , : ; \" \\ '",

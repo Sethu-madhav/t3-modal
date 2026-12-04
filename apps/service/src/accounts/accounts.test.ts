@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startLocalApi, type LocalApiServer } from "../api/index.ts";
@@ -7,10 +8,10 @@ import { ValidationError, type Cloud } from "../cloud/index.ts";
 import type { DaemonClient } from "../daemon/index.ts";
 import type { SecretStore } from "../keychain/index.ts";
 import { MachineRuntime } from "../machines/index.ts";
-import { runCli, type CliIo, type CliPrompt } from "../cli/index.ts";
+import { createTerminalPrompt, runCli, type CliIo, type CliPrompt, type PromptInput } from "../cli/index.ts";
 import { ensureApiToken, StateStore } from "../state/index.ts";
-import { GitHubClient } from "../github/index.ts";
-import { Accounts } from "./index.ts";
+import { GitHubClient, GitHubError } from "../github/index.ts";
+import { Accounts, gitNameIsValid } from "./index.ts";
 
 const CLAUDE_TOKEN = "sk-ant-oat01-accounts-test-token-0123456789";
 const GH_TOKEN = "github_pat_accounts_test_token_0123456789";
@@ -125,9 +126,19 @@ describe("t3modal accounts against a live loopback local API", () => {
   function standIn(name: string, body = "exit 0"): string {
     const argsFile = join(dir, `${name}.args`);
     const path = join(bin, name);
-    writeFileSync(path, `#!/bin/sh\nfor a in "$@"; do printf '%s\\n' "$a" >> '${argsFile}'; done\n${body}\n`);
+    const envFile = join(dir, `${name}.env`);
+    writeFileSync(
+      path,
+      `#!/bin/sh\nfor a in "$@"; do printf '%s\\n' "$a" >> '${argsFile}'; done\n/usr/bin/env >> '${envFile}'\n${body}\n`,
+    );
     chmodSync(path, 0o755);
     return argsFile;
+  }
+
+  /** Everything a stand-in program saw in its environment, over all its runs. */
+  function childEnv(name: string): string {
+    const envFile = join(dir, `${name}.env`);
+    return existsSync(envFile) ? readFileSync(envFile, "utf8") : "";
   }
 
   function args(argsFile: string): string[] {
@@ -148,10 +159,15 @@ describe("t3modal accounts against a live loopback local API", () => {
     },
   };
 
-  async function cli(argv: string[], stdinIsTTY = true): Promise<number> {
+  async function cli(
+    argv: string[],
+    stdinIsTTY = true,
+    extra: { env?: Record<string, string>; prompt?: CliPrompt } = {},
+  ): Promise<number> {
     return runCli(argv, {
       stdinIsTTY,
       env: {
+        ...extra.env,
         PATH: bin,
         HOME: home,
         GIT_CONFIG_GLOBAL: join(home, "gitconfig"),
@@ -159,7 +175,7 @@ describe("t3modal accounts against a live loopback local API", () => {
         T3MODAL_API_PORT: String(server!.port),
       },
       io,
-      prompt,
+      prompt: extra.prompt ?? prompt,
     });
   }
 
@@ -236,7 +252,7 @@ describe("t3modal accounts against a live loopback local API", () => {
     expect(puts).toEqual([]);
   });
 
-  test("no Claude Code token reaches an argument list, the CLI's output or the service log on any path", async () => {
+  test("no Claude Code token reaches a child program's arguments or environment, the CLI's output or the service log", async () => {
     const claudeArgs = standIn("claude", 'echo "signed in"');
     const runs: Array<() => void> = [
       () => {
@@ -258,7 +274,8 @@ describe("t3modal accounts against a live loopback local API", () => {
     }
 
     expect(puts).toHaveLength(1);
-    const seen = [args(claudeArgs).join("\n"), out, err, logLines.join("\n")].join("\n");
+    const seen = [args(claudeArgs).join("\n"), childEnv("claude"), out, err, logLines.join("\n")].join("\n");
+    expect(childEnv("claude")).toContain("PATH=");
     expect(seen).not.toContain(CLAUDE_TOKEN);
     expect(seen).not.toContain("accounts-test-token");
   });
@@ -794,7 +811,7 @@ describe("t3modal accounts against a live loopback local API", () => {
     expect(err).not.toContain(GH_TOKEN);
   });
 
-  test("no GitHub token reaches an argument list, the CLI's output or the service log on any path", async () => {
+  test("no GitHub token reaches a child program's arguments or environment, the CLI's output or the service log", async () => {
     const ghArgs = standIn("gh", `printf '%s\\n' '${GH_LOGIN_TOKEN}'`);
     githubUsers.set(GH_LOGIN_TOKEN, { id: 99, login: "laptop-user", name: "Laptop User" });
     const runs: Array<() => void> = [
@@ -823,7 +840,8 @@ describe("t3modal accounts against a live loopback local API", () => {
     }
 
     expect(puts).toHaveLength(2);
-    const seen = [args(ghArgs).join("\n"), out, err, logLines.join("\n")].join("\n");
+    const seen = [args(ghArgs).join("\n"), childEnv("gh"), out, err, logLines.join("\n")].join("\n");
+    expect(childEnv("gh")).toContain("PATH=");
     for (const token of [GH_TOKEN, GH_LOGIN_TOKEN, "github_pat_unknown_to_github_0123456789"]) {
       expect(seen).not.toContain(token);
     }
@@ -974,5 +992,190 @@ describe("t3modal accounts against a live loopback local API", () => {
 
     expect(questions).toEqual([]);
     expect(err).toContain("cannot reach local t3modal service");
+  });
+
+  test("GitHub calls don't follow a redirect, so the token never reaches the redirect's target", async () => {
+    const elsewhere: string[] = [];
+    const target = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        elsewhere.push(req.headers.get("authorization") ?? "");
+        return Response.json({ id: 1, login: "moved", name: "Moved" });
+      },
+    });
+    github.stop(true);
+    github = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (req) =>
+        new Response(null, {
+          status: Number(new URL(req.url).searchParams.get("status") ?? "302"),
+          headers: { Location: `http://127.0.0.1:${target.port}/user` },
+        }),
+    });
+    try {
+      for (const status of [300, 301, 302, 303, 307, 308]) {
+        const client = new GitHubClient({ apiBaseUrl: `http://127.0.0.1:${github.port}`, fetch: (url, init) => fetch(`${url}?status=${status}`, init) });
+        const failure = await client.profile(GH_TOKEN).catch((e: unknown) => e);
+        expect(failure).toBeInstanceOf(GitHubError);
+        expect((failure as Error).message).toBe("GitHub answered with a redirect, so t3modal didn't follow it with the token.");
+      }
+      expect(elsewhere).toEqual([]);
+    } finally {
+      target.stop(true);
+    }
+  });
+
+  test("a profile name git can't store falls back to the login", async () => {
+    for (const name of [".", "Jane <dev>", " ., ", "a\u0007b", "x".repeat(257)]) {
+      githubUsers.set(GH_TOKEN, { id: 8, login: "jane-dev", name });
+      answers = [GH_TOKEN];
+
+      expect(await cli(["accounts", "github"])).toBe(0);
+
+      expect(puts.at(-1)!.values.GIT_USER_NAME).toBe("jane-dev");
+    }
+    for (const name of ["Jane Dev", "x".repeat(256), "Zoë 李"]) {
+      githubUsers.set(GH_TOKEN, { id: 8, login: "jane-dev", name });
+      answers = [GH_TOKEN];
+      expect(await cli(["accounts", "github"])).toBe(0);
+      expect(puts.at(-1)!.values.GIT_USER_NAME).toBe(name);
+    }
+  });
+
+  test("gitNameIsValid matches the controller's _GIT_NAME rule", () => {
+    // "\u2028a" is valid because Python's . matches \u2028. Lengths count code points, as Python does.
+    const valid = ["a", "Jane Dev", ".a.", "x".repeat(256), "Zoë 李", "Ünïcödé", "\u2028a", "😀".repeat(256)];
+    const invalid = ["", ".", " ", " ., ", '"\\\'', "Jane <dev>", "a>b", "a\nb", "a\u0085b", "x".repeat(257), "\u2028", "😀".repeat(257)];
+    for (const n of valid) {
+      expect(gitNameIsValid(n)).toBe(true);
+    }
+    for (const n of invalid) {
+      expect(gitNameIsValid(n)).toBe(false);
+    }
+  });
+
+  test("a controller refusal of the git identity tells the user to try --git-identity laptop", async () => {
+    answers = [GH_TOKEN];
+    putError = new ValidationError("invalid_credential", "GIT_USER_EMAIL must be 1 to 256 printable ASCII characters");
+
+    expect(await cli(["accounts", "github"])).toBe(1);
+
+    expect(err).toContain("GIT_USER_EMAIL must be");
+    expect(err).toContain("--git-identity laptop");
+
+    err = "";
+    answers = [GH_TOKEN];
+    putError = new ValidationError("invalid_credential", "GH_TOKEN must be printable ASCII");
+    expect(await cli(["accounts", "github"])).toBe(1);
+    expect(err).not.toContain("--git-identity laptop");
+
+    err = "";
+    answers = [GH_TOKEN];
+    putError = new ValidationError("unknown_kind", "GIT_USER_NAME is not a key of this kind");
+    expect(await cli(["accounts", "github"])).toBe(1);
+    expect(err).not.toContain("--git-identity laptop");
+  });
+
+  test("a refusal of the laptop's own git identity doesn't suggest the laptop identity", async () => {
+    linkGit("[user]\n\tname = Laptop Person\n\temail = person@example.com\n");
+    answers = [GH_TOKEN];
+    putError = new ValidationError("invalid_credential", "GIT_USER_EMAIL must be 1 to 256 printable ASCII characters");
+
+    expect(await cli(["accounts", "github", "--git-identity", "laptop"])).toBe(1);
+
+    expect(err).toContain("GIT_USER_EMAIL must be");
+    expect(err).not.toContain("--git-identity laptop");
+  });
+
+  test("gh auth token runs without the token variables, so it reads the laptop's own login", async () => {
+    const ghArgs = standIn("gh", `printf '%s\\n' '${GH_LOGIN_TOKEN}'`);
+    githubUsers.set(GH_LOGIN_TOKEN, { id: 99, login: "laptop-user", name: "Laptop User" });
+    answers = ["", "y"];
+
+    const code = await cli(["accounts", "github"], true, {
+      env: {
+        GH_TOKEN: "ghp_from_env_0000000000000000000000000",
+        GITHUB_TOKEN: "ghp_from_env_1111111111111111111111111",
+        GH_ENTERPRISE_TOKEN: "ghp_from_env_2222222222222222222222222",
+        GITHUB_ENTERPRISE_TOKEN: "ghp_from_env_3333333333333333333333333",
+        GH_PROMPT_DISABLED: "1",
+      },
+    });
+
+    expect(code).toBe(0);
+    expect(args(ghArgs)).toEqual(["auth", "token"]);
+    const env = childEnv("gh");
+    for (const name of ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]) {
+      expect(env).not.toContain(`${name}=`);
+    }
+    expect(env).toContain("GH_PROMPT_DISABLED=1");
+  });
+
+  test("a failed expiry save after the token is stored answers 500 and says to run the command again", async () => {
+    answers = [GH_TOKEN];
+    const statePath = join(dir, "state", "state.json");
+    rmSync(statePath, { force: true });
+    mkdirSync(statePath);
+
+    expect(await cli(["accounts", "github"])).toBe(1);
+
+    expect(puts).toHaveLength(1);
+    expect(err).toContain("The token is stored, but t3modal couldn't save its expiry date. Run t3modal accounts github again.");
+    expect(err).not.toContain(GH_TOKEN);
+  });
+
+  test("a controller failure leaves the saved expiry as it was", async () => {
+    const store = new StateStore(join(dir, "state"));
+    store.save({ machines: [], retiredPorts: [], githubTokenExpiresAt: 1_900_000_000_000 });
+    answers = [GH_TOKEN];
+    putError = new Error("controller down");
+
+    expect(await cli(["accounts", "github"])).toBe(1);
+
+    expect(store.load().githubTokenExpiresAt).toBe(1_900_000_000_000);
+  });
+
+  /** A stdin stand-in that says it is a terminal, for the real terminal prompt. */
+  function fakeTty(): PassThrough & PromptInput {
+    const stream = new PassThrough() as PassThrough & PromptInput;
+    stream.isTTY = true;
+    stream.setRawMode = () => stream;
+    return stream;
+  }
+
+  async function until(check: () => boolean): Promise<void> {
+    for (let i = 0; i < 200 && !check(); i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(check()).toBe(true);
+  }
+
+  test("through the real terminal prompt, Enter then y runs gh, and y in the Enter's chunk is refused", async () => {
+    const ghArgs = standIn("gh", `printf '%s\\n' '${GH_LOGIN_TOKEN}'`);
+    githubUsers.set(GH_LOGIN_TOKEN, { id: 99, login: "laptop-user", name: "Laptop User" });
+
+    let shown = "";
+    const tty = fakeTty();
+    const run = cli(["accounts", "github"], true, { prompt: createTerminalPrompt(tty, (t) => void (shown += t)) });
+    await until(() => shown.includes("gh login: "));
+    tty.write("\r");
+    await until(() => shown.includes("[y/N] "));
+    tty.write("y\n");
+    expect(await run).toBe(0);
+    expect(args(ghArgs)).toEqual(["auth", "token"]);
+    expect(puts.at(-1)!.values.GH_TOKEN).toBe(GH_LOGIN_TOKEN);
+
+    shown = "";
+    err = "";
+    const tty2 = fakeTty();
+    const run2 = cli(["accounts", "github"], true, { prompt: createTerminalPrompt(tty2, (t) => void (shown += t)) });
+    await until(() => shown.includes("gh login: "));
+    tty2.write("\ry\n");
+    expect(await run2).toBe(1);
+    expect(err).toContain("The paste held a line break");
+    expect(args(ghArgs)).toEqual(["auth", "token"]);
+    expect(puts).toHaveLength(1);
   });
 });
