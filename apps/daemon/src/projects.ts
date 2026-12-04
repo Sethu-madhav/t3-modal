@@ -10,6 +10,7 @@ import {
   constants,
   existsSync,
   fchmodSync,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
@@ -19,12 +20,11 @@ import {
   renameSync,
   rmSync,
   statSync,
-  unlinkSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { join, normalize, relative } from "node:path";
+import { dirname, join, normalize, relative } from "node:path";
 import { readJson, send } from "./server.ts";
 import type { CloneOutcome, T3Projects } from "./t3projects.ts";
 
@@ -58,6 +58,9 @@ export const MAX_ENV_BYTES = 16 * 1024;
  */
 const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
 
+/** The record of a clone the daemon started, which a finished clone marks complete and then removes. */
+type CloneRecord = { path: string; remoteUrl: string; state: "running" | "complete" };
+
 type Clone = { cloneId: string; projectId: string; path: string; state: "running" | "done" | "failed"; error: string | null };
 
 /** Handles every request whose path is /projects or starts with /projects/. */
@@ -66,25 +69,54 @@ export type ProjectsHandler = (req: IncomingMessage, res: ServerResponse, path: 
 export function createProjects(opts: ProjectsOptions): ProjectsHandler {
   const projectsDir = join(opts.home, "projects");
   /**
-   * A file per clone the daemon has started and not yet seen finish. It is on disk, so a clone the
-   * sandbox's end cut off still has one after the wake, and the next add of that repo cleans up.
+   * A record per clone the daemon starts, at <name>.json. It is on disk, so it outlives a daemon
+   * restart and goes into a snapshot. An open record whose clone isn't running marks the daemon's own
+   * partial clone, as one a rollover cut off.
    */
   const recordsDir = join(opts.home, ".t3modal", "clones");
   const clones = new Map<string, Clone>();
-  const running = new Map<string, Clone>();
-  const recordPath = (name: string) => join(recordsDir, name);
+  /**
+   * The clone of each path that an add is working on. It is set before any wait, so a second add of
+   * the same repo waits for the first and gets its clone. It resolves null when no clone started.
+   */
+  const running = new Map<string, Promise<Clone | null>>();
+  const recordPath = (name: string) => join(recordsDir, `${name}.json`);
+
+  function readRecord(name: string): CloneRecord | null {
+    try {
+      const parsed = JSON.parse(readFileSync(recordPath(name), "utf8")) as Partial<CloneRecord>;
+      return { path: String(parsed.path), remoteUrl: String(parsed.remoteUrl), state: parsed.state === "complete" ? "complete" : "running" };
+    } catch (e) {
+      // A record that can't be read still marks a clone that may not have finished.
+      const code = (e as NodeJS.ErrnoException).code;
+      return code === "ENOENT" || code === "ENOTDIR" ? null : { path: join(projectsDir, name), remoteUrl: "", state: "running" };
+    }
+  }
+
+  function writeRecord(name: string, record: CloneRecord): void {
+    mkdirSync(recordsDir, { recursive: true });
+    const temp = `${recordPath(name)}.tmp`;
+    writeFileSync(temp, `${JSON.stringify(record)}\n`);
+    renameSync(temp, recordPath(name));
+  }
 
   /**
-   * Removes everything a clone that didn't finish left: T3's project at path, the folder and then
-   * the clone's record. Every part of the folder came from that clone, since a clone never starts
-   * into a folder that exists. A step that fails keeps the record, so the next add tries again.
+   * Removes the daemon's own clone that didn't finish: T3's project at path, the folder and then its
+   * record. It goes ahead only once T3 says no clone runs into path, since a closed socket alone
+   * doesn't show that T3's git has stopped. Every part of the folder came from that clone, since a
+   * clone never starts into a folder that exists. When a step fails, the record stays, so the next
+   * add of the repo tries again.
    */
   async function cleanUpClone(name: string, path: string): Promise<boolean> {
     try {
+      if (await opts.t3.cloneRunning(path)) {
+        opts.log(`T3 still clones ${name}, so its folder stays until the next add of it`);
+        return false;
+      }
       const projectId = await opts.t3.findProject(path);
       if (projectId !== null) await opts.t3.deleteProject(projectId);
       rmSync(path, { recursive: true, force: true });
-      unlinkSync(recordPath(name));
+      rmSync(recordPath(name), { force: true });
       return true;
     } catch (e) {
       opts.log(`cleaning up the clone of ${name} failed, so the next add of it tries again: ${e instanceof Error ? e.message : String(e)}`);
@@ -99,40 +131,77 @@ export function createProjects(opts: ProjectsOptions): ProjectsHandler {
     if (repo === null) return send(res, 400, { error: "invalid_repo" });
     const { remoteUrl, name } = repo;
     const path = join(projectsDir, name);
-    const inFlight = running.get(path);
-    if (inFlight) return send(res, 202, { cloneId: inFlight.cloneId, projectId: inFlight.projectId, path });
-    if (existsSync(recordPath(name))) {
-      // A clone this daemon started never finished, as when a rollover ended the sandbox during it.
+    for (let inFlight = running.get(path); inFlight; inFlight = running.get(path)) {
+      const clone = await inFlight;
+      if (clone) return send(res, 202, { cloneId: clone.cloneId, projectId: clone.projectId, path });
+    }
+    let resolveSlot!: (clone: Clone | null) => void;
+    running.set(path, new Promise((resolve) => (resolveSlot = resolve)));
+    let clone: Clone | null = null;
+    try {
+      clone = await addUnlessRunning(res, remoteUrl, name, path);
+    } finally {
+      if (clone === null) running.delete(path);
+      resolveSlot(clone);
+    }
+  }
+
+  /** The rest of add, once no other add of path is under way. Returns the clone it started, if any. */
+  async function addUnlessRunning(res: ServerResponse, remoteUrl: string, name: string, path: string): Promise<Clone | null> {
+    // A token a crashed call or a mint with unreadable output left would live out its TTL otherwise.
+    await opts.t3.revokeLeftovers();
+    let record = readRecord(name);
+    if (record?.state === "running") {
       opts.log(`clone of ${name} never finished, so its project and folder are removed before it starts again`);
-      if (!(await cleanUpClone(name, path))) return send(res, 502, { error: "clone_failed", message: `cleaning up an unfinished clone of ${name} failed` });
+      if (!(await cleanUpClone(name, path))) {
+        send(res, 502, { error: "clone_failed", message: `cleaning up an unfinished clone of ${name} failed` });
+        return null;
+      }
+      record = null;
     }
     if (existsSync(path)) {
+      if (record === null && !(await isCompleteRepo(path))) {
+        send(res, 409, { error: "incomplete_clone", message: `${path} holds no complete git checkout` });
+        return null;
+      }
       // A rerun after a good clone, such as after a failed .env write, finds the project and goes on.
       const projectId = (await originOf(path)) === remoteUrl ? await opts.t3.findProject(path) : null;
-      if (projectId === null) return send(res, 409, { error: "project_exists", message: `${path} already exists` });
-      return send(res, 200, { existing: true, projectId, path });
+      if (projectId === null) {
+        send(res, 409, { error: "project_exists", message: `${path} already exists` });
+        return null;
+      }
+      excludeEnv(path, opts.log);
+      rmSync(recordPath(name), { force: true });
+      send(res, 200, { existing: true, projectId, path });
+      return null;
     }
     const untilRollover = opts.untilForcedRollover();
-    if (untilRollover <= 0) return send(res, 409, { error: "busy", message: "the machine is about to roll over" });
+    if (untilRollover <= 0) {
+      send(res, 409, { error: "busy", message: "the machine is about to roll over" });
+      return null;
+    }
     const capMs = Math.min(opts.holdCapMs ?? HOLD_CAP_MS, untilRollover);
     const hold = opts.beginMaintenance();
-    if (hold === null) return send(res, 409, { error: "busy" });
+    if (hold === null) {
+      send(res, 409, { error: "busy" });
+      return null;
+    }
     let held = true;
     const release = () => {
       if (held) hold();
       held = false;
     };
-    let started;
     try {
       mkdirSync(projectsDir, { recursive: true });
-      mkdirSync(recordsDir, { recursive: true });
-      writeFileSync(recordPath(name), `${remoteUrl}\n`);
+      writeRecord(name, { path, remoteUrl, state: "running" });
     } catch (e) {
       release();
       const message = `recording the clone of ${name} failed: ${(e as NodeJS.ErrnoException).code ?? String(e)}`;
       opts.log(message);
-      return send(res, 500, { error: "clone_failed", message });
+      send(res, 500, { error: "clone_failed", message });
+      return null;
     }
+    let started;
     try {
       started = await opts.t3.startClone({ remoteUrl, destinationPath: path, title: name });
     } catch (e) {
@@ -141,11 +210,11 @@ export function createProjects(opts: ProjectsOptions): ProjectsHandler {
       // T3 may have added the project before it failed, as on a start that timed out.
       await cleanUpClone(name, path);
       release();
-      return send(res, 502, { error: "clone_failed", message });
+      send(res, 502, { error: "clone_failed", message });
+      return null;
     }
     const clone: Clone = { cloneId: randomUUID(), projectId: started.projectId, path, state: "running", error: null };
     clones.set(clone.cloneId, clone);
-    running.set(path, clone);
     opts.log(`cloning ${name}`);
     const cap = setTimeout(() => {
       const why = capMs === untilRollover ? "at the forced rollover" : `after ${capMs / 60_000} min`;
@@ -158,7 +227,12 @@ export function createProjects(opts: ProjectsOptions): ProjectsHandler {
       .then(async (outcome) => {
         if (outcome.phase === "done") {
           excludeEnv(path, opts.log);
-          rmSync(recordPath(name), { force: true });
+          try {
+            writeRecord(name, { path, remoteUrl, state: "complete" });
+            rmSync(recordPath(name), { force: true });
+          } catch (e) {
+            opts.log(`closing the record of the clone of ${name} failed: ${(e as NodeJS.ErrnoException).code ?? String(e)}`);
+          }
           opts.log(`cloned ${name}`);
         } else {
           opts.log(`clone of ${name} failed: ${outcome.error}`);
@@ -173,6 +247,7 @@ export function createProjects(opts: ProjectsOptions): ProjectsHandler {
         release();
       });
     send(res, 202, { cloneId: clone.cloneId, projectId: clone.projectId, path });
+    return clone;
   }
 
   /**
@@ -190,12 +265,17 @@ export function createProjects(opts: ProjectsOptions): ProjectsHandler {
     if (typeof contents !== "string" || Buffer.byteLength(contents) > MAX_ENV_BYTES || CONTROL.test(contents)) {
       return send(res, 400, { error: "invalid_env", message: `contents must be text of at most ${MAX_ENV_BYTES} bytes, with no control characters but tab, LF and CR` });
     }
-    const target = join(folder, ".env");
+    const target = join(folder.path, ".env");
     const existing = lstatSync(target, { throwIfNoEntry: false });
     if (existing && !existing.isFile()) return send(res, 409, { error: "env_not_a_file", message: `${target} is not a regular file` });
-    const name = relative(projectsDir, folder);
-    const temp = join(folder, `.env.t3modal-${randomBytes(6).toString("hex")}`);
+    const name = relative(projectsDir, folder.path);
+    const temp = join(folder.path, `.env.t3modal-${randomBytes(6).toString("hex")}`);
+    let dir: number | null = null;
     try {
+      // Node has no openat or renameat, so the folder's device and inode are checked when it opens
+      // and again just before the rename, which narrows a swap of the folder to that gap.
+      dir = openSync(folder.path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      if (!sameFile(fstatSync(dir), folder)) throw Object.assign(new Error("the folder changed"), { code: "EFOLDERCHANGED" });
       const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
       try {
         writeSync(fd, contents);
@@ -204,14 +284,21 @@ export function createProjects(opts: ProjectsOptions): ProjectsHandler {
       } finally {
         closeSync(fd);
       }
+      if (!sameFile(lstatSync(folder.path), folder)) throw Object.assign(new Error("the folder changed"), { code: "EFOLDERCHANGED" });
       renameSync(temp, target);
+      // The rename is durable once the folder's entry is.
+      fsyncSync(dir);
     } catch (e) {
       rmSync(temp, { force: true });
       // Only the folder and the error code, never the contents.
       const message = `writing .env for ${name} failed: ${(e as NodeJS.ErrnoException).code ?? "error"}`;
       opts.log(message);
       return send(res, 500, { error: "env_write_failed", message });
+    } finally {
+      if (dir !== null) closeSync(dir);
     }
+    const repo = repoRoot(projectsDir, folder.path);
+    if (repo !== null) excludeEnv(repo, opts.log);
     const bytes = Buffer.byteLength(contents);
     opts.log(`wrote .env for ${name} (${bytes} bytes)`);
     send(res, 200, { path: target, bytes });
@@ -231,34 +318,62 @@ export function createProjects(opts: ProjectsOptions): ProjectsHandler {
 }
 
 /**
- * projectPath when it is an absolute, normalized path to an existing folder inside projectsDir with
- * no symlink below projectsDir, or null. So no .. and no symlink can lead the write elsewhere.
+ * projectPath with its device and inode when it is an absolute, normalized path to an existing
+ * folder inside projectsDir with no symlink below projectsDir, or null. So no .. and no symlink can
+ * lead the write elsewhere.
  */
-function projectFolder(projectsDir: string, projectPath: unknown): string | null {
+function projectFolder(projectsDir: string, projectPath: unknown): { path: string; dev: number; ino: number } | null {
   if (typeof projectPath !== "string" || normalize(projectPath) !== projectPath) return null;
   if (projectPath.endsWith("/") || !projectPath.startsWith(`${projectsDir}/`)) return null;
   try {
     const expected = join(realpathSync(projectsDir), relative(projectsDir, projectPath));
-    if (realpathSync(projectPath) !== expected || !statSync(expected).isDirectory()) return null;
+    if (realpathSync(projectPath) !== expected) return null;
+    const stat = statSync(expected);
+    return stat.isDirectory() ? { path: projectPath, dev: stat.dev, ino: stat.ino } : null;
   } catch {
     return null;
   }
-  return projectPath;
 }
 
-/** The origin remote of the git repository at dir, without a trailing .git, or null if it has none. */
-function originOf(dir: string): Promise<string | null> {
+function sameFile(a: { dev: number; ino: number }, b: { dev: number; ino: number }): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+/** The git repository folder that holds folder, at or below projectsDir, or null. */
+function repoRoot(projectsDir: string, folder: string): string | null {
+  for (let dir = folder; dir.startsWith(`${projectsDir}/`); dir = dirname(dir)) {
+    if (lstatSync(join(dir, ".git"), { throwIfNoEntry: false })?.isDirectory()) return dir;
+  }
+  return null;
+}
+
+/** Runs git in dir with a minimal environment, resolving its stdout, or null when git fails. */
+function git(dir: string, args: string[]): Promise<string | null> {
   return new Promise((resolve) => {
     execFile(
       "git",
-      ["-C", dir, "config", "--get", "remote.origin.url"],
-      { env: { HOME: process.env.HOME ?? "/", PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" }, timeout: 10_000 },
-      (error, stdout) => {
-        if (error || !lstatSync(join(dir, ".git"), { throwIfNoEntry: false })) return resolve(null);
-        resolve(stdout.trim().replace(/\/$/, "").replace(/\.git$/, ""));
-      },
+      ["-C", dir, ...args],
+      { env: { HOME: process.env.HOME ?? "/", PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" }, timeout: 30_000 },
+      (error, stdout) => resolve(error ? null : stdout),
     );
   });
+}
+
+/**
+ * Whether dir is a git repository of its own with a commit checked out and no tracked file missing.
+ * git clone sets origin before it fetches, so a clone cut off early has an origin and no checkout.
+ */
+async function isCompleteRepo(dir: string): Promise<boolean> {
+  if (!lstatSync(join(dir, ".git"), { throwIfNoEntry: false })) return false;
+  if ((await git(dir, ["rev-parse", "--verify", "--quiet", "HEAD"])) === null) return false;
+  return (await git(dir, ["ls-files", "--deleted"])) === "";
+}
+
+/** The origin remote of the git repository at dir, without a trailing .git, or null if it has none. */
+async function originOf(dir: string): Promise<string | null> {
+  if (!lstatSync(join(dir, ".git"), { throwIfNoEntry: false })) return null;
+  const out = await git(dir, ["config", "--get", "remote.origin.url"]);
+  return out === null ? null : out.trim().replace(/\/$/, "").replace(/\.git$/, "");
 }
 
 /** Adds .env to the clone's .git/info/exclude, so an agent can't commit it. The repo itself is unchanged. */

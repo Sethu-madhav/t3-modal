@@ -12,8 +12,15 @@ export type CloneOutcome = { phase: "done" } | { phase: "failed"; error: string 
 export type CloneStarted = { projectId: string; finished: Promise<CloneOutcome> };
 
 export type T3Projects = {
-  /** Starts T3's projectClone.start, which adds the project at once and clones in T3's process. */
+  /**
+   * Starts T3's projectClone.start, which adds the project at once and clones in T3's process. A
+   * clone still running at the deadline is cancelled in T3 and ends failed.
+   */
   startClone(req: { remoteUrl: string; destinationPath: string; title: string }): Promise<CloneStarted>;
+  /** Whether T3 runs a clone into destinationPath now. Throws when T3 can't say. */
+  cloneRunning(destinationPath: string): Promise<boolean>;
+  /** Revokes every token a project call minted that no call of this daemon still uses. Never throws. */
+  revokeLeftovers(): Promise<void>;
   /** The id of T3's active project at workspaceRoot, or null. */
   findProject(workspaceRoot: string): Promise<string | null>;
   /** Removes a project from T3, as after a failed clone. */
@@ -30,12 +37,25 @@ export type T3ProjectsOptions = {
   log: (line: string) => void;
   /** How long T3 may take to answer projectClone.start. Defaults to START_TIMEOUT_MS. */
   startTimeoutMs?: number;
+  /** How long a clone may run. Defaults to CLONE_DEADLINE_MS. */
+  cloneDeadlineMs?: number;
+  /** How long T3 may take to answer the cancel of a clone past its deadline. Defaults to CANCEL_WAIT_MS. */
+  cancelWaitMs?: number;
 };
 
-/** How long T3 may take to start a clone. The clone itself may run as long as it needs. */
+/** How long T3 may take to start a clone. */
 export const START_TIMEOUT_MS = 60_000;
-/** How long a minted token lives if its revoke fails. Every call revokes its token when it ends. */
-const SESSION_TTL = "1h";
+/** How long a clone may run before the daemon cancels it. */
+export const CLONE_DEADLINE_MS = 60 * 60_000;
+/**
+ * How long a minted token lives if its revoke fails. It outlives the clone deadline, so a clone's
+ * token never expires under it. Every call revokes its token when it ends.
+ */
+const SESSION_TTL = "75m";
+/** The label on every token a project call mints, which revokeLeftovers looks for. */
+const SESSION_LABEL = "t3modal-projects";
+/** How long the cancel of a clone past its deadline may take before the socket closes anyway. */
+const CANCEL_WAIT_MS = 10_000;
 /** T3's orchestration protocol, which /ws checks before it upgrades. T3 0.1.10 speaks 2. */
 const ORCHESTRATION_PROTOCOL = "2";
 
@@ -49,6 +69,8 @@ type RpcExit = { _tag: "Success"; value: unknown } | { _tag: "Failure"; cause: u
  */
 export function createT3Projects(opts: T3ProjectsOptions): T3Projects {
   const env = () => ({ HOME: opts.home, PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" });
+  /** The sessions this daemon minted and hasn't revoked, which revokeLeftovers keeps. */
+  const live = new Set<string>();
 
   /** Runs T3's program and returns its stdout. The error names the subcommand and the exit code only. */
   function t3(args: string[]): Promise<string> {
@@ -62,7 +84,7 @@ export function createT3Projects(opts: T3ProjectsOptions): T3Projects {
 
   async function mint(scopes: string[]): Promise<Session> {
     const scopeArgs = scopes.flatMap((s) => ["--scope", s]);
-    const out = await t3(["auth", "session", "issue", ...scopeArgs, "--ttl", SESSION_TTL, "--label", "t3modal-projects", "--json"]);
+    const out = await t3(["auth", "session", "issue", ...scopeArgs, "--ttl", SESSION_TTL, "--label", SESSION_LABEL, "--json"]);
     let parsed: unknown;
     try {
       parsed = JSON.parse(out);
@@ -71,14 +93,34 @@ export function createT3Projects(opts: T3ProjectsOptions): T3Projects {
     }
     const { sessionId, token } = (parsed ?? {}) as { sessionId?: unknown; token?: unknown };
     if (typeof sessionId !== "string" || typeof token !== "string") throw new Error("t3 auth session issue printed no session");
+    live.add(sessionId);
     return { sessionId, token };
   }
 
   function revoke(session: Session): Promise<void> {
-    return t3(["auth", "session", "revoke", session.sessionId]).then(
+    return revokeId(session.sessionId).then(() => void live.delete(session.sessionId));
+  }
+
+  function revokeId(sessionId: string): Promise<void> {
+    return t3(["auth", "session", "revoke", sessionId]).then(
       () => {},
       (e: unknown) => opts.log(`revoking a T3 token failed: ${e instanceof Error ? e.message : String(e)}`),
     );
+  }
+
+  async function revokeLeftovers(): Promise<void> {
+    let sessions: unknown;
+    try {
+      sessions = JSON.parse(await t3(["auth", "session", "list", "--json"]));
+    } catch (e) {
+      return opts.log(`listing T3's tokens failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    if (!Array.isArray(sessions)) return opts.log("t3 auth session list printed no list");
+    for (const s of sessions as { sessionId?: unknown; client?: { label?: unknown } }[]) {
+      if (s?.client?.label !== SESSION_LABEL || typeof s.sessionId !== "string" || live.has(s.sessionId)) continue;
+      opts.log("revoking a leftover T3 token from an earlier project call");
+      await revokeId(s.sessionId);
+    }
   }
 
   /** Runs fn with a token holding scopes, and revokes the token once the promise fn returns settles. */
@@ -107,26 +149,65 @@ export function createT3Projects(opts: T3ProjectsOptions): T3Projects {
     }
   }
 
+  /** Opens T3's WebSocket with a ticket for token. */
+  async function openSocket(token: string): Promise<WebSocket> {
+    const ticketRes = await fetch(new URL("/api/auth/websocket-ticket", opts.t3Url), {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(30_000),
+    });
+    const ticketBody = (await ticketRes.json().catch(() => ({}))) as { ticket?: unknown };
+    if (!ticketRes.ok || typeof ticketBody.ticket !== "string") throw new Error(`T3's websocket ticket request answered ${ticketRes.status}`);
+    const url = new URL("/ws", opts.t3Url);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    url.searchParams.set("orchestrationProtocol", ORCHESTRATION_PROTOCOL);
+    url.searchParams.set("wsTicket", ticketBody.ticket);
+    return new WebSocket(url);
+  }
+
   async function startClone(req: { remoteUrl: string; destinationPath: string; title: string }): Promise<CloneStarted> {
     const session = await mint(["orchestration:read", "source-control:write"]);
     try {
-      const ticketRes = await fetch(new URL("/api/auth/websocket-ticket", opts.t3Url), {
-        method: "POST",
-        headers: { authorization: `Bearer ${session.token}` },
-        signal: AbortSignal.timeout(30_000),
-      });
-      const ticketBody = (await ticketRes.json().catch(() => ({}))) as { ticket?: unknown };
-      if (!ticketRes.ok || typeof ticketBody.ticket !== "string") throw new Error(`T3's websocket ticket request answered ${ticketRes.status}`);
-      const url = new URL("/ws", opts.t3Url);
-      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-      url.searchParams.set("orchestrationProtocol", ORCHESTRATION_PROTOCOL);
-      url.searchParams.set("wsTicket", ticketBody.ticket);
       // followClone closes the socket whenever it rejects.
-      return await followClone(new WebSocket(url), req, () => void revoke(session));
+      return await followClone(await openSocket(session.token), req, () => void revoke(session));
     } catch (e) {
       await revoke(session);
       throw e;
     }
+  }
+
+  /** Reads T3's clone list once, from the first event of subscribeProjectClones. */
+  function cloneRunning(destinationPath: string): Promise<boolean> {
+    return withSession(["orchestration:read"], async (token) => {
+      const ws = await openSocket(token);
+      return await new Promise<boolean>((resolve, reject) => {
+        const end = (error: Error | null, running = false) => {
+          clearTimeout(timer);
+          ws.onclose = ws.onerror = ws.onmessage = null;
+          ws.close();
+          if (error) reject(error);
+          else resolve(running);
+        };
+        const timer = setTimeout(() => end(new Error("T3 timed out listing its clones")), 30_000);
+        ws.onopen = () => ws.send(JSON.stringify({ _tag: "Request", id: "1", tag: "subscribeProjectClones", payload: {}, headers: [] }));
+        ws.onmessage = (event) => {
+          let message: { _tag?: unknown; requestId?: unknown; values?: unknown };
+          try {
+            message = JSON.parse(String(event.data));
+          } catch {
+            return;
+          }
+          if (message._tag === "Ping") return ws.send(JSON.stringify({ _tag: "Pong" }));
+          if (message._tag !== "Chunk" || message.requestId !== "1") return;
+          const values = Array.isArray(message.values) ? message.values : [];
+          const list = values.at(-1);
+          if (!Array.isArray(list)) return;
+          end(null, (list as Record<string, unknown>[]).some((s) => s.destinationPath === destinationPath && s.phase === "running"));
+        };
+        ws.onclose = () => end(new Error("the connection to T3 closed before it listed its clones"));
+        ws.onerror = () => end(new Error("the connection to T3 failed"));
+      });
+    });
   }
 
   /**
@@ -149,11 +230,14 @@ export function createT3Projects(opts: T3ProjectsOptions): T3Projects {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        if (deadline !== null) clearTimeout(deadline);
         settle!(outcome);
         ws.close();
         onEnd();
       };
       const timer = setTimeout(() => fail(new Error(`T3 timed out starting the clone after ${(opts.startTimeoutMs ?? START_TIMEOUT_MS) / 1000} s`)), opts.startTimeoutMs ?? START_TIMEOUT_MS);
+      const deadlineMs = opts.cloneDeadlineMs ?? CLONE_DEADLINE_MS;
+      let deadline: ReturnType<typeof setTimeout> | null = null;
       const fail = (error: Error) => {
         if (projectId !== null) return finish({ phase: "failed", error: error.message });
         done = true;
@@ -161,6 +245,17 @@ export function createT3Projects(opts: T3ProjectsOptions): T3Projects {
         ws.close();
         rejectStart(error);
       };
+      /**
+       * Cancels the clone in T3, then ends it failed once T3 answers the cancel or CANCEL_WAIT_MS
+       * passes. A done event that comes first still ends it done.
+       */
+      const pastDeadline = () => {
+        const error = new Error(`the clone ran past its ${deadlineMs / 60_000} min deadline, so it was cancelled`);
+        cancelling = () => fail(error);
+        ws.send(JSON.stringify({ _tag: "Request", id: "3", tag: "projectClone.cancel", payload: { projectId }, headers: [] }));
+        setTimeout(() => fail(error), opts.cancelWaitMs ?? CANCEL_WAIT_MS).unref();
+      };
+      let cancelling: (() => void) | null = null;
       const check = () => {
         const snapshot = latest.find((s) => s.projectId === projectId);
         if (snapshot?.phase === "done") finish({ phase: "done" });
@@ -201,11 +296,14 @@ export function createT3Projects(opts: T3ProjectsOptions): T3Projects {
             if (typeof id !== "string") return fail(new Error("T3 started the clone without a project id"));
             projectId = id;
             clearTimeout(timer);
+            deadline = setTimeout(pastDeadline, deadlineMs);
+            deadline.unref();
             resolveStart({ projectId: id, finished });
             return check();
           }
           return fail(new Error(`T3 refused the clone: ${failureDetail(exit)}`));
         }
+        if (message._tag === "Exit" && message.requestId === "3") return cancelling?.();
         if (message._tag === "Exit" && message.requestId === "1") fail(new Error("T3 ended the clone events"));
       };
       ws.onclose = () => fail(new Error("the connection to T3 closed before the clone ended"));
@@ -215,6 +313,8 @@ export function createT3Projects(opts: T3ProjectsOptions): T3Projects {
 
   return {
     startClone,
+    cloneRunning,
+    revokeLeftovers,
     findProject: (workspaceRoot) =>
       withSession(["orchestration:read"], async (token) => {
         const body = (await http(token, "GET", "/api/projects")) as { projects?: { id?: unknown; workspaceRoot?: unknown; deletedAt?: unknown }[] };

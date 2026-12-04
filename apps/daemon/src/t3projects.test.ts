@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { createT3Projects } from "./t3projects.ts";
@@ -8,7 +9,7 @@ import { cleanUp, fakeT3Projects, machineFiles } from "./testkit.ts";
 after(cleanUp);
 
 /** A client on a fake T3 whose tokens are the ones the stand-in t3 mints. */
-async function client(opts: { startTimeoutMs?: number } = {}) {
+async function client(opts: { startTimeoutMs?: number; cloneDeadlineMs?: number; cancelWaitMs?: number } = {}) {
   const files = machineFiles();
   const t3 = await fakeT3Projects();
   const logs: string[] = [];
@@ -93,6 +94,114 @@ test("A closed socket before the clone ends is a failed outcome", async () => {
   const outcome = await started.finished;
   assert.equal(outcome.phase, "failed");
   await until(() => c.revoked().length === 1);
+});
+
+test("The clone's token lives 75 minutes, longer than the clone's deadline", async () => {
+  const c = await client();
+  await c.projects.startClone(REQ);
+  const issue = c.files.calls().find((a) => a.slice(0, 3).join(" ") === "auth session issue")!;
+  assert.equal(issue[issue.indexOf("--ttl") + 1], "75m");
+});
+
+test("A clone past its deadline is cancelled in T3, ends failed and revokes its token", async () => {
+  // T3 answers the cancel at once, so the clone ends long before the 10 s the daemon would wait.
+  const c = await client({ cloneDeadlineMs: 50 });
+  const started = await c.projects.startClone(REQ);
+  const begun = Date.now();
+  const outcome = await started.finished;
+  assert.ok(Date.now() - begun < 2_000);
+  assert.equal(outcome.phase, "failed");
+  assert.match((outcome as { error: string }).error, /deadline/);
+  const cancel = c.t3.received.find((m) => m.tag === "projectClone.cancel");
+  assert.deepEqual(cancel?.payload, { projectId: "proj-1" });
+  await until(() => c.revoked().length === 1);
+  await until(() => c.t3.sockets.every((s) => s.destroyed || !s.writable));
+});
+
+test("A clone past its deadline whose cancel T3 never answers still ends failed", async () => {
+  const c = await client({ cloneDeadlineMs: 30, cancelWaitMs: 30 });
+  c.t3.silentCancel = true;
+  const started = await c.projects.startClone(REQ);
+  assert.equal((await started.finished).phase, "failed");
+  await until(() => c.revoked().length === 1);
+});
+
+test("A clone that ends before its deadline is never cancelled", async () => {
+  const c = await client({ cloneDeadlineMs: 80 });
+  const started = await c.projects.startClone(REQ);
+  c.t3.clone("done");
+  assert.deepEqual(await started.finished, { phase: "done" });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(c.t3.received.some((m) => m.tag === "projectClone.cancel"), false);
+});
+
+test("cloneRunning says whether T3 runs a clone into a folder now, with a read-only token it revokes", async () => {
+  const c = await client();
+  assert.equal(await c.projects.cloneRunning(REQ.destinationPath), false);
+  const started = await c.projects.startClone(REQ);
+  assert.equal(await c.projects.cloneRunning(REQ.destinationPath), true);
+  assert.equal(await c.projects.cloneRunning("/home/t3/projects/other"), false);
+  c.t3.clone("failed", "boom");
+  await started.finished;
+  assert.equal(await c.projects.cloneRunning(REQ.destinationPath), false);
+  const scopes = c.files.calls().filter((a) => a[2] === "issue").map((a) => a.flatMap((x, i) => (a[i - 1] === "--scope" ? [x] : [])));
+  assert.deepEqual(scopes.filter((s) => s.length === 1), [["orchestration:read"], ["orchestration:read"], ["orchestration:read"], ["orchestration:read"]]);
+  await until(() => c.revoked().length === 5);
+});
+
+test("cloneRunning skips a chunk that holds no list and answers from the next one", async () => {
+  const c = await client();
+  await c.projects.startClone(REQ);
+  c.t3.junkChunkFirst = true;
+  assert.equal(await c.projects.cloneRunning(REQ.destinationPath), true);
+});
+
+test("cloneRunning throws when T3 can't list its clones", async () => {
+  const c = await client();
+  c.t3.ticketStatus = 503;
+  await assert.rejects(c.projects.cloneRunning(REQ.destinationPath), /503/);
+  await until(() => c.revoked().length === 1);
+});
+
+test("revokeLeftovers revokes the project tokens no call uses and keeps every other token", async () => {
+  const c = await client();
+  const issue = (label: string) =>
+    execFileSync(c.files.t3Bin, ["auth", "session", "issue", "--scope", "orchestration:read", "--label", label, "--json"], { env: { HOME: c.files.home, PATH: process.env.PATH } });
+  issue("t3modal-projects");
+  issue("someone-else");
+  const leftover = c.files.sessions()[0]!.sessionId;
+  const started = await c.projects.startClone(REQ);
+  await c.projects.revokeLeftovers();
+  assert.deepEqual(c.revoked(), [leftover]);
+  c.t3.clone("done");
+  await started.finished;
+  await until(() => c.revoked().length === 2);
+  await c.projects.revokeLeftovers();
+  assert.equal(c.revoked().length, 2);
+});
+
+test("revokeLeftovers revokes a finished clone's token whose revoke failed", async () => {
+  const c = await client();
+  writeFileSync(join(c.files.cli, "fail-revoke"), "");
+  const started = await c.projects.startClone(REQ);
+  c.t3.clone("done");
+  await started.finished;
+  await until(() => c.logs.some((l) => l.includes("revoking a T3 token failed")));
+  rmSync(join(c.files.cli, "fail-revoke"));
+  const before = c.revoked().length;
+  await c.projects.revokeLeftovers();
+  assert.deepEqual(c.revoked().slice(before), [c.files.sessions()[0]!.sessionId]);
+});
+
+test("revokeLeftovers logs a list that fails or isn't a list, and never throws", async () => {
+  const c = await client();
+  writeFileSync(join(c.files.cli, "fail-list"), "");
+  await c.projects.revokeLeftovers();
+  assert.ok(c.logs.some((l) => l.includes("listing T3's tokens failed")), c.logs.join("\n"));
+  rmSync(join(c.files.cli, "fail-list"));
+  writeFileSync(join(c.files.cli, "list-output"), JSON.stringify({ sessions: [] }));
+  await c.projects.revokeLeftovers();
+  assert.ok(c.logs.some((l) => l.includes("printed no list")), c.logs.join("\n"));
 });
 
 test("A clone T3 refuses to start throws T3's message and revokes the token", async () => {

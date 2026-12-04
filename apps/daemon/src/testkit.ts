@@ -330,6 +330,7 @@ export async function tracker(overrides: Partial<IdleOptions> = {}, opts: { toke
  * daemon bundle and the controller's revision, and a stand-in `t3` program. The stand-in records
  * each call's arguments, prints `version` for --version, and prints a new random token for
  * `auth session issue`, or what the file `issue-output` holds. It writes its environment's names to `env.json`. It fails that call while `fail-issue` exists.
+ * With --json, it records each session with its label, and `auth session list --json` lists the ones not revoked.
  */
 export function machineFiles() {
   const dir = tempDir();
@@ -358,12 +359,24 @@ else if (args.slice(0, 3).join(" ") === "auth session issue") {
   const token = "t3tok-" + randomBytes(16).toString("hex");
   if (fs.existsSync(dir + "/issue-output")) process.stdout.write(fs.readFileSync(dir + "/issue-output", "utf8"));
   else if (args.includes("--json")) {
-    const session = { sessionId: "sess-" + randomBytes(4).toString("hex"), token };
+    const label = args[args.indexOf("--label") + 1];
+    const session = { sessionId: "sess-" + randomBytes(4).toString("hex"), token, label };
     fs.appendFileSync(dir + "/sessions.jsonl", JSON.stringify(session) + "\\n");
     process.stdout.write(JSON.stringify({ ...session, method: "bearer-access-token" }) + "\\n");
   } else process.stdout.write(token + "\\n");
 } else if (args.slice(0, 3).join(" ") === "auth session revoke") {
   if (fs.existsSync(dir + "/fail-revoke")) process.exit(4);
+  fs.appendFileSync(dir + "/revoked.jsonl", JSON.stringify(args[3]) + "\\n");
+} else if (args.slice(0, 3).join(" ") === "auth session list") {
+  if (fs.existsSync(dir + "/fail-list")) process.exit(5);
+  if (fs.existsSync(dir + "/list-output")) {
+    process.stdout.write(fs.readFileSync(dir + "/list-output", "utf8"));
+    process.exit(0);
+  }
+  const read = (f) => (fs.existsSync(dir + f) ? fs.readFileSync(dir + f, "utf8").trim().split("\\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+  const revoked = new Set(read("/revoked.jsonl"));
+  const live = read("/sessions.jsonl").filter((s) => !revoked.has(s.sessionId));
+  process.stdout.write(JSON.stringify(live.map((s) => ({ sessionId: s.sessionId, method: "bearer-access-token", client: { label: s.label, deviceType: "bot" } }))) + "\\n");
 } else process.exit(2);
 `,
     { mode: 0o755 },
@@ -376,8 +389,8 @@ else if (args.slice(0, 3).join(" ") === "auth session issue") {
       return [];
     }
   };
-  /** Each session minted with --json, as {sessionId, token}. */
-  const sessions = (): { sessionId: string; token: string }[] => {
+  /** Each session minted with --json, as {sessionId, token, label}. */
+  const sessions = (): { sessionId: string; token: string; label: string }[] => {
     try {
       return readFileSync(join(cli, "sessions.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
     } catch {
@@ -537,6 +550,12 @@ export async function fakeT3Projects() {
     startWithoutId: false,
     /** Reports the clone done before it answers projectClone.start. */
     doneBeforeExit: false,
+    /** Every clone's latest snapshot, which a new subscription gets first. */
+    snapshots: [] as Record<string, unknown>[],
+    /** Never answers projectClone.cancel. */
+    silentCancel: false,
+    /** Sends a clone-events chunk that holds no list before the first real one. */
+    junkChunkFirst: false,
     sockets: [] as import("node:stream").Duplex[],
   };
   let lastClone: { projectId: string; send: (snapshot: Record<string, unknown>) => void; raw: (values: unknown) => void } | null = null;
@@ -618,7 +637,14 @@ export async function fakeT3Projects() {
         state.received.push(message);
         if (message._tag === "Request" && message.tag === "subscribeProjectClones") {
           subscription = message.id!;
-          sendText({ _tag: "Chunk", requestId: subscription, values: [[]] });
+          if (state.junkChunkFirst) sendText({ _tag: "Chunk", requestId: subscription, values: ["junk"] });
+          sendText({ _tag: "Chunk", requestId: subscription, values: [state.snapshots] });
+        }
+        if (message._tag === "Request" && message.tag === "projectClone.cancel") {
+          if (state.silentCancel) continue;
+          const snapshot = state.snapshots.find((s) => s.projectId === message.payload!.projectId);
+          if (snapshot) snapshot.phase = "cancelled";
+          sendText({ _tag: "Exit", requestId: message.id, exit: { _tag: "Success", value: { applied: snapshot !== undefined } } });
         }
         if (message._tag === "Request" && message.tag === "projectClone.start") {
           if (state.silentStart) continue;
@@ -639,9 +665,15 @@ export async function fakeT3Projects() {
             socket.destroy();
             return;
           }
+          const base = { projectId, remoteUrl: payloadIn.remoteUrl, destinationPath: payloadIn.destinationPath };
+          state.snapshots.push({ ...base, phase: "running" });
           lastClone = {
             projectId,
-            send: (snapshot) => subscription !== null && sendText({ _tag: "Chunk", requestId: subscription, values: [[{ projectId, ...snapshot }]] }),
+            send: (snapshot) => {
+              const at = state.snapshots.findIndex((s) => s.projectId === projectId);
+              state.snapshots[at] = { ...base, ...snapshot };
+              if (subscription !== null) sendText({ _tag: "Chunk", requestId: subscription, values: [state.snapshots] });
+            },
             raw: (values) => subscription !== null && sendText({ _tag: "Chunk", requestId: subscription, values }),
           };
           lastClone.send({ phase: "running", stage: "connecting", error: null });

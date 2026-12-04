@@ -478,6 +478,7 @@ import {
   constants,
   existsSync,
   fchmodSync,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync as mkdirSync2,
@@ -487,11 +488,10 @@ import {
   renameSync as renameSync2,
   rmSync as rmSync2,
   statSync,
-  unlinkSync,
   writeFileSync as writeFileSync3,
   writeSync
 } from "node:fs";
-import { join, normalize, relative } from "node:path";
+import { dirname as dirname2, join, normalize, relative } from "node:path";
 
 // apps/daemon/src/server.ts
 import { createHash as createHash2, timingSafeEqual } from "node:crypto";
@@ -850,14 +850,34 @@ function createProjects(opts) {
   const recordsDir = join(opts.home, ".t3modal", "clones");
   const clones = new Map;
   const running = new Map;
-  const recordPath = (name) => join(recordsDir, name);
+  const recordPath = (name) => join(recordsDir, `${name}.json`);
+  function readRecord(name) {
+    try {
+      const parsed = JSON.parse(readFileSync3(recordPath(name), "utf8"));
+      return { path: String(parsed.path), remoteUrl: String(parsed.remoteUrl), state: parsed.state === "complete" ? "complete" : "running" };
+    } catch (e) {
+      const code = e.code;
+      return code === "ENOENT" || code === "ENOTDIR" ? null : { path: join(projectsDir, name), remoteUrl: "", state: "running" };
+    }
+  }
+  function writeRecord(name, record) {
+    mkdirSync2(recordsDir, { recursive: true });
+    const temp = `${recordPath(name)}.tmp`;
+    writeFileSync3(temp, `${JSON.stringify(record)}
+`);
+    renameSync2(temp, recordPath(name));
+  }
   async function cleanUpClone(name, path) {
     try {
+      if (await opts.t3.cloneRunning(path)) {
+        opts.log(`T3 still clones ${name}, so its folder stays until the next add of it`);
+        return false;
+      }
       const projectId = await opts.t3.findProject(path);
       if (projectId !== null)
         await opts.t3.deleteProject(projectId);
       rmSync2(path, { recursive: true, force: true });
-      unlinkSync(recordPath(name));
+      rmSync2(recordPath(name), { force: true });
       return true;
     } catch (e) {
       opts.log(`cleaning up the clone of ${name} failed, so the next add of it tries again: ${e instanceof Error ? e.message : String(e)}`);
@@ -873,45 +893,76 @@ function createProjects(opts) {
       return send(res, 400, { error: "invalid_repo" });
     const { remoteUrl, name } = repo;
     const path = join(projectsDir, name);
-    const inFlight = running.get(path);
-    if (inFlight)
-      return send(res, 202, { cloneId: inFlight.cloneId, projectId: inFlight.projectId, path });
-    if (existsSync(recordPath(name))) {
+    for (let inFlight = running.get(path);inFlight; inFlight = running.get(path)) {
+      const clone = await inFlight;
+      if (clone)
+        return send(res, 202, { cloneId: clone.cloneId, projectId: clone.projectId, path });
+    }
+    let resolveSlot;
+    running.set(path, new Promise((resolve) => resolveSlot = resolve));
+    let clone = null;
+    try {
+      clone = await addUnlessRunning(res, remoteUrl, name, path);
+    } finally {
+      if (clone === null)
+        running.delete(path);
+      resolveSlot(clone);
+    }
+  }
+  async function addUnlessRunning(res, remoteUrl, name, path) {
+    await opts.t3.revokeLeftovers();
+    let record = readRecord(name);
+    if (record?.state === "running") {
       opts.log(`clone of ${name} never finished, so its project and folder are removed before it starts again`);
-      if (!await cleanUpClone(name, path))
-        return send(res, 502, { error: "clone_failed", message: `cleaning up an unfinished clone of ${name} failed` });
+      if (!await cleanUpClone(name, path)) {
+        send(res, 502, { error: "clone_failed", message: `cleaning up an unfinished clone of ${name} failed` });
+        return null;
+      }
+      record = null;
     }
     if (existsSync(path)) {
+      if (record === null && !await isCompleteRepo(path)) {
+        send(res, 409, { error: "incomplete_clone", message: `${path} holds no complete git checkout` });
+        return null;
+      }
       const projectId = await originOf(path) === remoteUrl ? await opts.t3.findProject(path) : null;
-      if (projectId === null)
-        return send(res, 409, { error: "project_exists", message: `${path} already exists` });
-      return send(res, 200, { existing: true, projectId, path });
+      if (projectId === null) {
+        send(res, 409, { error: "project_exists", message: `${path} already exists` });
+        return null;
+      }
+      excludeEnv(path, opts.log);
+      rmSync2(recordPath(name), { force: true });
+      send(res, 200, { existing: true, projectId, path });
+      return null;
     }
     const untilRollover = opts.untilForcedRollover();
-    if (untilRollover <= 0)
-      return send(res, 409, { error: "busy", message: "the machine is about to roll over" });
+    if (untilRollover <= 0) {
+      send(res, 409, { error: "busy", message: "the machine is about to roll over" });
+      return null;
+    }
     const capMs = Math.min(opts.holdCapMs ?? HOLD_CAP_MS, untilRollover);
     const hold = opts.beginMaintenance();
-    if (hold === null)
-      return send(res, 409, { error: "busy" });
+    if (hold === null) {
+      send(res, 409, { error: "busy" });
+      return null;
+    }
     let held = true;
     const release = () => {
       if (held)
         hold();
       held = false;
     };
-    let started;
     try {
       mkdirSync2(projectsDir, { recursive: true });
-      mkdirSync2(recordsDir, { recursive: true });
-      writeFileSync3(recordPath(name), `${remoteUrl}
-`);
+      writeRecord(name, { path, remoteUrl, state: "running" });
     } catch (e) {
       release();
       const message = `recording the clone of ${name} failed: ${e.code ?? String(e)}`;
       opts.log(message);
-      return send(res, 500, { error: "clone_failed", message });
+      send(res, 500, { error: "clone_failed", message });
+      return null;
     }
+    let started;
     try {
       started = await opts.t3.startClone({ remoteUrl, destinationPath: path, title: name });
     } catch (e) {
@@ -919,11 +970,11 @@ function createProjects(opts) {
       opts.log(`clone of ${name} failed to start: ${message}`);
       await cleanUpClone(name, path);
       release();
-      return send(res, 502, { error: "clone_failed", message });
+      send(res, 502, { error: "clone_failed", message });
+      return null;
     }
     const clone = { cloneId: randomUUID(), projectId: started.projectId, path, state: "running", error: null };
     clones.set(clone.cloneId, clone);
-    running.set(path, clone);
     opts.log(`cloning ${name}`);
     const cap = setTimeout(() => {
       const why = capMs === untilRollover ? "at the forced rollover" : `after ${capMs / 60000} min`;
@@ -934,7 +985,12 @@ function createProjects(opts) {
     started.finished.catch((e) => ({ phase: "failed", error: e instanceof Error ? e.message : String(e) })).then(async (outcome) => {
       if (outcome.phase === "done") {
         excludeEnv(path, opts.log);
-        rmSync2(recordPath(name), { force: true });
+        try {
+          writeRecord(name, { path, remoteUrl, state: "complete" });
+          rmSync2(recordPath(name), { force: true });
+        } catch (e) {
+          opts.log(`closing the record of the clone of ${name} failed: ${e.code ?? String(e)}`);
+        }
         opts.log(`cloned ${name}`);
       } else {
         opts.log(`clone of ${name} failed: ${outcome.error}`);
@@ -948,6 +1004,7 @@ function createProjects(opts) {
       release();
     });
     send(res, 202, { cloneId: clone.cloneId, projectId: clone.projectId, path });
+    return clone;
   }
   async function writeEnv(req, res) {
     const body = await readJson(req);
@@ -960,13 +1017,17 @@ function createProjects(opts) {
     if (typeof contents !== "string" || Buffer.byteLength(contents) > MAX_ENV_BYTES || CONTROL.test(contents)) {
       return send(res, 400, { error: "invalid_env", message: `contents must be text of at most ${MAX_ENV_BYTES} bytes, with no control characters but tab, LF and CR` });
     }
-    const target = join(folder, ".env");
+    const target = join(folder.path, ".env");
     const existing = lstatSync(target, { throwIfNoEntry: false });
     if (existing && !existing.isFile())
       return send(res, 409, { error: "env_not_a_file", message: `${target} is not a regular file` });
-    const name = relative(projectsDir, folder);
-    const temp = join(folder, `.env.t3modal-${randomBytes2(6).toString("hex")}`);
+    const name = relative(projectsDir, folder.path);
+    const temp = join(folder.path, `.env.t3modal-${randomBytes2(6).toString("hex")}`);
+    let dir = null;
     try {
+      dir = openSync(folder.path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      if (!sameFile(fstatSync(dir), folder))
+        throw Object.assign(new Error("the folder changed"), { code: "EFOLDERCHANGED" });
       const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 384);
       try {
         writeSync(fd, contents);
@@ -975,13 +1036,22 @@ function createProjects(opts) {
       } finally {
         closeSync(fd);
       }
+      if (!sameFile(lstatSync(folder.path), folder))
+        throw Object.assign(new Error("the folder changed"), { code: "EFOLDERCHANGED" });
       renameSync2(temp, target);
+      fsyncSync(dir);
     } catch (e) {
       rmSync2(temp, { force: true });
       const message = `writing .env for ${name} failed: ${e.code ?? "error"}`;
       opts.log(message);
       return send(res, 500, { error: "env_write_failed", message });
+    } finally {
+      if (dir !== null)
+        closeSync(dir);
     }
+    const repo = repoRoot(projectsDir, folder.path);
+    if (repo !== null)
+      excludeEnv(repo, opts.log);
     const bytes = Buffer.byteLength(contents);
     opts.log(`wrote .env for ${name} (${bytes} bytes)`);
     send(res, 200, { path: target, bytes });
@@ -1008,21 +1078,41 @@ function projectFolder(projectsDir, projectPath) {
     return null;
   try {
     const expected = join(realpathSync(projectsDir), relative(projectsDir, projectPath));
-    if (realpathSync(projectPath) !== expected || !statSync(expected).isDirectory())
+    if (realpathSync(projectPath) !== expected)
       return null;
+    const stat = statSync(expected);
+    return stat.isDirectory() ? { path: projectPath, dev: stat.dev, ino: stat.ino } : null;
   } catch {
     return null;
   }
-  return projectPath;
 }
-function originOf(dir) {
+function sameFile(a, b) {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+function repoRoot(projectsDir, folder) {
+  for (let dir = folder;dir.startsWith(`${projectsDir}/`); dir = dirname2(dir)) {
+    if (lstatSync(join(dir, ".git"), { throwIfNoEntry: false })?.isDirectory())
+      return dir;
+  }
+  return null;
+}
+function git(dir, args) {
   return new Promise((resolve) => {
-    execFile("git", ["-C", dir, "config", "--get", "remote.origin.url"], { env: { HOME: process.env.HOME ?? "/", PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" }, timeout: 1e4 }, (error, stdout) => {
-      if (error || !lstatSync(join(dir, ".git"), { throwIfNoEntry: false }))
-        return resolve(null);
-      resolve(stdout.trim().replace(/\/$/, "").replace(/\.git$/, ""));
-    });
+    execFile("git", ["-C", dir, ...args], { env: { HOME: process.env.HOME ?? "/", PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" }, timeout: 30000 }, (error, stdout) => resolve(error ? null : stdout));
   });
+}
+async function isCompleteRepo(dir) {
+  if (!lstatSync(join(dir, ".git"), { throwIfNoEntry: false }))
+    return false;
+  if (await git(dir, ["rev-parse", "--verify", "--quiet", "HEAD"]) === null)
+    return false;
+  return await git(dir, ["ls-files", "--deleted"]) === "";
+}
+async function originOf(dir) {
+  if (!lstatSync(join(dir, ".git"), { throwIfNoEntry: false }))
+    return null;
+  const out = await git(dir, ["config", "--get", "remote.origin.url"]);
+  return out === null ? null : out.trim().replace(/\/$/, "").replace(/\.git$/, "");
 }
 function excludeEnv(path, log) {
   const exclude = join(path, ".git", "info", "exclude");
@@ -1070,7 +1160,7 @@ function parseRepo(repo) {
 // apps/daemon/src/provision.ts
 import { execFile as execFile2, spawn } from "node:child_process";
 import { chmodSync, existsSync as existsSync2, mkdirSync as mkdirSync3, readFileSync as readFileSync4, renameSync as renameSync3, rmSync as rmSync3, statSync as statSync2, writeFileSync as writeFileSync4 } from "node:fs";
-import { dirname as dirname2, join as join2 } from "node:path";
+import { dirname as dirname3, join as join2 } from "node:path";
 var TOKEN_TTL = "3650d";
 var INSTALL_TIMEOUT_MS = 10 * 60000;
 var MAX_INSTALLER_BYTES = 1024 * 1024;
@@ -1100,7 +1190,7 @@ function createProvisioner(opts) {
     const script = await readBounded(got, MAX_INSTALLER_BYTES);
     if (script.length === 0)
       throw new Error("downloading install.sh returned an empty script");
-    mkdirSync3(dirname2(installerPath), { recursive: true });
+    mkdirSync3(dirname3(installerPath), { recursive: true });
     rmSync3(installerPath, { force: true });
     try {
       writeFileSync4(installerPath, script, { mode: 384 });
@@ -1267,7 +1357,7 @@ async function readBounded(res, maxBytes) {
   return Buffer.concat(chunks);
 }
 function writeAtomic(path, text, mode) {
-  mkdirSync3(dirname2(path), { recursive: true });
+  mkdirSync3(dirname3(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
   rmSync3(tmp, { force: true });
   try {
@@ -1415,7 +1505,7 @@ function createRestarter(opts) {
 import { execFile as execFile3 } from "node:child_process";
 import { randomBytes as randomBytes3 } from "node:crypto";
 import { existsSync as existsSync4, mkdirSync as mkdirSync6, readFileSync as readFileSync6, renameSync as renameSync5, rmSync as rmSync6, writeFileSync as writeFileSync7 } from "node:fs";
-import { dirname as dirname3 } from "node:path";
+import { dirname as dirname4 } from "node:path";
 import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -1534,7 +1624,7 @@ function defaultWalCheckpoint(dbPath, log) {
   }
 }
 function createSleeper(opts) {
-  const stateDir = opts.stateDir ?? dirname3(opts.sequencePath);
+  const stateDir = opts.stateDir ?? dirname4(opts.sequencePath);
   const syncDisk = opts.sync ?? defaultSync;
   const checkpointWal = opts.walCheckpoint ?? ((path) => defaultWalCheckpoint(path, opts.log));
   const backupDb = opts.backupDb ?? (() => backupDatabase({ dbPath: opts.dbPath, stateDir }));
@@ -1607,7 +1697,7 @@ function createSleeper(opts) {
     const next = Math.max(stored, lastSequence) + 1;
     lastSequence = next;
     try {
-      mkdirSync6(dirname3(opts.sequencePath), { recursive: true });
+      mkdirSync6(dirname4(opts.sequencePath), { recursive: true });
       const tmp = `${opts.sequencePath}.${process.pid}.tmp`;
       rmSync6(tmp, { force: true });
       writeFileSync7(tmp, `${next}
@@ -2101,10 +2191,14 @@ function createSleeper(opts) {
 import { execFile as execFile4 } from "node:child_process";
 import { randomUUID as randomUUID2 } from "node:crypto";
 var START_TIMEOUT_MS2 = 60000;
-var SESSION_TTL = "1h";
+var CLONE_DEADLINE_MS = 60 * 60000;
+var SESSION_TTL = "75m";
+var SESSION_LABEL = "t3modal-projects";
+var CANCEL_WAIT_MS = 1e4;
 var ORCHESTRATION_PROTOCOL = "2";
 function createT3Projects(opts) {
   const env = () => ({ HOME: opts.home, PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" });
+  const live = new Set;
   function t3(args) {
     return new Promise((resolve, reject) => {
       execFile4(opts.t3Bin, args, { env: env(), timeout: 60000 }, (error, stdout) => {
@@ -2117,7 +2211,7 @@ function createT3Projects(opts) {
   }
   async function mint(scopes) {
     const scopeArgs = scopes.flatMap((s) => ["--scope", s]);
-    const out = await t3(["auth", "session", "issue", ...scopeArgs, "--ttl", SESSION_TTL, "--label", "t3modal-projects", "--json"]);
+    const out = await t3(["auth", "session", "issue", ...scopeArgs, "--ttl", SESSION_TTL, "--label", SESSION_LABEL, "--json"]);
     let parsed;
     try {
       parsed = JSON.parse(out);
@@ -2127,10 +2221,30 @@ function createT3Projects(opts) {
     const { sessionId, token } = parsed ?? {};
     if (typeof sessionId !== "string" || typeof token !== "string")
       throw new Error("t3 auth session issue printed no session");
+    live.add(sessionId);
     return { sessionId, token };
   }
   function revoke(session) {
-    return t3(["auth", "session", "revoke", session.sessionId]).then(() => {}, (e) => opts.log(`revoking a T3 token failed: ${e instanceof Error ? e.message : String(e)}`));
+    return revokeId(session.sessionId).then(() => void live.delete(session.sessionId));
+  }
+  function revokeId(sessionId) {
+    return t3(["auth", "session", "revoke", sessionId]).then(() => {}, (e) => opts.log(`revoking a T3 token failed: ${e instanceof Error ? e.message : String(e)}`));
+  }
+  async function revokeLeftovers() {
+    let sessions;
+    try {
+      sessions = JSON.parse(await t3(["auth", "session", "list", "--json"]));
+    } catch (e) {
+      return opts.log(`listing T3's tokens failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    if (!Array.isArray(sessions))
+      return opts.log("t3 auth session list printed no list");
+    for (const s of sessions) {
+      if (s?.client?.label !== SESSION_LABEL || typeof s.sessionId !== "string" || live.has(s.sessionId))
+        continue;
+      opts.log("revoking a leftover T3 token from an earlier project call");
+      await revokeId(s.sessionId);
+    }
   }
   async function withSession(scopes, fn) {
     const session = await mint(scopes);
@@ -2156,26 +2270,66 @@ function createT3Projects(opts) {
       throw new Error(`T3 ${method} ${path} answered with no JSON`);
     }
   }
+  async function openSocket(token) {
+    const ticketRes = await fetch(new URL("/api/auth/websocket-ticket", opts.t3Url), {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(30000)
+    });
+    const ticketBody = await ticketRes.json().catch(() => ({}));
+    if (!ticketRes.ok || typeof ticketBody.ticket !== "string")
+      throw new Error(`T3's websocket ticket request answered ${ticketRes.status}`);
+    const url = new URL("/ws", opts.t3Url);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    url.searchParams.set("orchestrationProtocol", ORCHESTRATION_PROTOCOL);
+    url.searchParams.set("wsTicket", ticketBody.ticket);
+    return new WebSocket(url);
+  }
   async function startClone(req) {
     const session = await mint(["orchestration:read", "source-control:write"]);
     try {
-      const ticketRes = await fetch(new URL("/api/auth/websocket-ticket", opts.t3Url), {
-        method: "POST",
-        headers: { authorization: `Bearer ${session.token}` },
-        signal: AbortSignal.timeout(30000)
-      });
-      const ticketBody = await ticketRes.json().catch(() => ({}));
-      if (!ticketRes.ok || typeof ticketBody.ticket !== "string")
-        throw new Error(`T3's websocket ticket request answered ${ticketRes.status}`);
-      const url = new URL("/ws", opts.t3Url);
-      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-      url.searchParams.set("orchestrationProtocol", ORCHESTRATION_PROTOCOL);
-      url.searchParams.set("wsTicket", ticketBody.ticket);
-      return await followClone(new WebSocket(url), req, () => void revoke(session));
+      return await followClone(await openSocket(session.token), req, () => void revoke(session));
     } catch (e) {
       await revoke(session);
       throw e;
     }
+  }
+  function cloneRunning(destinationPath) {
+    return withSession(["orchestration:read"], async (token) => {
+      const ws = await openSocket(token);
+      return await new Promise((resolve, reject) => {
+        const end = (error, running = false) => {
+          clearTimeout(timer);
+          ws.onclose = ws.onerror = ws.onmessage = null;
+          ws.close();
+          if (error)
+            reject(error);
+          else
+            resolve(running);
+        };
+        const timer = setTimeout(() => end(new Error("T3 timed out listing its clones")), 30000);
+        ws.onopen = () => ws.send(JSON.stringify({ _tag: "Request", id: "1", tag: "subscribeProjectClones", payload: {}, headers: [] }));
+        ws.onmessage = (event) => {
+          let message;
+          try {
+            message = JSON.parse(String(event.data));
+          } catch {
+            return;
+          }
+          if (message._tag === "Ping")
+            return ws.send(JSON.stringify({ _tag: "Pong" }));
+          if (message._tag !== "Chunk" || message.requestId !== "1")
+            return;
+          const values = Array.isArray(message.values) ? message.values : [];
+          const list = values.at(-1);
+          if (!Array.isArray(list))
+            return;
+          end(null, list.some((s) => s.destinationPath === destinationPath && s.phase === "running"));
+        };
+        ws.onclose = () => end(new Error("the connection to T3 closed before it listed its clones"));
+        ws.onerror = () => end(new Error("the connection to T3 failed"));
+      });
+    });
   }
   function followClone(ws, req, onEnd) {
     return new Promise((resolveStart, rejectStart) => {
@@ -2189,11 +2343,15 @@ function createT3Projects(opts) {
           return;
         done = true;
         clearTimeout(timer);
+        if (deadline !== null)
+          clearTimeout(deadline);
         settle(outcome);
         ws.close();
         onEnd();
       };
       const timer = setTimeout(() => fail(new Error(`T3 timed out starting the clone after ${(opts.startTimeoutMs ?? START_TIMEOUT_MS2) / 1000} s`)), opts.startTimeoutMs ?? START_TIMEOUT_MS2);
+      const deadlineMs = opts.cloneDeadlineMs ?? CLONE_DEADLINE_MS;
+      let deadline = null;
       const fail = (error) => {
         if (projectId !== null)
           return finish({ phase: "failed", error: error.message });
@@ -2202,6 +2360,13 @@ function createT3Projects(opts) {
         ws.close();
         rejectStart(error);
       };
+      const pastDeadline = () => {
+        const error = new Error(`the clone ran past its ${deadlineMs / 60000} min deadline, so it was cancelled`);
+        cancelling = () => fail(error);
+        ws.send(JSON.stringify({ _tag: "Request", id: "3", tag: "projectClone.cancel", payload: { projectId }, headers: [] }));
+        setTimeout(() => fail(error), opts.cancelWaitMs ?? CANCEL_WAIT_MS).unref();
+      };
+      let cancelling = null;
       const check = () => {
         const snapshot = latest.find((s) => s.projectId === projectId);
         if (snapshot?.phase === "done")
@@ -2246,11 +2411,15 @@ function createT3Projects(opts) {
               return fail(new Error("T3 started the clone without a project id"));
             projectId = id;
             clearTimeout(timer);
+            deadline = setTimeout(pastDeadline, deadlineMs);
+            deadline.unref();
             resolveStart({ projectId: id, finished });
             return check();
           }
           return fail(new Error(`T3 refused the clone: ${failureDetail(exit)}`));
         }
+        if (message._tag === "Exit" && message.requestId === "3")
+          return cancelling?.();
         if (message._tag === "Exit" && message.requestId === "1")
           fail(new Error("T3 ended the clone events"));
       };
@@ -2260,6 +2429,8 @@ function createT3Projects(opts) {
   }
   return {
     startClone,
+    cloneRunning,
+    revokeLeftovers,
     findProject: (workspaceRoot) => withSession(["orchestration:read"], async (token) => {
       const body = await http(token, "GET", "/api/projects");
       const found = (body.projects ?? []).find((p) => p.workspaceRoot === workspaceRoot && p.deletedAt == null && typeof p.id === "string");

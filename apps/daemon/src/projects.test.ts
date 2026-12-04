@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { after, test } from "node:test";
 import { join } from "node:path";
@@ -18,11 +18,18 @@ after(cleanUp);
 
 type Answer = Omit<Response, "json"> & { json(): Promise<Record<string, unknown>> };
 
-/** Makes a git repository at dir with origin set to remote, as a finished clone leaves it. */
-function gitRepo(dir: string, remote: string): void {
+/**
+ * Makes a git repository at dir with origin set to remote and 1 commit checked out, as a finished
+ * clone leaves it. With complete false it has no commit, as a clone cut off early leaves it.
+ */
+function gitRepo(dir: string, remote: string, complete = true): void {
   mkdirSync(dir, { recursive: true });
   execFileSync("git", ["init", "-q", dir]);
   execFileSync("git", ["-C", dir, "remote", "add", "origin", remote]);
+  if (!complete) return;
+  writeFileSync(join(dir, "README.md"), "hello\n");
+  execFileSync("git", ["-C", dir, "add", "README.md"]);
+  execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "first"]);
 }
 
 /**
@@ -38,10 +45,16 @@ function fakeT3Projects() {
     /** Adds the project and its folder before the start fails, as a start that timed out may. */
     addBeforeError: false,
     deleteError: null as Error | null,
+    /** What cloneRunning answers, or the error it throws. */
+    cloneRunning: false as boolean | Error,
+    /** A start waits for this before it answers. */
+    startGate: null as Promise<void> | null,
+    revokeLeftovers: 0,
     nextId: 1,
   };
   const t3: T3Projects = {
     async startClone(req) {
+      if (state.startGate) await state.startGate;
       if (state.startError && !state.addBeforeError) throw state.startError;
       const projectId = `proj-${state.nextId++}`;
       if (state.startError) {
@@ -54,6 +67,13 @@ function fakeT3Projects() {
       const finished = new Promise<CloneOutcome>((resolve) => (settle = resolve));
       clones.push({ ...req, settle });
       return { projectId, finished };
+    },
+    async cloneRunning() {
+      if (state.cloneRunning instanceof Error) throw state.cloneRunning;
+      return state.cloneRunning;
+    },
+    async revokeLeftovers() {
+      state.revokeLeftovers++;
     },
     async findProject(workspaceRoot) {
       return projects.get(workspaceRoot) ?? null;
@@ -214,24 +234,43 @@ test("Adding a project whose folder holds a clone of the same repo answers 200 e
   assert.equal(d.holds.taken, 0);
 });
 
-test("Adding a project whose folder exists with another remote, no git repo or no T3 project answers 409 project_exists", async () => {
+test("Adding a project whose complete clone has another remote or no T3 project answers 409 project_exists", async () => {
   const d = await daemon();
   const other = join(d.projectsDir, "other");
   gitRepo(other, "https://github.com/someone/other");
   d.projects.set(other, "proj-other");
-  mkdirSync(join(d.projectsDir, "plain"), { recursive: true });
-  const unlisted = join(d.projectsDir, "unlisted");
-  gitRepo(unlisted, "https://github.com/octocat/unlisted");
-  // A plain folder inside a git repo with the same origin is not a clone of that repo.
-  gitRepo(d.projectsDir, "https://github.com/octocat/nested");
-  mkdirSync(join(d.projectsDir, "nested"));
-  d.projects.set(join(d.projectsDir, "nested"), "proj-nested");
-  for (const repo of ["octocat/other", "octocat/plain", "octocat/unlisted", "octocat/nested"]) {
+  gitRepo(join(d.projectsDir, "unlisted"), "https://github.com/octocat/unlisted");
+  for (const repo of ["octocat/other", "octocat/unlisted"]) {
     const res = await d.post("/projects", { repo });
     assert.equal(res.status, 409, repo);
     assert.equal((await res.json()).error, "project_exists", repo);
   }
   assert.equal(d.clones.length, 0);
+});
+
+test("A folder the daemon has no record of and that holds no complete checkout answers 409 incomplete_clone and stays", async () => {
+  const d = await daemon();
+  // A clone cut off early: origin set, nothing checked out.
+  const partial = join(d.projectsDir, "partial");
+  gitRepo(partial, "https://github.com/octocat/partial", false);
+  d.projects.set(partial, "proj-partial");
+  // A checkout with a tracked file missing.
+  const missing = join(d.projectsDir, "missing");
+  gitRepo(missing, "https://github.com/octocat/missing");
+  rmSync(join(missing, "README.md"));
+  d.projects.set(missing, "proj-missing");
+  mkdirSync(join(d.projectsDir, "plain"), { recursive: true });
+  // A plain folder inside a git repo with the same origin is not a clone of that repo.
+  gitRepo(d.projectsDir, "https://github.com/octocat/nested");
+  mkdirSync(join(d.projectsDir, "nested"));
+  d.projects.set(join(d.projectsDir, "nested"), "proj-nested");
+  for (const repo of ["octocat/partial", "octocat/missing", "octocat/plain", "octocat/nested"]) {
+    const res = await d.post("/projects", { repo });
+    assert.equal(res.status, 409, repo);
+    assert.equal((await res.json()).error, "incomplete_clone", repo);
+  }
+  assert.deepEqual([d.clones.length, d.deleted.length], [0, 0]);
+  assert.deepEqual([existsSync(join(partial, ".git")), existsSync(join(d.projectsDir, "plain"))], [true, true]);
 });
 
 test("Adding a project while its clone still runs answers 202 with that clone", async () => {
@@ -267,10 +306,22 @@ test("A failed clone reports T3's message, removes T3's project and the empty fo
   assert.equal(d.clones.length, 2);
 });
 
-test("A failed clone removes the folder with what it cloned, so the same add starts clean", async () => {
+/** The clone record the daemon keeps on disk for each clone it starts. */
+function record(d: { home: string }, name: string): string {
+  return join(d.home, ".t3modal", "clones", `${name}.json`);
+}
+
+/** Writes the record a clone of octocat/<name> that started leaves on disk. */
+function openRecord(home: string, name: string, state: "running" | "complete" = "running"): void {
+  mkdirSync(join(home, ".t3modal", "clones"), { recursive: true });
+  const body = { path: join(home, "projects", name), remoteUrl: `https://github.com/octocat/${name}`, state };
+  writeFileSync(join(home, ".t3modal", "clones", `${name}.json`), JSON.stringify(body));
+}
+
+test("A failed clone removes its folder with what it cloned once T3 says it stopped, so the same add starts clean", async () => {
   const d = await daemon();
   const { cloneId } = await (await d.post("/projects", { repo: "octocat/Hello-World" })).json();
-  gitRepo(join(d.projectsDir, "Hello-World"), "https://github.com/octocat/Hello-World");
+  gitRepo(join(d.projectsDir, "Hello-World"), "https://github.com/octocat/Hello-World", false);
   writeFileSync(join(d.projectsDir, "Hello-World", "partial"), "x");
   d.finish(0, { phase: "failed", error: "boom" });
   await d.settled(cloneId as string);
@@ -279,15 +330,29 @@ test("A failed clone removes the folder with what it cloned, so the same add sta
   assert.equal((await d.post("/projects", { repo: "octocat/Hello-World" })).status, 202);
 });
 
-/** The clone record the daemon keeps on disk for a clone it hasn't seen finish. */
-function record(d: { home: string }, name: string): string {
-  return join(d.home, ".t3modal", "clones", name);
-}
+test("A failed clone T3 still runs or can't report keeps its folder and record, and the next add cleans up", async () => {
+  for (const running of [true, new Error("the connection to T3 failed")]) {
+    const d = await daemon();
+    const { cloneId } = await (await d.post("/projects", { repo: "octocat/Hello-World" })).json();
+    d.state.cloneRunning = running;
+    d.finish(0, { phase: "failed", error: "the connection to T3 closed before the clone ended" });
+    await d.settled(cloneId as string);
+    const path = join(d.projectsDir, "Hello-World");
+    assert.deepEqual([existsSync(path), existsSync(record(d, "Hello-World")), d.deleted.length], [true, true, 0], String(running));
+    // The next add still finds T3's clone running, or T3 still can't answer, and leaves everything.
+    assert.equal((await d.post("/projects", { repo: "octocat/Hello-World" })).status, 502);
+    assert.deepEqual([existsSync(path), d.clones.length], [true, 1]);
+    d.state.cloneRunning = false;
+    assert.equal((await d.post("/projects", { repo: "octocat/Hello-World" })).status, 202);
+    assert.deepEqual([d.deleted, d.clones.length], [["proj-1"], 2]);
+  }
+});
 
-test("A running clone has a record on disk, and a finished one doesn't", async () => {
+test("A clone records its path and remote while it runs, and a finished one leaves no record", async () => {
   const d = await daemon();
   const { cloneId } = await (await d.post("/projects", { repo: "octocat/Hello-World" })).json();
-  assert.equal(readFileSync(record(d, "Hello-World"), "utf8"), "https://github.com/octocat/Hello-World\n");
+  const path = join(d.projectsDir, "Hello-World");
+  assert.deepEqual(JSON.parse(readFileSync(record(d, "Hello-World"), "utf8")), { path, remoteUrl: "https://github.com/octocat/Hello-World", state: "running" });
   d.finish(0, { phase: "done" });
   await d.settled(cloneId as string);
   assert.equal(existsSync(record(d, "Hello-World")), false);
@@ -295,30 +360,57 @@ test("A running clone has a record on disk, and a finished one doesn't", async (
   assert.equal((await d.post("/projects", { repo: "octocat/Hello-World" })).status, 200);
 });
 
-test("After a sandbox ended during a clone, the same add removes T3's project and the partial folder and clones again", async () => {
-  // What the wake finds: the record, T3's project and a partial clone whose origin is already set.
+test("A folder with a record marked complete answers 200 existing and drops the record, even with a file since deleted", async () => {
   const home = tempDir();
   const path = join(home, "projects", "Hello-World");
   gitRepo(path, "https://github.com/octocat/Hello-World");
-  writeFileSync(join(path, "partial"), "x");
-  mkdirSync(join(home, ".t3modal", "clones"), { recursive: true });
-  writeFileSync(join(home, ".t3modal", "clones", "Hello-World"), "https://github.com/octocat/Hello-World\n");
+  rmSync(join(path, "README.md"));
+  openRecord(home, "Hello-World", "complete");
   const d = await daemon({ home });
-  d.projects.set(path, "proj-cut");
+  d.projects.set(path, "proj-1");
+  assert.equal((await d.post("/projects", { repo: "octocat/Hello-World" })).status, 200);
+  assert.equal(existsSync(record(d, "Hello-World")), false);
+});
+
+test("A folder with a complete record but no repo of its own answers 409 project_exists, whatever repo holds it", async () => {
+  const home = tempDir();
+  gitRepo(join(home, "projects"), "https://github.com/octocat/Hello-World");
+  const path = join(home, "projects", "Hello-World");
+  mkdirSync(path);
+  openRecord(home, "Hello-World", "complete");
+  const d = await daemon({ home });
+  d.projects.set(path, "proj-1");
   const res = await d.post("/projects", { repo: "octocat/Hello-World" });
-  assert.equal(res.status, 202);
-  assert.deepEqual(d.deleted, ["proj-cut"]);
-  assert.equal(existsSync(join(path, "partial")), false);
-  assert.equal(d.clones.length, 1);
-  assert.ok(d.logs.some((l) => l.includes("Hello-World") && l.includes("never finished")), d.logs.join("\n"));
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).error, "project_exists");
+});
+
+test("After a rollover cut a clone off, the same add removes T3's project and the partial folder and clones again", async () => {
+  // What the wake finds: the open record, T3's project and a partial clone whose origin is already set.
+  for (const recordText of [null, "{not json"]) {
+    const home = tempDir();
+    const path = join(home, "projects", "Hello-World");
+    gitRepo(path, "https://github.com/octocat/Hello-World", false);
+    writeFileSync(join(path, "partial"), "x");
+    openRecord(home, "Hello-World");
+    // A record cut off mid-write still marks the clone unfinished.
+    if (recordText !== null) writeFileSync(join(home, ".t3modal", "clones", "Hello-World.json"), recordText);
+    const d = await daemon({ home });
+    d.projects.set(path, "proj-cut");
+    const res = await d.post("/projects", { repo: "octocat/Hello-World" });
+    assert.equal(res.status, 202);
+    assert.deepEqual(d.deleted, ["proj-cut"]);
+    assert.equal(existsSync(join(path, "partial")), false);
+    assert.equal(d.clones.length, 1);
+    assert.ok(d.logs.some((l) => l.includes("Hello-World") && l.includes("never finished")), d.logs.join("\n"));
+  }
 });
 
 test("An unfinished clone whose cleanup fails answers 502 and keeps its record, so the next add tries again", async () => {
   const home = tempDir();
   const path = join(home, "projects", "Hello-World");
-  gitRepo(path, "https://github.com/octocat/Hello-World");
-  mkdirSync(join(home, ".t3modal", "clones"), { recursive: true });
-  writeFileSync(join(home, ".t3modal", "clones", "Hello-World"), "https://github.com/octocat/Hello-World\n");
+  gitRepo(path, "https://github.com/octocat/Hello-World", false);
+  openRecord(home, "Hello-World");
   const d = await daemon({ home });
   d.projects.set(path, "proj-cut");
   d.state.deleteError = new Error("T3 POST /api/projects/mutate answered 503");
@@ -343,7 +435,7 @@ test("A failed clone whose project T3 can't remove keeps its record, and the nex
   assert.deepEqual(d.deleted, ["proj-1"]);
 });
 
-test("A start that fails after T3 added the project removes the project, the folder and the record", async () => {
+test("A start that times out after T3 added the project removes the project, the folder and the record", async () => {
   const d = await daemon();
   d.state.startError = new Error("T3 timed out starting the clone after 60 s");
   d.state.addBeforeError = true;
@@ -351,6 +443,44 @@ test("A start that fails after T3 added the project removes the project, the fol
   assert.deepEqual(d.deleted, ["proj-1"]);
   assert.deepEqual([existsSync(join(d.projectsDir, "Hello-World")), existsSync(record(d, "Hello-World"))], [false, false]);
   assert.deepEqual([d.holds.taken, d.holds.released], [1, 1]);
+});
+
+test("A second add of a repo while T3 starts its clone waits and answers 202 with the same clone", async () => {
+  const d = await daemon();
+  let open!: () => void;
+  d.state.startGate = new Promise((resolve) => (open = resolve));
+  const first = d.post("/projects", { repo: "octocat/Hello-World" });
+  await new Promise((r) => setTimeout(r, 30));
+  const second = d.post("/projects", { repo: "https://github.com/octocat/Hello-World.git" });
+  await new Promise((r) => setTimeout(r, 30));
+  open();
+  const [a, b] = await Promise.all([first, second]);
+  assert.deepEqual([a.status, b.status], [202, 202]);
+  assert.deepEqual(await b.json(), await a.json());
+  assert.deepEqual([d.clones.length, d.holds.taken], [1, 1]);
+});
+
+test("A second add while the first one fails to start goes on by itself", async () => {
+  const d = await daemon();
+  let open!: () => void;
+  d.state.startGate = new Promise((resolve) => (open = resolve));
+  d.state.startError = new Error("T3 refused the clone: nope");
+  const first = d.post("/projects", { repo: "octocat/Hello-World" });
+  await new Promise((r) => setTimeout(r, 30));
+  const second = d.post("/projects", { repo: "octocat/Hello-World" });
+  await new Promise((r) => setTimeout(r, 30));
+  open();
+  assert.equal((await first).status, 502);
+  d.state.startError = null;
+  assert.equal((await second).status, 502);
+});
+
+test("Each add revokes the tokens earlier project calls left", async () => {
+  const d = await daemon();
+  await d.post("/projects", { repo: "octocat/Hello-World" });
+  gitRepo(join(d.projectsDir, "other"), "https://github.com/octocat/other");
+  await d.post("/projects", { repo: "octocat/other" });
+  assert.equal(d.state.revokeLeftovers, 2);
 });
 
 test("A clone that can't be recorded answers 500 and starts nothing", async () => {
@@ -431,6 +561,41 @@ test("A finished clone whose exclude already lists .env leaves it as it is", asy
   d.finish(0, { phase: "done" });
   await d.settled(cloneId as string);
   assert.equal(readFileSync(exclude, "utf8"), "# mine\n.env\n");
+});
+
+test("Adding a project that already exists lists .env in its exclude", async () => {
+  const d = await daemon();
+  const path = join(d.projectsDir, "Hello-World");
+  gitRepo(path, "https://github.com/octocat/Hello-World");
+  d.projects.set(path, "proj-old");
+  assert.equal((await d.post("/projects", { repo: "octocat/Hello-World" })).status, 200);
+  assert.equal(readFileSync(join(path, ".git", "info", "exclude"), "utf8").split("\n").filter((l) => l === ".env").length, 1);
+});
+
+test("Writing an env lists .env in the exclude of the repo that holds the folder", async () => {
+  const d = await daemon();
+  const repo = join(d.projectsDir, "app");
+  gitRepo(repo, "https://github.com/octocat/app");
+  mkdirSync(join(repo, "web"));
+  const exclude = join(repo, ".git", "info", "exclude");
+  rmSync(exclude, { force: true });
+  for (const projectPath of [join(repo, "web"), repo]) {
+    assert.equal((await d.post("/projects/env", { projectPath, contents: ENV })).status, 200);
+  }
+  assert.deepEqual(readFileSync(exclude, "utf8").split("\n").filter((l) => l === ".env"), [".env"]);
+  // A folder in no repo below ~/projects gets no exclude, even when ~/projects is itself a repo.
+  execFileSync("git", ["init", "-q", d.projectsDir]);
+  const outer = join(d.projectsDir, ".git", "info", "exclude");
+  rmSync(outer, { force: true });
+  const plain = projectFolder(d, "plain");
+  assert.equal((await d.post("/projects/env", { projectPath: plain, contents: ENV })).status, 200);
+  assert.deepEqual([existsSync(join(plain, ".git")), existsSync(outer)], [false, false]);
+  // A .git that is a file, as in a worktree, isn't a repo folder this looks for.
+  const worktree = projectFolder(d, "worktree");
+  writeFileSync(join(worktree, ".git"), "gitdir: /nowhere\n");
+  assert.equal((await d.post("/projects/env", { projectPath: worktree, contents: ENV })).status, 200);
+  assert.equal(existsSync(outer), false);
+  assert.ok(!d.logs.some((l) => l.includes("adding .env to")), d.logs.join("\n"));
 });
 
 test("An unknown clone id answers 404 unknown_clone", async () => {
