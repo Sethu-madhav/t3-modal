@@ -33,6 +33,10 @@ export class ProxyTokens {
   private readonly clock: () => number;
   private readonly log: (line: string) => void;
   private readonly codes = new Map<string, { machineId: string; expiresAt: number }>();
+  /** Each machine's hashes as last read or written, so verify doesn't read the Keychain on every request. */
+  private readonly cache = new Map<string, readonly string[]>();
+  /** The one Keychain read verify has in flight for each machine. */
+  private readonly reads = new Map<string, Promise<readonly string[]>>();
   /** The last write to each machine's entry, so two writes never read the same list. */
   private readonly writes = new Map<string, Promise<unknown>>();
 
@@ -69,9 +73,10 @@ export class ProxyTokens {
     }
     const token = randomSecret();
     await this.serialize(machineId, async () => {
-      const hashes = await this.load(machineId);
-      hashes.push(sha256Hex(token));
+      const hashes = [...(await this.read(machineId)), sha256Hex(token)];
       await this.secrets.set(secretKeys.proxyTokens(machineId), JSON.stringify(hashes));
+      // Only a saved hash reaches memory.
+      this.remember(machineId, hashes);
     });
     return token;
   }
@@ -103,7 +108,7 @@ export class ProxyTokens {
       const key = secretKeys.proxyTokens(machineId);
       let result: RevokeResult;
       try {
-        result = { removed: (await this.load(machineId)).length, corrupt: false };
+        result = { removed: (await this.read(machineId)).length, corrupt: false };
       } catch (err) {
         if (!(err instanceof CorruptEntryError)) {
           throw err;
@@ -113,6 +118,7 @@ export class ProxyTokens {
         result = { removed: 0, corrupt: true };
       }
       await this.secrets.delete(key);
+      this.remember(machineId, []);
       return result;
     });
   }
@@ -124,7 +130,34 @@ export class ProxyTokens {
     return next;
   }
 
-  private async load(machineId: string): Promise<string[]> {
+  /**
+   * The machine's hashes for verify: from memory, or from one Keychain read shared by every verify
+   * that arrives while it is out. Every write fills the cache, so a read that a write overtook finds
+   * the cache full and drops its stale answer.
+   */
+  private async load(machineId: string): Promise<readonly string[]> {
+    const cached = this.cache.get(machineId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    let read = this.reads.get(machineId);
+    if (read === undefined) {
+      read = this.read(machineId).finally(() => this.reads.delete(machineId));
+      this.reads.set(machineId, read);
+    }
+    const hashes = await read;
+    if (!this.cache.has(machineId)) {
+      this.cache.set(machineId, hashes);
+    }
+    return this.cache.get(machineId)!;
+  }
+
+  /** Keeps a write's result in memory, where it wins over any read that was already out. */
+  private remember(machineId: string, hashes: readonly string[]): void {
+    this.cache.set(machineId, hashes);
+  }
+
+  private async read(machineId: string): Promise<readonly string[]> {
     const key = secretKeys.proxyTokens(machineId);
     const raw = await this.secrets.get(key);
     if (raw === null) {

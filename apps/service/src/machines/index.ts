@@ -33,7 +33,8 @@ import {
   type DaemonTarget,
 } from "../daemon/index.ts";
 import { secretKeys, type SecretStore } from "../keychain/index.ts";
-import { sleepRefusedSentence } from "../messages.ts";
+import type { T3Upstream } from "../proxy/index.ts";
+import { machineAsleepMessage, sleepRefusedSentence } from "../messages.ts";
 import { DEFAULT_T3_VERSION, type LocalMachineRecord, type StateStore } from "../state/index.ts";
 
 export const SETTLED_POLL_MS = 60_000;
@@ -66,6 +67,17 @@ export class MachineNotFoundError extends Error {
   constructor(nameOrId: string) {
     super(`machine ${nameOrId} not found`);
     this.name = "MachineNotFoundError";
+  }
+}
+
+/** The machine has no running sandbox, so T3 Code can't reach its T3 environment now. */
+export class MachineAsleepError extends Error {
+  readonly machineName: string;
+
+  constructor(machineName: string) {
+    super(machineAsleepMessage(machineName));
+    this.name = "MachineAsleepError";
+    this.machineName = machineName;
   }
 }
 
@@ -432,6 +444,29 @@ export class MachineRuntime {
       throw new Error(`machine secret for ${record.id} is missing from Keychain`);
     }
     return this.makeDaemonTarget(record.id, machineSecret);
+  }
+
+  /**
+   * Where the proxy reaches the machine's T3 now: its connect endpoint and upstream token. A machine
+   * this runtime hasn't seen running throws MachineAsleepError. #28 makes this wake it instead.
+   */
+  async t3Upstream(machineId: string): Promise<T3Upstream> {
+    const record = this.resolveRecord(machineId);
+    const ep = this.endpoints.get(record.id);
+    if (ep === undefined) {
+      throw new MachineAsleepError(record.name);
+    }
+    const upstreamToken = await this.secrets.get(secretKeys.upstreamToken(record.id));
+    if (upstreamToken === null) {
+      throw new Error(`the upstream T3 token for ${record.name} is missing from the Keychain`);
+    }
+    return {
+      endpoint: ep.t3,
+      upstreamToken,
+      refresh: async () => {
+        await this.refreshT3Endpoint(record.id);
+      },
+    };
   }
 
   /** Asks the daemon to drain now and waits until the controller reports stopped (§9.3). */
@@ -1223,15 +1258,18 @@ export class MachineRuntime {
     }
     return {
       endpoint: ep.t3,
-      onTokenExpired: async (): Promise<Endpoint> => {
-        const refreshed = await this.cloud.endpoints(machineId);
-        this.applyControllerMachine(refreshed);
-        if (refreshed.endpoints === null) {
-          throw new SandboxEndedError("machine has no connect endpoints after refresh");
-        }
-        return refreshed.endpoints.t3;
-      },
+      onTokenExpired: () => this.refreshT3Endpoint(machineId),
     };
+  }
+
+  /** Asks the controller for new connect tokens after Modal refused one, and returns T3's. */
+  private async refreshT3Endpoint(machineId: string): Promise<Endpoint> {
+    const refreshed = await this.cloud.endpoints(machineId);
+    this.applyControllerMachine(refreshed);
+    if (refreshed.endpoints === null) {
+      throw new SandboxEndedError("machine has no connect endpoints after refresh");
+    }
+    return refreshed.endpoints.t3;
   }
 
   private async getControllerRevision(): Promise<string | null> {

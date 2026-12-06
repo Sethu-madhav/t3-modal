@@ -21,3 +21,8 @@ export function sleepRefusedSentence(name: string): string {
 export function withSentence(message: string, sentence: string): string {
   return `${message}${message.endsWith(".") ? "" : "."} ${sentence}`;
 }
+
+/** What the proxy tells T3 Code about a sleeping machine. The proxy wakes nothing (#28 adds waking). */
+export function machineAsleepMessage(name: string): string {
+  return `${name} is asleep. Run "t3modal wake ${name}", then try again.`;
+}

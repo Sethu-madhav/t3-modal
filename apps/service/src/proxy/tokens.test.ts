@@ -40,6 +40,27 @@ function makeTokens(secrets = new MemorySecrets(), start = 1_000_000) {
   };
 }
 
+/** A store whose next get reads the entry at once but answers only when released, like a slow Keychain read. */
+class HeldSecrets extends MemorySecrets {
+  private gate: Promise<void> | null = null;
+  holdNextGet(): { release: () => void } {
+    let release!: () => void;
+    this.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return { release };
+  }
+  override async get(k: string) {
+    const value = await super.get(k);
+    const gate = this.gate;
+    if (gate !== null) {
+      this.gate = null;
+      await gate;
+    }
+    return value;
+  }
+}
+
 describe("proxy tokens", () => {
   test("a pairing code redeems once for a proxy token", async () => {
     const { tokens } = makeTokens();
@@ -241,5 +262,121 @@ describe("proxy tokens", () => {
 
     expect(await MemorySecrets.prototype.get.call(secrets, "machine:m_a:proxy-tokens")).toBe("[]");
     expect(logs).toEqual([]);
+  });
+
+  test("verify never reads the Keychain after a pairing or a revoke, which keep its copy current", async () => {
+    class CountingSecrets extends MemorySecrets {
+      gets = 0;
+      override async get(k: string) {
+        this.gets += 1;
+        return super.get(k);
+      }
+    }
+    const secrets = new CountingSecrets();
+    const { tokens } = makeTokens(secrets);
+    const first = (await tokens.redeem("m_a", tokens.newPairingCode("m_a").code))!;
+    const second = (await tokens.redeem("m_a", tokens.newPairingCode("m_a").code))!;
+
+    let before = secrets.gets;
+    for (let i = 0; i < 5; i += 1) expect(await tokens.verify("m_a", first)).toBe(true);
+    expect(await tokens.verify("m_a", second)).toBe(true);
+    expect(secrets.gets).toBe(before);
+
+    await tokens.revoke("m_a");
+    before = secrets.gets;
+    expect(await tokens.verify("m_a", first)).toBe(false);
+    expect(await tokens.verify("m_a", second)).toBe(false);
+    expect(secrets.gets).toBe(before);
+  });
+
+  test("after a restart, verify reads the Keychain once and then answers from memory", async () => {
+    class CountingSecrets extends MemorySecrets {
+      gets = 0;
+      override async get(k: string) {
+        this.gets += 1;
+        return super.get(k);
+      }
+    }
+    const secrets = new CountingSecrets();
+    const first = makeTokens(secrets);
+    const token = (await first.tokens.redeem("m_a", first.tokens.newPairingCode("m_a").code))!;
+    const restarted = makeTokens(secrets);
+    secrets.gets = 0;
+
+    for (let i = 0; i < 5; i += 1) expect(await restarted.tokens.verify("m_a", token)).toBe(true);
+
+    expect(secrets.gets).toBe(1);
+  });
+
+  test("a cold read that answers after a revoke never brings the revoked token back", async () => {
+    const secrets = new HeldSecrets();
+    const first = makeTokens(secrets);
+    const token = (await first.tokens.redeem("m_a", first.tokens.newPairingCode("m_a").code))!;
+    const { tokens } = makeTokens(secrets);
+    const held = secrets.holdNextGet();
+
+    const slowVerify = tokens.verify("m_a", token);
+    await Bun.sleep(1);
+    await tokens.revoke("m_a");
+    held.release();
+    await slowVerify;
+
+    expect(await tokens.verify("m_a", token)).toBe(false);
+  });
+
+  test("a cold read that answers after a pairing never drops the new token", async () => {
+    const secrets = new HeldSecrets();
+    const { tokens } = makeTokens(secrets);
+    const held = secrets.holdNextGet();
+
+    const slowVerify = tokens.verify("m_a", "some-other-token");
+    await Bun.sleep(1);
+    const token = (await tokens.redeem("m_a", tokens.newPairingCode("m_a").code))!;
+    held.release();
+    expect(await slowVerify).toBe(false);
+
+    expect(await tokens.verify("m_a", token)).toBe(true);
+  });
+
+  test("verifies that arrive together on a cold cache share one Keychain read", async () => {
+    class CountingSecrets extends SlowSecrets {
+      gets = 0;
+      override async get(k: string) {
+        this.gets += 1;
+        return super.get(k);
+      }
+    }
+    const secrets = new CountingSecrets();
+    const first = makeTokens(secrets);
+    const token = (await first.tokens.redeem("m_a", first.tokens.newPairingCode("m_a").code))!;
+    const { tokens } = makeTokens(secrets);
+    secrets.gets = 0;
+
+    const answers = await Promise.all(Array.from({ length: 5 }, () => tokens.verify("m_a", token)));
+
+    expect(answers).toEqual([true, true, true, true, true]);
+    expect(secrets.gets).toBe(1);
+  });
+
+  test("a Keychain read that fails leaves the next verify free to read again", async () => {
+    class FlakySecrets extends MemorySecrets {
+      failNext = false;
+      override async get(k: string) {
+        if (this.failNext) {
+          this.failNext = false;
+          throw new Error("Keychain locked");
+        }
+        return super.get(k);
+      }
+    }
+    const secrets = new FlakySecrets();
+    const first = makeTokens(secrets);
+    const token = (await first.tokens.redeem("m_a", first.tokens.newPairingCode("m_a").code))!;
+    const { tokens } = makeTokens(secrets);
+    secrets.failNext = true;
+
+    await expect(tokens.verify("m_a", token)).rejects.toThrow("Keychain locked");
+
+    expect(await tokens.verify("m_a", token)).toBe(true);
   });
 });
