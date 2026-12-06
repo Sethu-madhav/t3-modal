@@ -48,6 +48,8 @@ export type ControllerMachine = {
   nextDueAt: number | null;
   keepAwakeUntil: number;
   memoryFallbacks: number;
+  /** When a running machine rolls over at the latest, ms since epoch, or null if it isn't running (§9.6). Absent from older controllers. */
+  rolloverAt?: number | null;
   startedAt?: number;
   pendingSize?: Size | null;
   lastSleepOpId?: string | null;

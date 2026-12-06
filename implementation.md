@@ -666,10 +666,10 @@ Provisioning installs only the daemon that `/opt/t3modal` holds. A machine that 
 
 One Bun process, started at login by a launchd agent, `~/Library/LaunchAgents/dev.t3modal.service.plist`. It holds:
 - The **proxy**, with one localhost port per machine (§10).
-- The **machine runtime**: power states, wake, sleep, resize, rollover notices, polling (§9).
+- The **machine runtime**: power states, wake, sleep, resize, polling (§9).
 - The **local API** on `127.0.0.1`, used by the CLI and the MCP server, and later by the tray.
 - The **MCP server**.
-- **Notifications** through macOS's notification center.
+- **Notifications** through macOS's notification center, from the controller polls, a budget check and the GitHub expiry check (§8.4).
 - **Secrets** in the Keychain (§8.5).
 
 State that isn't secret lives in `~/.t3modal/state.json`, written atomically.
@@ -767,11 +767,36 @@ MCP clients send the local API token. `t3modal mcp headers` prints it as `{"Auth
 
 The service shows a macOS notification when:
 - A machine will roll over in 20 minutes while kept awake (§9.6).
-- A sleep failed 3 times in a row.
+- A sleep failed 3 times in a row. The controller doesn't count failed sleeps yet, so this notice doesn't show until it reports `sleepFailures`.
 - Memory sleeps or memory restores fell back 3 times in a row (§4.4).
 - A wake fell back to the previous image.
 - Spending reached 80% of the budget, or the budget blocked a wake.
-- A GitHub token expires within 7 days, or has expired. Until #35, the service writes this notice to its log.
+- A GitHub token expires within 7 days, or has expired.
+
+Where each notice comes from:
+- **Machines.** Each controller poll (§9.9) passes the machines it read to the notices. The controller has no `GET /machines` route yet, so `ControllerCloud.list` reads `GET /machines/{id}` for each machine. If checking them throws, the poll logs a fixed line and goes on. The rollover notice shows when `keepAwakeUntil` is still ahead and the time is between `rolloverAt` minus 20 minutes and `rolloverAt`. A poll runs every 60 seconds, so the notice comes at most 1 minute late. The fallback notices read `memoryFallbacks` and `restoredFromPrevious`.
+- **Budget.** The service reads `GET /budget` at start and every 15 minutes. A faster poll would make the controller read every state file each time (§6.5). The 80% notice needs a budget above $0. It compares `spentUsd × 5` with `monthlyUsd × 4`, so floating point can't move the line. A budget of $0 gets only the blocked notice. A failed check logs a fixed line without the controller's error text, which could hold a URL or a token. An answer that arrives after the service stops shows nothing.
+- **GitHub.** The daily expiry check (§12.2) passes the saved expiry to the notices.
+
+Each event notifies once. `~/.t3modal/notices.json`, mode 0600 and written atomically, records what was shown, so a restart doesn't repeat it:
+- The rollover notice keeps the `rolloverAt` it named, so the next sandbox's rollover notifies again.
+- The memory fallback notice keeps a mark while the count stays at 3 or more. A count below 3 clears the mark, so a new run of 3 notifies again. Failed sleeps work the same way.
+- The fallback wake notice keeps the sandbox id, since `restoredFromPrevious` stays true until the next sleep.
+- The 80% notice keeps the UTC month, so it shows once a month. The month comes from the laptop's clock, because `GET /budget` doesn't say which month it summed, so a laptop clock that is wrong at the turn of a month can put the notice in the wrong month.
+- The blocked notice keeps `blockedAt`. `PUT /budget` clears it, and the next refused wake sets a new one.
+- The GitHub notices keep the expiry and the time of each notice. Each expiry gets 2 notices at most, one within 7 days and one once it has passed. A new token with a new expiry starts again.
+- A machine that a poll no longer returns loses its records.
+
+The service saves a record before it shows the notice, so a crash between the two loses that notice rather than repeating it. If `notices.json` isn't JSON, the service starts with no records. A field of the wrong type is dropped. Either way, some notices may show again. A failed read or save logs a fixed line that names the file.
+
+An event that starts and ends while the service is down never notifies. For example, a fallback wake whose sandbox slept again before the next poll shows nothing.
+
+Delivery:
+- The service runs `osascript` with the title and body as arguments after `--`. Its script reads them from `argv`, so no shell and no AppleScript parser reads the text, and nothing needs escaping.
+- Control characters, line and paragraph separators, and bidi controls become spaces. The title is cut at 120 characters and the body at 400.
+- Each notice also goes to the service log as `notice: <title>: <body>`.
+- The text comes from fixed templates. It names the machine, dates and dollar amounts, and never an error string, a URL or a token.
+- Off macOS, or with `T3MODAL_NOTICES=log`, notices go only to the log. Tests that start the service as a process set it. If `osascript` fails to start or exits with an error, the log says so once.
 
 ### 8.5 Secrets on the laptop
 
@@ -996,7 +1021,7 @@ The fine-grained token needs these permissions:
 - Workflows: read and write, only if agents edit `.github/workflows`
 - Actions and Commit statuses: read, for CI status in T3
 
-GitHub reports a token's expiry date in each API response, in the `github-authentication-token-expiration` header. When `t3modal accounts github` stores a token, the service calls GitHub's `GET /user` with it and saves only that expiry, as `githubTokenExpiresAt` in `state.json`. The laptop never keeps the token. A token with no expiry, such as a `gh` login, clears the saved value. The service checks the saved expiry at start and every 24 hours after. It notifies the user when 7 days or less are left, and again each day until a new token is stored. Until #35 connects macOS notifications, a notice is 1 line in the service log. The service stores the token before it saves the expiry. If the save fails, the CLI says the token is stored and asks the user to run the command again. Some organizations must approve fine-grained tokens.
+GitHub reports a token's expiry date in each API response, in the `github-authentication-token-expiration` header. When `t3modal accounts github` stores a token, the service calls GitHub's `GET /user` with it and saves only that expiry, as `githubTokenExpiresAt` in `state.json`. The laptop never keeps the token. A token with no expiry, such as a `gh` login, clears the saved value. The service checks the saved expiry at start and every 24 hours after. It notifies the user once when 7 days or less are left, and once more when the token has expired (§8.4). The service stores the token before it saves the expiry. If the save fails, the CLI says the token is stored and asks the user to run the command again. Some organizations must approve fine-grained tokens.
 
 `t3modal accounts github [--git-identity github|laptop]` is interactive only, and it exits 1 when stdin isn't a terminal. It asks for a pasted token with echo off. An empty answer asks "Read this laptop's GitHub login with gh auth token? [y/N]", and only `y` or `yes` runs `gh auth token`, with its output on a pipe. `gh` runs without `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN`, because `gh` would print one of those instead of the laptop's own login. Both tokens must start with `github_pat_`, `ghp_`, `gho_`, `ghu_` or `ghs_`, have at least 36 characters and hold only printable ASCII with no spaces. The CLI and the local API's `PUT /accounts/github` both check this. A token GitHub refuses with 401 stores nothing. The GitHub API base URL is fixed to `https://api.github.com`. No environment variable or flag changes it, so a token can't be sent to another host. The service doesn't follow a redirect from GitHub, because the redirect would carry the token to its target. With `--git-identity laptop`, the CLI reads `git config --global user.name` and `user.email` before it asks for the token. If either is missing, it stores nothing. The controller checks the name and the email.
 

@@ -4,10 +4,8 @@
  */
 import { ValidationError, type Cloud } from "../cloud/index.ts";
 import { GitHubClient } from "../github/index.ts";
+import type { Notices } from "../notices/index.ts";
 import type { StateStore } from "../state/index.ts";
-
-/** Shows the user a notice. #35 sends these to macOS. */
-export type Notifier = (title: string, body: string) => void;
 
 /** With the laptop identity, name and email are the laptop's git config --global values. */
 export type GitHubAccountRequest =
@@ -65,7 +63,6 @@ export function gitNameIsValid(name: string): boolean {
 }
 
 const DAY_MS = 24 * 3600_000;
-const WARN_BEFORE_MS = 7 * DAY_MS;
 
 /** The timer calls the daily expiry check uses. Tests pass their own. */
 export type ExpiryTimers = {
@@ -78,8 +75,8 @@ export type AccountsOptions = {
   log?: (line: string) => void;
   github?: GitHubClient;
   stateStore: StateStore;
-  clock?: () => number;
-  notify?: Notifier;
+  /** Decides whether the GitHub token's expiry notifies. Without it the expiry check does nothing. */
+  notices?: Pick<Notices, "observeGithubExpiry">;
 };
 
 export class Accounts {
@@ -87,16 +84,14 @@ export class Accounts {
   private readonly log: (line: string) => void;
   private readonly github: GitHubClient;
   private readonly stateStore: StateStore;
-  private readonly clock: () => number;
-  private readonly notify: Notifier;
+  private readonly notices: Pick<Notices, "observeGithubExpiry"> | null;
 
   constructor(opts: AccountsOptions) {
     this.cloud = opts.cloud;
     this.log = opts.log ?? (() => {});
     this.github = opts.github ?? new GitHubClient();
     this.stateStore = opts.stateStore;
-    this.clock = opts.clock ?? (() => Date.now());
-    this.notify = opts.notify ?? ((title, body) => this.log(`notice: ${title}: ${body}`));
+    this.notices = opts.notices ?? null;
   }
 
   /** Stores the token from `claude setup-token` for all machines (§11.2). */
@@ -147,7 +142,8 @@ export class Accounts {
 
   /**
    * Notifies when the stored GitHub token expires within 7 days or has expired (§8.4, §12.2). It
-   * reads the expiry that setGithub saved, so the laptop never keeps the token itself.
+   * reads the expiry that setGithub saved, so the laptop never keeps the token itself. The notices
+   * record which of them it has shown, so each shows once.
    */
   checkGithubExpiry(): void {
     let expiresAt: number | undefined;
@@ -157,25 +153,7 @@ export class Accounts {
       this.log(`GitHub token expiry check failed: ${err instanceof Error ? err.message : String(err)}`);
       return;
     }
-    if (expiresAt === undefined) {
-      return;
-    }
-    const left = expiresAt - this.clock();
-    if (left > WARN_BEFORE_MS) {
-      return;
-    }
-    const day = new Date(expiresAt).toISOString().slice(0, 10);
-    if (left <= 0) {
-      this.notify(
-        "GitHub token expired",
-        `The GitHub token that machines use expired on ${day}. Make a new one and run t3modal accounts github.`,
-      );
-    } else {
-      this.notify(
-        "GitHub token expires soon",
-        `The GitHub token that machines use expires on ${day}. Make a new one and run t3modal accounts github.`,
-      );
-    }
+    this.notices?.observeGithubExpiry(expiresAt);
   }
 
   /** Runs the expiry check now and then every 24 hours. Returns a function that stops it. */

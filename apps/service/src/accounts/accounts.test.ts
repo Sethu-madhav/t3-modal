@@ -11,6 +11,7 @@ import { MachineRuntime } from "../machines/index.ts";
 import { createTerminalPrompt, runCli, type CliIo, type CliPrompt, type PromptInput } from "../cli/index.ts";
 import { ensureApiToken, StateStore } from "../state/index.ts";
 import { GitHubClient, GitHubError } from "../github/index.ts";
+import { Notices } from "../notices/index.ts";
 import { Accounts, gitNameIsValid } from "./index.ts";
 
 const CLAUDE_TOKEN = "sk-ant-oat01-accounts-test-token-0123456789";
@@ -109,8 +110,6 @@ describe("t3modal accounts against a live loopback local API", () => {
       log,
       github: new GitHubClient({ apiBaseUrl: `http://127.0.0.1:${github.port}` }),
       stateStore: new StateStore(join(dir, "state")),
-      clock: () => now,
-      notify: (title, body) => notices.push({ title, body }),
     });
     server = startLocalApi({ runtime, accounts, apiToken: ensureApiToken(join(dir, "state")), port: 0 });
   });
@@ -851,8 +850,11 @@ describe("t3modal accounts against a live loopback local API", () => {
     return new Accounts({
       cloud: { putCredential: async () => {} },
       stateStore: new StateStore(join(dir, "state")),
-      clock: () => now,
-      notify: (title, body) => notices.push({ title, body }),
+      notices: new Notices({
+        path: join(dir, "state", "notices.json"),
+        clock: () => now,
+        notify: (title, body) => notices.push({ title, body }),
+      }),
       log: (line) => logLines.push(line),
     });
   }
@@ -862,37 +864,6 @@ describe("t3modal accounts against a live loopback local API", () => {
     const { githubTokenExpiresAt: _old, ...state } = store.load();
     store.save(expiresAt === undefined ? state : { ...state, githubTokenExpiresAt: expiresAt });
   }
-
-  test("the expiry check notifies at 7 days left and not at 7 days and 1 ms", async () => {
-    const accounts = expiryAccounts();
-    saveExpiry(now + 7 * DAY_MS + 1);
-    accounts.checkGithubExpiry();
-    expect(notices).toEqual([]);
-
-    saveExpiry(now + 7 * DAY_MS);
-    accounts.checkGithubExpiry();
-    expect(notices).toHaveLength(1);
-    expect(notices[0]!.title).toBe("GitHub token expires soon");
-    expect(notices[0]!.body).toContain("expires on 2027-01-08");
-    expect(notices[0]!.body).toContain("t3modal accounts github");
-  });
-
-  test("the expiry check says expired once the expiry has passed, and nothing without an expiry", async () => {
-    const accounts = expiryAccounts();
-    saveExpiry(now);
-    accounts.checkGithubExpiry();
-    expect(notices).toHaveLength(1);
-    expect(notices[0]!.title).toBe("GitHub token expired");
-    expect(notices[0]!.body).toContain("expired on 2027-01-01");
-
-    saveExpiry(now + 1);
-    accounts.checkGithubExpiry();
-    expect(notices[1]!.title).toBe("GitHub token expires soon");
-
-    saveExpiry(undefined);
-    accounts.checkGithubExpiry();
-    expect(notices).toHaveLength(2);
-  });
 
   test("the expiry check runs at start and every 24 hours until stopped", async () => {
     const accounts = expiryAccounts();
@@ -912,6 +883,9 @@ describe("t3modal accounts against a live loopback local API", () => {
     expect(notices).toHaveLength(1);
     expect(intervals).toHaveLength(1);
     expect(intervals[0]!.ms).toBe(DAY_MS);
+    intervals[0]!.fn();
+    expect(notices).toHaveLength(1);
+    saveExpiry(now + 2 * DAY_MS);
     intervals[0]!.fn();
     expect(notices).toHaveLength(2);
     stop();

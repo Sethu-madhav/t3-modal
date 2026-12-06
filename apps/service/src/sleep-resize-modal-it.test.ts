@@ -319,7 +319,7 @@ describe("real-Modal sleep and resize CLI integration", () => {
           T3MODAL_T3_VERSION: T3_VERSION,
         };
 
-        runningService = await startService({ env, log: (l) => logIt(`service: ${l}`) });
+        runningService = await startService({ env, log: (l) => logIt(`service: ${l}`), notify: () => {} });
         const cliEnv: Record<string, string> = { T3MODAL_STATE_DIR: stateDir };
         const daemonClient = new HttpDaemonClient();
 

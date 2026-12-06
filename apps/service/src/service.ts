@@ -5,7 +5,7 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { Accounts } from "./accounts/index.ts";
+import { Accounts, type ExpiryTimers } from "./accounts/index.ts";
 import { startLocalApi, type LocalApiServer } from "./api/index.ts";
 import { ControllerCloud, type Cloud } from "./cloud/index.ts";
 import { HttpDaemonClient, type DaemonClient, type ProjectsDaemon } from "./daemon/index.ts";
@@ -13,6 +13,7 @@ import { Projects } from "./projects/index.ts";
 import type { GitHubClient } from "./github/index.ts";
 import { BunKeychain, DEFAULT_KEYCHAIN_SERVICE, secretKeys, type SecretStore } from "./keychain/index.ts";
 import { MachineRuntime } from "./machines/index.ts";
+import { Notices, serviceNotifier, type Notifier } from "./notices/index.ts";
 import {
   DEFAULT_API_PORT,
   ensureApiToken,
@@ -38,6 +39,17 @@ export type StartServiceOptions = {
   /** For tests only, to answer GitHub's GET /user locally. The service never reads it from env. */
   github?: GitHubClient;
   log?: (line: string) => void;
+  /** Shows each notice. Defaults to macOS notifications plus the log. Tests pass a fake. */
+  notify?: Notifier;
+  /** The timers for the daily GitHub expiry check and the 15-minute budget check. Tests pass their own. */
+  timers?: ExpiryTimers;
+};
+
+const BUDGET_CHECK_MS = 15 * 60_000;
+
+const defaultTimers: ExpiryTimers = {
+  setInterval: (fn, ms) => setInterval(fn, ms),
+  clearInterval: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
 };
 
 export function resolveStateDir(env: Record<string, string | undefined> = process.env): string {
@@ -90,6 +102,13 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
     cloud = new ControllerCloud({ baseUrl: config.controllerUrl, adminToken });
   }
 
+  const notices = new Notices({
+    path: join(stateDir, "notices.json"),
+    notify: opts.notify ?? serviceNotifier({ env, log }),
+    log,
+  });
+  const timers = opts.timers ?? defaultTimers;
+
   const httpDaemon = new HttpDaemonClient();
   const daemon = opts.daemon ?? httpDaemon;
   const runtime = new MachineRuntime({
@@ -99,9 +118,10 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
     stateStore,
     defaultT3Version: config.t3Version,
     log,
+    onControllerPoll: (machines) => notices.observeMachines(machines),
   });
 
-  const accounts = new Accounts({ cloud, log, stateStore, ...(opts.github ? { github: opts.github } : {}) });
+  const accounts = new Accounts({ cloud, log, stateStore, notices, ...(opts.github ? { github: opts.github } : {}) });
   const projects = new Projects({ runtime, daemon: opts.projectsDaemon ?? httpDaemon, log });
   const server: LocalApiServer = startLocalApi({ runtime, accounts, projects, apiToken, port: config.apiPort, log });
   const portFile = join(stateDir, "api-port");
@@ -114,9 +134,23 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
     log(`initial controller sync failed: ${err instanceof Error ? err.message : String(err)}`);
   }
   runtime.startPolling();
-  const stopExpiryChecks = accounts.startExpiryChecks();
-
+  const stopExpiryChecks = accounts.startExpiryChecks(timers);
   let stopped = false;
+  const budgetCloud = cloud;
+  const checkBudget = () => {
+    budgetCloud
+      .budget()
+      .then((report) => {
+        if (!stopped) {
+          notices.observeBudget(report);
+        }
+      })
+      // A fixed line, since the controller's error text could hold a URL or a token.
+      .catch(() => log("budget check failed, so budget notices wait for the next check"));
+  };
+  checkBudget();
+  const budgetTimer = timers.setInterval(checkBudget, BUDGET_CHECK_MS);
+
   return {
     port: server.port,
     stateDir,
@@ -128,6 +162,7 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
       stopped = true;
       runtime.stopPolling();
       stopExpiryChecks();
+      timers.clearInterval(budgetTimer);
       server.stop();
       try {
         rmSync(portFile, { force: true });

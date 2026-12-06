@@ -165,6 +165,7 @@ describe("real-Modal accounts setup", () => {
 
         await keychain.set(secretKeys.adminToken(), adminToken);
         service = await startService({
+          notify: () => {}, // An IT run must never show a macOS notification
           env: {
             T3MODAL_STATE_DIR: stateDir,
             T3MODAL_CONTROLLER_URL: deployed.url,

@@ -159,7 +159,7 @@ describe("real-Modal laptop service and CLI integration", () => {
           T3MODAL_T3_VERSION: T3_VERSION,
         };
 
-        runningService = await startService({ env, log: (l) => logIt(`service: ${l}`) });
+        runningService = await startService({ env, log: (l) => logIt(`service: ${l}`), notify: () => {} });
         const cliEnv: Record<string, string> = { T3MODAL_STATE_DIR: stateDir };
 
         // 1. Create with --force: provisions and takes first checkpoint.

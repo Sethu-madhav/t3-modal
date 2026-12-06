@@ -164,6 +164,8 @@ export type MachineRuntimeOptions = {
   sleepWaitTimeoutMs?: number;
   wakeAfterGraceMs?: number;
   log?: (line: string) => void;
+  /** Gets the machines from each controller poll, for notifications (§8.4). */
+  onControllerPoll?: (machines: readonly ControllerMachine[]) => void;
 };
 
 export function validateMachineName(name: string): void {
@@ -206,6 +208,7 @@ export class MachineRuntime {
   private readonly sleepWaitTimeoutMs: number;
   private readonly wakeAfterGraceMs: number;
   private readonly log: (line: string) => void;
+  private readonly onControllerPoll: (machines: readonly ControllerMachine[]) => void;
 
   /** Connect endpoints stay strictly in memory only (§8.5, ADR 0003). */
   private readonly endpoints = new Map<string, MachineEndpoints>();
@@ -245,6 +248,7 @@ export class MachineRuntime {
     this.sleepWaitPollMs = opts.sleepWaitPollMs ?? DEFAULT_SLEEP_WAIT_POLL_MS;
     this.sleepWaitTimeoutMs = opts.sleepWaitTimeoutMs ?? DEFAULT_SLEEP_WAIT_TIMEOUT_MS;
     this.wakeAfterGraceMs = opts.wakeAfterGraceMs ?? DEFAULT_WAKE_AFTER_GRACE_MS;
+    this.onControllerPoll = opts.onControllerPoll ?? (() => {});
     this.log = opts.log ?? (() => {});
   }
 
@@ -669,6 +673,12 @@ export class MachineRuntime {
         this.controllerStates.delete(missingId);
         this.endpoints.delete(missingId);
         this.daemonStatuses.delete(missingId);
+      }
+      try {
+        this.onControllerPoll(result.machines);
+      } catch {
+        // A notices bug must never break polling. The error could quote a notice, so it isn't logged.
+        this.log("checking the machines for notices failed");
       }
       return this.list();
     })();
