@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -901,6 +901,20 @@ describe("t3modal mcp", () => {
     expect(code).toBe(0);
     expect(cap.stderr()).toBe("");
     expect(JSON.parse(cap.stdout())).toEqual({ Authorization: `Bearer ${token}` });
+  });
+
+  test("mcp headers prints nothing when the token file can be read by the group or others", async () => {
+    ensureApiToken(dir);
+    const tokenPath = join(dir, "api-token");
+    for (const mode of [0o640, 0o604, 0o620]) {
+      chmodSync(tokenPath, mode);
+      const cap = captureIo();
+      expect(await runCli(["mcp", "headers"], { env: { T3MODAL_STATE_DIR: dir }, io: cap.io })).toBe(1);
+      expect(cap.stdout()).toBe("");
+      expect(cap.stderr()).toBe(
+        `The API token file at ${tokenPath} can be read or written by others. Run "chmod 600 ${tokenPath}" first.\n`,
+      );
+    }
   });
 
   test("mcp headers fails with a plain message when there is no token file", async () => {

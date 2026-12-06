@@ -301,17 +301,21 @@ describe("real-Modal MCP tools", () => {
         if (created && mcp !== null) {
           await mcp.call("delete_machine", { machine: machineName, discard: true }).catch(() => null);
         }
-        runningService?.stop();
-        await keychain.delete(secretKeys.adminToken()).catch(() => {});
-        const leftId = new StateStore(stateDir).load().machines[0]?.id;
-        if (leftId !== undefined) {
-          await keychain.delete(secretKeys.machineSecret(leftId)).catch(() => {});
-          await keychain.delete(secretKeys.upstreamToken(leftId)).catch(() => {});
+        try {
+          runningService?.stop();
+          await keychain.delete(secretKeys.adminToken()).catch(() => {});
+          const leftId = new StateStore(stateDir).load().machines[0]?.id;
+          if (leftId !== undefined) {
+            await keychain.delete(secretKeys.machineSecret(leftId)).catch(() => {});
+            await keychain.delete(secretKeys.upstreamToken(leftId)).catch(() => {});
+          }
+          rmSync(dir, { recursive: true, force: true });
+        } finally {
+          // The sweep runs even when the cleanup above throws, so no sandbox outlives the run.
+          const swept = await python<{ before: number; after: number }>(SWEEP);
+          logIt(`teardown sweep: before=${swept.before} after=${swept.after}`);
+          expect(swept.after).toBe(0);
         }
-        rmSync(dir, { recursive: true, force: true });
-        const swept = await python<{ before: number; after: number }>(SWEEP);
-        logIt(`teardown sweep: before=${swept.before} after=${swept.after}`);
-        expect(swept.after).toBe(0);
       }
     },
     1_500_000,

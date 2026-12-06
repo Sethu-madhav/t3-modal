@@ -47,6 +47,21 @@ type Outcome = { ok: boolean; text: string };
 /** How the last call that outlasted its wait ended, kept for the machine it was about. */
 type BackgroundResult = { tool: string; endedAt: string; ok: boolean; message: string };
 
+/** A kept result, and the machine as the agent named it in that call. */
+type KeptResult = { label: string; result: BackgroundResult };
+
+/** The most machines whose last background result is kept. The oldest goes first. */
+const MAX_KEPT_RESULTS = 100;
+
+/**
+ * The machine a call is about. key is its id when the local API knows it, and the name a create
+ * gives otherwise. name is its name when known. label is what the agent called it.
+ */
+type MachineRef = { key: string; name: string; label: string };
+
+/** Ends when a request's wait runs out. One request, a batch included, shares one. */
+type Deadline = { reached: Promise<null>; clear: () => void };
+
 type JsonRpcId = string | number | null;
 type JsonRpcError = { code: number; message: string };
 type RpcAnswer = { result: Record<string, unknown> } | { error: JsonRpcError };
@@ -58,10 +73,10 @@ export class McpServer {
   private readonly waitMs: number;
   private readonly log: (line: string) => void;
   private readonly clock: () => number;
-  /** "tool machine" for each call still running. */
+  /** "tool key" for each call still running. */
   private readonly running = new Set<string>();
-  /** The last background result per machine, until a tool call on that machine reports it. */
-  private readonly background = new Map<string, BackgroundResult>();
+  /** The last background result per machine key, until a tool call on that machine reports it. */
+  private readonly background = new Map<string, KeptResult>();
 
   constructor(opts: McpServerOptions) {
     this.callApi = opts.callApi;
@@ -114,17 +129,23 @@ export class McpServer {
       if (message.length === 0) {
         return rpcError(null, INVALID_REQUEST, 400);
       }
-      const answers: Record<string, unknown>[] = [];
-      for (const item of message) {
-        const answer = await this.answerMessage(item);
-        if (answer !== null) {
-          answers.push(answer);
-        }
+      const deadline = this.deadline();
+      try {
+        const all = await Promise.all(message.map((item) => this.answerMessage(item, deadline)));
+        const answers = all.filter((answer) => answer !== null);
+        return answers.length === 0 ? new Response(null, { status: 202 }) : json(200, answers);
+      } finally {
+        deadline.clear();
       }
-      return answers.length === 0 ? new Response(null, { status: 202 }) : json(200, answers);
     }
 
-    const answer = await this.answerMessage(message);
+    const deadline = this.deadline();
+    let answer: Record<string, unknown> | null;
+    try {
+      answer = await this.answerMessage(message, deadline);
+    } finally {
+      deadline.clear();
+    }
     if (answer === null) {
       return new Response(null, { status: 202 });
     }
@@ -132,8 +153,16 @@ export class McpServer {
     return json(invalid ? 400 : 200, answer);
   }
 
+  private deadline(): Deadline {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const reached = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), this.waitMs);
+    });
+    return { reached, clear: () => clearTimeout(timer) };
+  }
+
   /** The JSON-RPC answer to one message, or null for a notification or a client's reply. */
-  private async answerMessage(message: unknown): Promise<Record<string, unknown> | null> {
+  private async answerMessage(message: unknown, deadline: Deadline): Promise<Record<string, unknown> | null> {
     if (!isObject(message) || message.jsonrpc !== "2.0") {
       return { jsonrpc: "2.0", id: null, error: INVALID_REQUEST };
     }
@@ -151,14 +180,14 @@ export class McpServer {
     if (typeof message.method !== "string") {
       return { jsonrpc: "2.0", id, error: INVALID_REQUEST };
     }
-    const answer = await this.dispatch(message.method, message.params);
+    const answer = await this.dispatch(message.method, message.params, deadline);
     if ("error" in answer) {
       return { jsonrpc: "2.0", id, error: answer.error };
     }
     return { jsonrpc: "2.0", id, result: answer.result };
   }
 
-  private async dispatch(method: string, params: unknown): Promise<RpcAnswer> {
+  private async dispatch(method: string, params: unknown, deadline: Deadline): Promise<RpcAnswer> {
     if (method === "initialize") {
       return { result: initialize(params) };
     }
@@ -169,12 +198,12 @@ export class McpServer {
       return { result: { tools: toolList() } };
     }
     if (method === "tools/call") {
-      return this.callTool(params);
+      return this.callTool(params, deadline);
     }
     return { error: { code: -32601, message: "unknown method" } };
   }
 
-  private async callTool(params: unknown): Promise<RpcAnswer> {
+  private async callTool(params: unknown, deadline: Deadline): Promise<RpcAnswer> {
     const name = isObject(params) ? params.name : undefined;
     const tool = TOOLS.find((t) => t.name === name);
     if (tool === undefined) {
@@ -190,30 +219,50 @@ export class McpServer {
     if (problem !== null) {
       return { result: toolResult(problem, true) };
     }
-    const machine = machineOf(tool.name, args);
-    const runKey = `${tool.name} ${machine}`;
+    const machine = await this.machineRef(tool.name, args);
+    const runKey = `${tool.name} ${machine.key}`;
     if (ONE_AT_A_TIME.has(tool.name) && this.running.has(runKey)) {
       return { result: toolResult(stillRunningText(tool.name, args), false) };
     }
     const earlier = this.takeBackgroundNotice(machine);
 
     this.running.add(runKey);
-    const outcome = this.run(tool.name, args).finally(() => this.running.delete(runKey));
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const waited = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), this.waitMs);
-    });
-    const first = await Promise.race([outcome, waited]);
-    clearTimeout(timer);
+    const outcome = this.run(tool.name, args, machine).finally(() => this.running.delete(runKey));
+    const first = await Promise.race([outcome, deadline.reached]);
     if (first !== null) {
       return { result: toolResult(earlier + first.text, !first.ok) };
     }
-    void outcome.then((ended) => this.recordBackground(tool.name, machine, ended));
+    void outcome.then(
+      (ended) => this.recordBackground(tool.name, machine, ended),
+      (err: unknown) => {
+        // The type only, since a message could repeat what the request carried.
+        const type = err instanceof Error ? err.name : typeof err;
+        this.keep(tool.name, machine, { ok: false, text: "internal error" }, `with an internal error (${type})`);
+      },
+    );
     return { result: toolResult(earlier + stillRunningText(tool.name, args), false) };
   }
 
+  /** The machine a call is about. A name and an id of one machine give the same key. */
+  private async machineRef(tool: string, args: Record<string, unknown>): Promise<MachineRef> {
+    if (tool === "list_machines") {
+      return { key: "", name: "", label: "" };
+    }
+    if (tool === "create_machine") {
+      const name = String(args.name);
+      return { key: name, name, label: name };
+    }
+    const label = String(args.machine);
+    // The machine passed its pattern, so it needs no encoding.
+    const found = await this.callApi("GET", `/machines/${label}`);
+    if (found.status === 200 && typeof found.body.id === "string") {
+      return { key: found.body.id, name: String(found.body.name), label };
+    }
+    return { key: label, name: label, label };
+  }
+
   /** Calls the local API for a tool and words its answer. */
-  private async run(tool: string, args: Record<string, unknown>): Promise<Outcome> {
+  private async run(tool: string, args: Record<string, unknown>, machine: MachineRef): Promise<Outcome> {
     const request = apiRequest(tool, args);
     const answer = await this.callApi(request.method, request.path, request.body);
     // The local API answers 2xx on success and 4xx or 5xx otherwise.
@@ -226,42 +275,67 @@ export class McpServer {
       const machines = answer.body.machines as Record<string, unknown>[];
       return { ok, text: JSON.stringify({ machines: this.withBackground(machines) }) };
     }
+    if (tool === "delete_machine") {
+      // A new machine may take the name, and must not hear about this one.
+      this.background.delete(machine.key);
+      this.background.delete(machine.name);
+    }
     return { ok, text: successText(tool, args, answer.body) };
   }
 
-  private recordBackground(tool: string, machine: string, ended: Outcome): void {
-    const message = ended.text.split("\n")[0]!;
-    const endedAt = new Date(this.clock()).toISOString();
-    this.background.set(machine, { tool, endedAt, ok: ended.ok, message });
-    this.log(`mcp: ${tool} on ${machine} ended in the background ${ended.ok ? "ok" : "with an error"}: ${message}`);
+  private recordBackground(tool: string, machine: MachineRef, ended: Outcome): void {
+    const message = firstLine(ended.text);
+    this.keep(tool, machine, ended, `${ended.ok ? "ok" : "with an error"}: ${message}`);
   }
 
-  /** The sentence that reports a machine's last background result, which it then forgets. */
-  private takeBackgroundNotice(machine: string): string {
-    const result = this.background.get(machine);
-    if (result === undefined) {
+  /** Keeps a background result under the machine's key, and logs how it ended. */
+  private keep(tool: string, machine: MachineRef, ended: Outcome, how: string): void {
+    const message = firstLine(ended.text);
+    const endedAt = new Date(this.clock()).toISOString();
+    // Set again at the end of the map's order, so the oldest entry is always first.
+    this.background.delete(machine.key);
+    this.background.set(machine.key, { label: machine.label, result: { tool, endedAt, ok: ended.ok, message } });
+    for (const oldest of this.background.keys()) {
+      if (this.background.size <= MAX_KEPT_RESULTS) {
+        break;
+      }
+      this.background.delete(oldest);
+    }
+    this.log(`mcp: ${tool} on ${machine.label} ended in the background ${how}`);
+  }
+
+  /**
+   * The sentence that reports a machine's last background result, which it then forgets. A create
+   * keeps its result under the name, so that is the second place to look.
+   */
+  private takeBackgroundNotice(machine: MachineRef): string {
+    const key = this.background.has(machine.key) ? machine.key : machine.name;
+    const kept = this.background.get(key);
+    if (kept === undefined) {
       return "";
     }
-    this.background.delete(machine);
+    this.background.delete(key);
+    const { result } = kept;
     const how = result.ok ? "succeeded" : "failed";
-    return `Earlier, ${result.tool} on ${machine} ran in the background and ${how} at ${result.endedAt}: ${result.message}\n\n`;
+    return `Earlier, ${result.tool} on ${kept.label} ran in the background and ${how} at ${result.endedAt}: ${result.message}\n\n`;
   }
 
-  /** The machines with each one's last background result, found by name or id. */
+  /**
+   * The machines with each one's last background result, found by id, or by name for a create.
+   * A result for a machine the list doesn't hold is dropped.
+   */
   private withBackground(machines: Record<string, unknown>[]): Record<string, unknown>[] {
+    const known = new Set(machines.flatMap((view) => [String(view.id), String(view.name)]));
+    for (const key of [...this.background.keys()]) {
+      if (!known.has(key)) {
+        this.background.delete(key);
+      }
+    }
     return machines.map((view) => {
-      const result = this.background.get(String(view.name)) ?? this.background.get(String(view.id));
-      return result === undefined ? view : { ...view, lastBackgroundCall: result };
+      const kept = this.background.get(String(view.id)) ?? this.background.get(String(view.name));
+      return kept === undefined ? view : { ...view, lastBackgroundCall: kept.result };
     });
   }
-}
-
-/** The machine a tool call is about, or "" for list_machines. */
-function machineOf(tool: string, args: Record<string, unknown>): string {
-  if (tool === "create_machine") {
-    return String(args.name);
-  }
-  return String(args.machine ?? "");
 }
 
 /** What a call that outlasted its wait says, and how the agent learns how it ended. */
@@ -435,10 +509,15 @@ function addProjectErrorText(args: Record<string, unknown>, body: Record<string,
   if (body.error === "clone_timeout") {
     return `The clone of ${args.repo} may still be running after 15 minutes. ${again}, which picks up the existing project.`;
   }
+  const message = typeof body.message === "string" ? body.message : `add_project failed: ${body.error}`;
   if (body.cloneStarted === true) {
-    return `${body.message}. ${again} to try again.`;
+    return withSentence(message, `${again} to try again.`);
   }
-  return String(body.message);
+  return message;
+}
+
+function firstLine(text: string): string {
+  return text.split("\n")[0]!;
 }
 
 function toolResult(text: string, isError: boolean): Record<string, unknown> {

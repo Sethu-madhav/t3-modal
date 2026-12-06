@@ -2,7 +2,7 @@
  * CLI frontend for the unified `t3modal` binary (implementation.md §8.2).
  * Talks to the local service on 127.0.0.1 with the bearer token from ~/.t3modal/api-token.
  */
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import type { BudgetReport, UsageReport } from "@t3modal/shared";
 import { join } from "node:path";
@@ -305,6 +305,12 @@ function handleMcpCommand(args: readonly string[], env: Record<string, string | 
   const stateDir = resolveStateDir(env);
   const sub = args[0];
   if (sub === "headers" && args.length === 1) {
+    const tokenPath = join(stateDir, "api-token");
+    // The header carries the token, so a file others could read or write gives nothing.
+    if (existsSync(tokenPath) && (statSync(tokenPath).mode & 0o077) !== 0) {
+      io.stderr(`The API token file at ${tokenPath} can be read or written by others. Run "chmod 600 ${tokenPath}" first.\n`);
+      return 1;
+    }
     let token: string;
     try {
       token = readApiToken(stateDir);

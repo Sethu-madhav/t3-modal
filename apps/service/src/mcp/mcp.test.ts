@@ -843,6 +843,81 @@ describe("MCP server", () => {
     release();
     await until(() => deps.runtime.list().some((m) => m.name === "dev" && m.power === "running"));
   });
+
+  test("a call by name and a call by id are the same machine for the running guard and the background notice", async () => {
+    await deps.runtime.create({ name: "dev", size: "small" });
+    await deps.runtime.sleep("dev");
+    const id = deps.runtime.get("dev").id;
+    start(50);
+    const release = deps.hold();
+    expect((await call("wake_machine", { machine: "dev" })).text).toBe(
+      "Still waking dev. Call list_machines to see when it is awake and how the wake ended.",
+    );
+    const started = Date.now();
+    expect((await call("wake_machine", { machine: id })).text).toBe(
+      `Still waking ${id}. Call list_machines to see when it is awake and how the wake ended.`,
+    );
+    expect(Date.now() - started).toBeLessThan(40);
+    release();
+    await until(() => logs.length === 1);
+    expect(logs[0]).toStartWith("mcp: wake_machine on dev ended in the background ok: Woke dev.");
+
+    const slept = await call("sleep_machine", { machine: id });
+    expect(slept.text).toStartWith(
+      "Earlier, wake_machine on dev ran in the background and succeeded at 2026-12-06T12:00:00.000Z: Woke dev.",
+    );
+  });
+
+  test("a failed background create is dropped by list_machines and by a delete, so a new machine of that name starts clean", async () => {
+    start(50);
+    deps.setBudgetBlock(true);
+    let release = deps.hold();
+    await call("create_machine", { name: "dev" });
+    release();
+    await until(() => logs.length === 1);
+    expect(logs[0]).toStartWith("mcp: create_machine on dev ended in the background with an error:");
+
+    // No machine is named dev, so list_machines drops the entry.
+    expect(JSON.parse((await call("list_machines")).text)).toEqual({ machines: [] });
+    deps.setBudgetBlock(false);
+    await deps.runtime.create({ name: "dev", size: "small" });
+    expect(JSON.parse((await call("list_machines")).text).machines[0].lastBackgroundCall).toBeUndefined();
+
+    // A call by id finds a failed create kept under the name, and the delete drops what is left.
+    deps.setBudgetBlock(true);
+    release = deps.hold();
+    await call("create_machine", { name: "two" });
+    release();
+    await until(() => logs.length === 2);
+    deps.setBudgetBlock(false);
+    await deps.runtime.create({ name: "two", size: "small" });
+    const twoId = deps.runtime.get("two").id;
+    const deleted = (await call("delete_machine", { machine: twoId })).text;
+    expect(deleted).toStartWith("Earlier, create_machine on two ran in the background and failed at 2026-12-06T12:00:00.000Z: The $20.00");
+    expect(deleted).toEndWith(`\n\nDeleted ${twoId}.`);
+    await deps.runtime.create({ name: "two", size: "small" });
+    const listed = JSON.parse((await call("list_machines")).text).machines as Array<Record<string, any>>;
+    expect(listed.find((m) => m.name === "two")!.lastBackgroundCall).toBeUndefined();
+  });
+
+  test("a batch starts its calls together and answers them all within one wait", async () => {
+    start(300);
+    const release = deps.hold();
+    const started = Date.now();
+    const res = await post([
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_machine", arguments: { name: "one" } } },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "create_machine", arguments: { name: "two" } } },
+    ]);
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(250);
+    expect(elapsed).toBeLessThan(550);
+    expect(res.body!.map((a: Record<string, any>) => [a.id, a.result.content[0].text])).toEqual([
+      [1, "Still creating one. Call list_machines to see when it is awake and how the create ended."],
+      [2, "Still creating two. Call list_machines to see when it is awake and how the create ended."],
+    ]);
+    release();
+    await until(() => logs.length === 2);
+  });
 });
 
 
@@ -882,6 +957,165 @@ describe("McpServer on its own", () => {
     };
     expect(await text("sleep_machine", { machine: "dev" })).toBe("machine dev is starting. Call sleep_machine again in a minute.");
     expect(await text("resize_machine", { machine: "dev", size: "large" })).toBe("machine dev is starting");
+  });
+
+  async function toolCall(mcp: McpServer, name: string, args: Record<string, unknown> = {}) {
+    const res = await mcp.handle(
+      new Request("http://127.0.0.1/mcp", {
+        method: "POST",
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      }),
+    );
+    const answer = (await res.json()) as { result: { content: { text: string }[]; isError: boolean } };
+    return { isError: answer.result.isError, text: answer.result.content[0]!.text };
+  }
+
+  async function settle(check: () => boolean): Promise<void> {
+    for (let i = 0; i < 200 && !check(); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(check()).toBe(true);
+  }
+
+  test("a background call that throws after the wait is kept as an internal error and logs only the error's type", async () => {
+    const logs: string[] = [];
+    const mcp = new McpServer({
+      waitMs: 20,
+      log: (line) => logs.push(line),
+      callApi: async (method, path) => {
+        if (method === "GET" && path === "/machines/dev") {
+          return { status: 200, body: { id: "m_1", name: "dev" } };
+        }
+        if (method === "GET") {
+          return { status: 200, body: { machines: [{ id: "m_1", name: "dev" }] } };
+        }
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        throw new TypeError(`boom while holding ${TOKEN}`);
+      },
+    });
+    expect((await toolCall(mcp, "wake_machine", { machine: "dev" })).text).toStartWith("Still waking dev.");
+    await settle(() => logs.length === 1);
+    expect(logs).toEqual(["mcp: wake_machine on dev ended in the background with an internal error (TypeError)"]);
+    const listed = JSON.parse((await toolCall(mcp, "list_machines")).text);
+    expect(listed.machines[0].lastBackgroundCall).toEqual({
+      tool: "wake_machine",
+      endedAt: expect.any(String),
+      ok: false,
+      message: "internal error",
+    });
+  });
+
+  test("the background results keep the 100 newest machines", async () => {
+    const names = Array.from({ length: 101 }, (_, i) => `m${i}`);
+    const mcp = new McpServer({
+      waitMs: 1,
+      callApi: async (method, path) => {
+        if (method === "GET" && path.startsWith("/machines/")) {
+          const name = path.slice("/machines/".length);
+          return { status: 200, body: { id: `m_${name}`, name } };
+        }
+        if (method === "GET") {
+          return { status: 200, body: { machines: names.map((name) => ({ id: `m_${name}`, name })) } };
+        }
+        await new Promise((resolve) => setTimeout(resolve, 4));
+        return { status: 200, body: { name: path.split("/")[2], power: "running", size: "small" } };
+      },
+    });
+    for (const name of names) {
+      await toolCall(mcp, "wake_machine", { machine: name });
+      await new Promise((resolve) => setTimeout(resolve, 8));
+    }
+    const listed = JSON.parse((await toolCall(mcp, "list_machines")).text).machines as Array<Record<string, any>>;
+    expect(listed[0].lastBackgroundCall).toBeUndefined();
+    expect(listed[1].lastBackgroundCall.tool).toBe("wake_machine");
+    expect(listed[100].lastBackgroundCall.tool).toBe("wake_machine");
+  });
+
+  test("a delete that ends after a create of that name failed drops the create's result", async () => {
+    let releaseCreate!: () => void;
+    let releaseDelete!: () => void;
+    const createHeld = new Promise<void>((resolve) => (releaseCreate = resolve));
+    const deleteHeld = new Promise<void>((resolve) => (releaseDelete = resolve));
+    let createAnswer: { status: number; body: Record<string, unknown> } = {
+      status: 409,
+      body: { error: "name_taken", message: "a machine named dev already exists" },
+    };
+    const mcp = new McpServer({
+      waitMs: 10,
+      callApi: async (method, path) => {
+        if (method === "GET") {
+          return { status: 200, body: { id: "m_1", name: "dev" } };
+        }
+        if (method === "POST" && path === "/machines") {
+          await createHeld;
+          return createAnswer;
+        }
+        await deleteHeld;
+        return { status: 200, body: {} };
+      },
+    });
+    expect((await toolCall(mcp, "create_machine", { name: "dev" })).text).toStartWith("Still creating dev.");
+    expect((await toolCall(mcp, "delete_machine", { machine: "dev" })).text).toStartWith("Still deleting dev.");
+    releaseCreate();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseDelete();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    createAnswer = { status: 201, body: { id: "m_2", name: "dev", power: "running", size: "small" } };
+    expect((await toolCall(mcp, "create_machine", { name: "dev" })).text).toStartWith("Created dev.");
+  });
+
+  test("a machine whose result is kept again moves to the newest end, so the cap drops another one", async () => {
+    let releaseResize!: () => void;
+    const resizeHeld = new Promise<void>((resolve) => (releaseResize = resolve));
+    const names = Array.from({ length: 101 }, (_, i) => `m${i}`);
+    const mcp = new McpServer({
+      waitMs: 1,
+      callApi: async (method, path) => {
+        if (method === "GET" && path.startsWith("/machines/")) {
+          const name = path.slice("/machines/".length);
+          return { status: 200, body: { id: `m_${name}`, name } };
+        }
+        if (method === "GET") {
+          return { status: 200, body: { machines: names.map((name) => ({ id: `m_${name}`, name })) } };
+        }
+        if (path.endsWith("/resize")) {
+          await resizeHeld;
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 4));
+        }
+        return { status: 200, body: { name: path.split("/")[2], power: "running", size: "small" } };
+      },
+    });
+    // m0's resize runs while its wake ends, so its result is kept twice with no call between.
+    await toolCall(mcp, "resize_machine", { machine: "m0", size: "large" });
+    for (const name of names.slice(0, 100)) {
+      await toolCall(mcp, "wake_machine", { machine: name });
+      await new Promise((resolve) => setTimeout(resolve, 8));
+    }
+    releaseResize();
+    await new Promise((resolve) => setTimeout(resolve, 8));
+    await toolCall(mcp, "wake_machine", { machine: "m100" });
+    await new Promise((resolve) => setTimeout(resolve, 8));
+    const listed = JSON.parse((await toolCall(mcp, "list_machines")).text).machines as Array<Record<string, any>>;
+    expect(listed[0].lastBackgroundCall.tool).toBe("resize_machine");
+    expect(listed[1].lastBackgroundCall).toBeUndefined();
+    expect(listed[100].lastBackgroundCall.tool).toBe("wake_machine");
+  });
+
+  test("add_project puts one period before its hint, and names the error when there is no message", async () => {
+    let answer: Record<string, unknown> = {};
+    const mcp = new McpServer({ callApi: async () => ({ status: 502, body: answer }) });
+    answer = { error: "clone_failed", message: "the clone failed.", cloneStarted: true };
+    expect((await toolCall(mcp, "add_project", { machine: "dev", repo: "octocat/app" })).text).toBe(
+      "the clone failed. Call add_project again with the same arguments to try again.",
+    );
+    answer = { error: "clone_failed", message: "the clone failed", cloneStarted: true };
+    expect((await toolCall(mcp, "add_project", { machine: "dev", repo: "octocat/app" })).text).toBe(
+      "the clone failed. Call add_project again with the same arguments to try again.",
+    );
+    answer = { error: "odd_failure" };
+    expect((await toolCall(mcp, "add_project", { machine: "dev", repo: "octocat/app" })).text).toBe("add_project failed: odd_failure");
   });
 });
 
