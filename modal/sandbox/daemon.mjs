@@ -1,7 +1,7 @@
 // apps/daemon/src/main.ts
-import { readFileSync as readFileSync7 } from "node:fs";
+import { readFileSync as readFileSync9 } from "node:fs";
 import { availableParallelism, homedir } from "node:os";
-import { join as join5 } from "node:path";
+import { join as join6 } from "node:path";
 
 // apps/daemon/src/heartbeat.ts
 import { randomBytes } from "node:crypto";
@@ -1605,6 +1605,7 @@ var DEFAULT_STOPPING_RECOVERY_MS = 5 * 60000;
 var DEFAULT_CHECKPOINT_HOLD_MS = 10 * 60000;
 var ROLLOVER_SOFT_MS = 23 * 60 * 60000;
 var ROLLOVER_FORCED_MS = (23 * 60 + 40) * 60000;
+var DEFAULT_RECORD_TIMEOUT_MS = 1e4;
 var DEFAULT_POST_RETRY_DELAYS_MS = [2000, 4000];
 function defaultSync() {
   return new Promise((resolve, reject) => {
@@ -1657,6 +1658,52 @@ function createSleeper(opts) {
   let inFlightIdleTick = Promise.resolve();
   let closed = false;
   const closeController = new AbortController;
+  const recordTimeoutMs = opts.recordTimeoutMs ?? DEFAULT_RECORD_TIMEOUT_MS;
+  let recording = null;
+  function startRecording() {
+    dropRecording(false);
+    if (!opts.terminals)
+      return;
+    const ac = new AbortController;
+    const r = {
+      ac,
+      done: opts.terminals.record(ac.signal).catch(() => {}),
+      timedOut: false,
+      timer: setTimeout(() => {
+        r.timedOut = true;
+        ac.abort();
+      }, recordTimeoutMs)
+    };
+    recording = r;
+  }
+  async function finishRecording() {
+    const r = recording;
+    if (!r)
+      return;
+    await Promise.race([r.done, new Promise((resolve) => r.ac.signal.addEventListener("abort", () => resolve(), { once: true }))]);
+    clearTimeout(r.timer);
+    if (r.timedOut) {
+      opts.log(`recording terminal commands took over ${recordTimeoutMs / 1000} s, so the sleep goes on without them`);
+      safeDiscard();
+    }
+  }
+  function dropRecording(discard) {
+    const r = recording;
+    recording = null;
+    if (r) {
+      clearTimeout(r.timer);
+      r.ac.abort();
+    }
+    if (discard && r)
+      safeDiscard();
+  }
+  function safeDiscard() {
+    try {
+      opts.terminals?.discard();
+    } catch (e) {
+      opts.log(`removing the terminal record failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
   function safeClearBackup() {
     try {
       clearBackup();
@@ -1760,6 +1807,7 @@ function createSleeper(opts) {
       wake?.();
       phase = "active";
       activeDrain = null;
+      dropRecording(true);
       opts.log(`cancelled draining: ${reason}`);
     } else if (phase === "quiescing") {
       if (!quiesceCancelled) {
@@ -1802,6 +1850,7 @@ function createSleeper(opts) {
     }
     if (myRun !== runId || closed)
       return;
+    dropRecording(true);
     if (resetIdle)
       opts.idle.resetIdle();
     cancelController = null;
@@ -1908,6 +1957,7 @@ function createSleeper(opts) {
       acked: false
     };
     opts.log(`draining for ${mode} sleep sequence ${sequence}${wakeAfter ? " with wakeAfter" : ""}`);
+    startRecording();
     runDrainAndSleep(myRun, cfg.drainTimeoutMs, ac);
   }
   async function runDrainAndSleep(myRun, drainTimeoutMs, ac) {
@@ -1944,6 +1994,11 @@ function createSleeper(opts) {
     phase = "quiescing";
     opts.log(`quiescing for ${mode} sleep sequence ${activeDrain.sequence} (acked=${activeDrain.acked})`);
     try {
+      await finishRecording();
+      if (quiesceCancelled || myRun !== runId || closed) {
+        await recoverToActive(myRun, false, mode);
+        return;
+      }
       if (mode === "memory") {
         try {
           await backupDb();
@@ -2166,6 +2221,8 @@ function createSleeper(opts) {
   function restored(newSandboxId) {
     sandboxId = newSandboxId;
     safeClearBackup();
+    dropRecording(false);
+    safeDiscard();
     if (phase === "stopping") {
       runId++;
       cancelController?.abort();
@@ -2182,6 +2239,7 @@ function createSleeper(opts) {
   }
   function close() {
     closed = true;
+    dropRecording(false);
     runId++;
     closeController.abort();
     cancelController?.abort();
@@ -2471,6 +2529,366 @@ function createT3Projects(opts) {
   };
 }
 
+// apps/daemon/src/t3terminals.ts
+var CALL_TIMEOUT_MS = 15000;
+var SESSION_TTL2 = "15m";
+var READ = "terminal:read";
+var OPERATE = "terminal:operate";
+function createT3Terminals(opts) {
+  const session = createT3Session({
+    t3Url: opts.t3Url,
+    t3Bin: opts.t3Bin,
+    home: opts.home,
+    label: "t3modal-terminals",
+    ttl: SESSION_TTL2,
+    leftoverFrom: "terminal call",
+    log: opts.log
+  });
+  const timeoutMs = opts.callTimeoutMs ?? CALL_TIMEOUT_MS;
+  function timed(p, what) {
+    let timer;
+    const timeout = new Promise((_, reject) => timer = setTimeout(() => reject(new Error(`T3 timed out ${what}`)), timeoutMs));
+    return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+  }
+  async function connect(token) {
+    const ws = await session.openSocket(token);
+    const terminals = new Map;
+    const key = (t) => `${t.threadId}\x00${t.terminalId}`;
+    let firstSnapshot = null;
+    let noSnapshot = null;
+    const listed = new Promise((resolve, reject) => {
+      firstSnapshot = resolve;
+      noSnapshot = reject;
+    });
+    listed.catch(() => {});
+    const pending = new Map;
+    let closedError = null;
+    let nextId = 1;
+    const fail = (error) => {
+      closedError ??= error;
+      noSnapshot?.(error);
+      for (const p of pending.values())
+        p.reject(error);
+      pending.clear();
+    };
+    const opened = new Promise((resolve, reject) => {
+      ws.onopen = () => resolve();
+      ws.onerror = () => {
+        reject(new Error("the connection to T3 failed"));
+        fail(new Error("the connection to T3 failed"));
+      };
+      ws.onclose = () => {
+        reject(new Error("the connection to T3 closed"));
+        fail(new Error("the connection to T3 closed"));
+      };
+    });
+    const send = (message) => ws.send(JSON.stringify(message));
+    ws.onmessage = (event) => {
+      let message;
+      try {
+        message = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+      if (message._tag === "Ping")
+        return send({ _tag: "Pong" });
+      if (message._tag === "Chunk" && message.requestId === "0") {
+        send({ _tag: "Ack", requestId: "0" });
+        for (const value of Array.isArray(message.values) ? message.values : [])
+          apply(value);
+        return;
+      }
+      if (message._tag === "Exit" && typeof message.requestId === "string") {
+        const p = pending.get(message.requestId);
+        if (!p)
+          return;
+        pending.delete(message.requestId);
+        if (message.exit?._tag === "Success")
+          p.resolve(message.exit.value);
+        else
+          p.reject(new Error(failureDetail(message.exit)));
+      }
+    };
+    function apply(value) {
+      const event = value ?? {};
+      if (event.type === "snapshot" && Array.isArray(event.terminals)) {
+        terminals.clear();
+        for (const t of event.terminals) {
+          const summary = toSummary(t);
+          if (summary)
+            terminals.set(key(summary), summary);
+        }
+        firstSnapshot?.();
+      } else if (event.type === "upsert") {
+        const summary = toSummary(event.terminal);
+        if (summary)
+          terminals.set(key(summary), summary);
+      } else if (event.type === "remove" && typeof event.threadId === "string" && typeof event.terminalId === "string") {
+        terminals.delete(key({ threadId: event.threadId, terminalId: event.terminalId }));
+      }
+    }
+    function call(tag, payload) {
+      if (closedError)
+        return Promise.reject(closedError);
+      const id = String(nextId++);
+      const answered = new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+      send({ _tag: "Request", id, tag, payload, headers: [] });
+      return timed(answered, `answering ${tag}`).finally(() => pending.delete(id));
+    }
+    try {
+      await timed(opened, "opening its WebSocket");
+      send({ _tag: "Request", id: "0", tag: "subscribeTerminalMetadata", payload: {}, headers: [] });
+    } catch (e) {
+      ws.close();
+      throw e;
+    }
+    return {
+      async list() {
+        await timed(listed, "listing its terminals");
+        return [...terminals.values()];
+      },
+      async open(req) {
+        await call("terminal.open", { threadId: req.threadId, terminalId: req.terminalId, cwd: req.cwd });
+      },
+      async write(req) {
+        await call("terminal.write", { threadId: req.threadId, terminalId: req.terminalId, data: req.data });
+      },
+      close() {
+        ws.onclose = ws.onerror = ws.onmessage = null;
+        ws.close();
+      }
+    };
+  }
+  async function withOps(scopes, fn) {
+    return session.withSession(scopes, async (token) => {
+      const ops = await connect(token);
+      try {
+        return await fn(ops);
+      } finally {
+        ops.close();
+      }
+    });
+  }
+  return {
+    list: () => withOps([READ], (ops) => ops.list()),
+    operate: (fn) => withOps([READ, OPERATE], fn),
+    revokeLeftovers: session.revokeLeftovers
+  };
+}
+function toSummary(value) {
+  const t = value ?? {};
+  if (typeof t.threadId !== "string" || typeof t.terminalId !== "string" || typeof t.cwd !== "string" || typeof t.status !== "string")
+    return null;
+  return {
+    threadId: t.threadId,
+    terminalId: t.terminalId,
+    cwd: t.cwd,
+    status: t.status,
+    pid: Number.isSafeInteger(t.pid) && t.pid > 0 ? t.pid : null,
+    hasRunningSubprocess: t.hasRunningSubprocess === true
+  };
+}
+
+// apps/daemon/src/terminals.ts
+import { mkdirSync as mkdirSync7, readFileSync as readFileSync8, renameSync as renameSync6, rmSync as rmSync7, writeFileSync as writeFileSync8 } from "node:fs";
+import { basename, dirname as dirname5 } from "node:path";
+import { setTimeout as delay2 } from "node:timers/promises";
+
+// apps/daemon/src/procfs.ts
+import { readFileSync as readFileSync7, readlinkSync } from "node:fs";
+import { join as join5 } from "node:path";
+var TICKS_PER_SECOND = 100;
+function readStat(procRoot, pid) {
+  let text;
+  try {
+    text = readFileSync7(join5(procRoot, String(pid), "stat"), "utf8");
+  } catch {
+    return null;
+  }
+  const close = text.lastIndexOf(")");
+  if (close < 0)
+    return null;
+  const rest = text.slice(close + 2).trim().split(" ");
+  const pgrp = Number(rest[2]);
+  const tpgid = Number(rest[5]);
+  const startTicks = Number(rest[19]);
+  if (!Number.isSafeInteger(pgrp) || !Number.isSafeInteger(tpgid) || !Number.isSafeInteger(startTicks))
+    return null;
+  return { pgrp, tpgid, startTicks };
+}
+function foregroundCommand(procRoot, shellPid) {
+  const shell = readStat(procRoot, shellPid);
+  if (shell === null || shell.tpgid <= 0 || shell.tpgid === shell.pgrp)
+    return null;
+  const pid = shell.tpgid;
+  const leader = readStat(procRoot, pid);
+  if (leader === null)
+    return null;
+  let argv;
+  let cwd;
+  let uptimeSecs;
+  try {
+    const cmdline = readFileSync7(join5(procRoot, String(pid), "cmdline"), "utf8");
+    argv = cmdline.endsWith("\x00") ? cmdline.slice(0, -1).split("\x00") : cmdline.split("\x00");
+    cwd = readlinkSync(join5(procRoot, String(pid), "cwd"));
+    uptimeSecs = Number(readFileSync7(join5(procRoot, "uptime"), "utf8").split(" ")[0]);
+  } catch {
+    return null;
+  }
+  if (isEmptyCmdline(argv) || !Number.isFinite(uptimeSecs))
+    return null;
+  const ageMs = Math.round((uptimeSecs - leader.startTicks / TICKS_PER_SECOND) * 1000);
+  return { pid, argv, cwd, ageMs };
+}
+function isEmptyCmdline(argv) {
+  return argv[0] === "";
+}
+
+// apps/daemon/src/terminals.ts
+var MIN_COMMAND_AGE_MS = 60000;
+var T3_WAIT_MS = 10 * 60000;
+var T3_RETRY_MS = 2000;
+var TERMINAL_WRITE_MAX_LENGTH = 65536;
+function createTerminalCommands(opts) {
+  function save(record) {
+    mkdirSync7(dirname5(opts.recordPath), { recursive: true });
+    const tmp = `${opts.recordPath}.${process.pid}.tmp`;
+    rmSync7(tmp, { force: true });
+    try {
+      writeFileSync8(tmp, JSON.stringify(record) + `
+`, { mode: 384 });
+      renameSync6(tmp, opts.recordPath);
+    } catch (e) {
+      rmSync7(tmp, { force: true });
+      throw e;
+    }
+  }
+  function enabled() {
+    try {
+      const cfg = JSON.parse(readFileSync8(opts.configPath, "utf8"));
+      if (typeof cfg === "object" && cfg !== null && typeof cfg.rerunCommands === "boolean") {
+        return cfg.rerunCommands;
+      }
+    } catch {}
+    return true;
+  }
+  function load() {
+    let doc;
+    try {
+      doc = JSON.parse(readFileSync8(opts.recordPath, "utf8"));
+    } catch {
+      return null;
+    }
+    if (typeof doc !== "object" || doc === null || Array.isArray(doc))
+      return null;
+    const { bootId, recordedAt, terminals } = doc;
+    if (typeof bootId !== "string" || !Array.isArray(terminals))
+      return null;
+    return { bootId, recordedAt: typeof recordedAt === "number" ? recordedAt : 0, terminals: terminals.filter(isRecordedCommand) };
+  }
+  function remove() {
+    try {
+      rmSync7(opts.recordPath, { force: true });
+    } catch (e) {
+      opts.log(`removing the terminal record failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  function discard() {
+    if (load()?.bootId === opts.bootId)
+      remove();
+  }
+  async function record(signal) {
+    if (!enabled())
+      return remove();
+    try {
+      await recordNow(signal);
+    } catch (e) {
+      opts.log(`recording terminal commands failed: ${e instanceof Error ? e.message : String(e)}`);
+      discard();
+    }
+  }
+  async function recordNow(signal) {
+    const listed = await opts.t3.list();
+    const terminals = [];
+    for (const t of listed) {
+      if (t.status !== "running" || t.pid === null)
+        continue;
+      const command = foregroundCommand(opts.procRoot, t.pid);
+      if (command === null || command.ageMs < MIN_COMMAND_AGE_MS)
+        continue;
+      terminals.push({ threadId: t.threadId, terminalId: t.terminalId, cwd: command.cwd, argv: command.argv });
+    }
+    if (signal.aborted)
+      return;
+    save({ bootId: opts.bootId, recordedAt: opts.clock(), terminals });
+    opts.log(`recorded ${terminals.length} terminal command${terminals.length === 1 ? "" : "s"} for the next fresh boot`);
+  }
+  async function rerunAfterBoot() {
+    const saved = load();
+    if (saved === null || saved.bootId === opts.bootId)
+      return;
+    if (!enabled()) {
+      remove();
+      const n = saved.terminals.length;
+      return opts.log(`rerunCommands is off, so ${n} recorded terminal command${n === 1 ? "" : "s"} ${n === 1 ? "doesn't" : "don't"} run again`);
+    }
+    await opts.t3.revokeLeftovers();
+    const waitMs = opts.t3WaitMs ?? T3_WAIT_MS;
+    const retryMs = opts.t3RetryMs ?? T3_RETRY_MS;
+    const deadline = performance.now() + waitMs;
+    for (;; ) {
+      let began = false;
+      try {
+        await opts.t3.operate(async (ops) => {
+          const current = await ops.list();
+          began = true;
+          remove();
+          for (const command of saved.terminals)
+            await rerunOne(ops, current, command);
+        });
+        return;
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        if (began)
+          return opts.log(`rerunning terminal commands stopped: ${message}`);
+        if (performance.now() + retryMs > deadline) {
+          return opts.log(`T3 didn't answer within ${waitMs / 1000} s, so the recorded terminal commands didn't run again: ${message}`);
+        }
+        await delay2(retryMs);
+      }
+    }
+  }
+  async function rerunOne(ops, current, command) {
+    const id = { threadId: command.threadId, terminalId: command.terminalId };
+    const data = command.argv.map(shellQuote).join(" ") + "\r";
+    if (data.length > TERMINAL_WRITE_MAX_LENGTH) {
+      return opts.log(`the command in terminal ${command.terminalId} is too long for one write, so it doesn't run again`);
+    }
+    if (current.some((t) => t.threadId === id.threadId && t.terminalId === id.terminalId && t.hasRunningSubprocess)) {
+      return opts.log(`terminal ${command.terminalId} already runs a command, so its recorded command doesn't run again`);
+    }
+    try {
+      await ops.open({ ...id, cwd: command.cwd });
+      await ops.write({ ...id, data });
+    } catch (e) {
+      if (e instanceof Error && /^the connection to T3 /.test(e.message))
+        throw e;
+      return opts.log(`rerunning the command in terminal ${command.terminalId} failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    opts.log(`reran a command in terminal ${command.terminalId} in ${command.cwd}: ${basename(command.argv[0])}, ${command.argv.length - 1} args`);
+  }
+  return { record, discard, rerunAfterBoot };
+}
+function shellQuote(arg) {
+  if (/^[A-Za-z0-9_\/.,:=@%+-]+$/.test(arg))
+    return arg;
+  return `'${arg.replaceAll("'", `'"'"'`)}'`;
+}
+function isRecordedCommand(value) {
+  const c = value ?? {};
+  return typeof c.threadId === "string" && typeof c.terminalId === "string" && typeof c.cwd === "string" && Array.isArray(c.argv) && c.argv.length > 0 && c.argv.every((a) => typeof a === "string");
+}
+
 // apps/daemon/src/main.ts
 var PORT = 3774;
 var TICK_MS = 5000;
@@ -2485,38 +2903,47 @@ if (missing.length > 0) {
 }
 var env = Object.fromEntries(NAMES.map((name) => [name, process.env[name]]));
 var home = homedir();
-var bootId = readFileSync7("/proc/sys/kernel/random/boot_id", "utf8").trim();
-var restoredPath = join5(home, ".t3modal", "restored.json");
+var bootId = readFileSync9("/proc/sys/kernel/random/boot_id", "utf8").trim();
+var restoredPath = join6(home, ".t3modal", "restored.json");
 var savedRestore = loadRestored(restoredPath, bootId);
 var sandboxId = savedRestore?.sandboxId ?? env.MODAL_SANDBOX_ID;
 var startedAt = sandboxStart({
   saved: savedRestore,
   env: process.env.T3MODAL_STARTED_AT,
   now: Date.now(),
-  uptimeMs: Number(readFileSync7("/proc/uptime", "utf8").split(" ")[0]) * 1000
+  uptimeMs: Number(readFileSync9("/proc/uptime", "utf8").split(" ")[0]) * 1000
 });
-var configPath = join5(home, ".t3modal", "config.json");
-var dbPath = join5(home, ".t3", "userdata", "statev2.sqlite");
+var configPath = join6(home, ".t3modal", "config.json");
+var dbPath = join6(home, ".t3", "userdata", "statev2.sqlite");
 var idle = createIdle({
   clock: Date.now,
   monotonic: () => performance.now(),
   t3Url: "http://127.0.0.1:3773",
   configPath,
   dbPath,
-  readProcStat: () => readFileSync7("/proc/stat", "utf8"),
+  readProcStat: () => readFileSync9("/proc/stat", "utf8"),
   cpuCount: availableParallelism(),
-  keepAwakePath: join5(home, ".t3modal", "keep-awake-until"),
+  keepAwakePath: join6(home, ".t3modal", "keep-awake-until"),
   bootId,
   startedAt,
   log
 });
 var restarter = createRestarter({
-  stateDir: join5(home, ".t3modal"),
+  stateDir: join6(home, ".t3modal"),
   pollMs: 100,
   settleMs: 500,
   killAfterMs: KILL_AFTER_MS,
   giveUpMs: 5000,
   startTimeoutMs: START_TIMEOUT_MS,
+  log
+});
+var terminalCommands = createTerminalCommands({
+  recordPath: join6(home, ".t3modal", "terminals.json"),
+  configPath,
+  bootId,
+  procRoot: "/proc",
+  t3: createT3Terminals({ t3Url: "http://127.0.0.1:3773", t3Bin: join6(home, ".local", "bin", "t3"), home, log }),
+  clock: Date.now,
   log
 });
 var sleeper = createSleeper({
@@ -2527,26 +2954,27 @@ var sleeper = createSleeper({
   clock: Date.now,
   monotonic: () => performance.now(),
   configPath,
-  stateDir: join5(home, ".t3modal"),
-  sequencePath: join5(home, ".t3modal", "sleep-sequence"),
+  stateDir: join6(home, ".t3modal"),
+  sequencePath: join6(home, ".t3modal", "sleep-sequence"),
   dbPath,
   idle,
   stopAndHold: restarter.stopAndHold,
   releaseAndStart: restarter.releaseAndStart,
+  terminals: terminalCommands,
   log
 });
 var provisioner = createProvisioner({
   home,
   sourceDir: "/opt/t3modal",
-  t3Bin: join5(home, ".local", "bin", "t3"),
-  runningBundle: readFileSync7(process.argv[1]),
+  t3Bin: join6(home, ".local", "bin", "t3"),
+  runningBundle: readFileSync9(process.argv[1]),
   installUrl: "https://t3.codes/install.sh",
   restartT3: restarter.restart,
   log
 });
 var projects = createProjects({
   home,
-  t3: createT3Projects({ t3Url: "http://127.0.0.1:3773", t3Bin: join5(home, ".local", "bin", "t3"), home, log }),
+  t3: createT3Projects({ t3Url: "http://127.0.0.1:3773", t3Bin: join6(home, ".local", "bin", "t3"), home, log }),
   beginMaintenance: sleeper.beginMaintenance,
   untilForcedRollover: () => idle.startedAt() + ROLLOVER_FORCED_MS - Date.now(),
   log
@@ -2590,3 +3018,4 @@ async function loop() {
   setTimeout(loop, TICK_MS);
 }
 loop();
+terminalCommands.rerunAfterBoot().catch((e) => log(`rerunning terminal commands failed: ${e instanceof Error ? e.message : String(e)}`));

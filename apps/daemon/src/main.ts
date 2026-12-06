@@ -14,6 +14,8 @@ import { createRestarter, KILL_AFTER_MS, START_TIMEOUT_MS } from "./restart.ts";
 import { createDaemon } from "./server.ts";
 import { createSleeper, ROLLOVER_FORCED_MS } from "./sleep.ts";
 import { createT3Projects } from "./t3projects.ts";
+import { createT3Terminals } from "./t3terminals.ts";
+import { createTerminalCommands } from "./terminals.ts";
 
 const PORT = 3774;
 /** The idle tracker looks at T3 and the CPU this often. */
@@ -70,6 +72,17 @@ const restarter = createRestarter({
   log,
 });
 
+// Records T3's terminal commands before each sleep and reruns them after a fresh boot (§4.4).
+const terminalCommands = createTerminalCommands({
+  recordPath: join(home, ".t3modal", "terminals.json"),
+  configPath,
+  bootId,
+  procRoot: "/proc",
+  t3: createT3Terminals({ t3Url: "http://127.0.0.1:3773", t3Bin: join(home, ".local", "bin", "t3"), home, log }),
+  clock: Date.now,
+  log,
+});
+
 const sleeper = createSleeper({
   controllerUrl: env.T3MODAL_CONTROLLER_URL,
   machineId: env.T3MODAL_MACHINE_ID,
@@ -84,6 +97,7 @@ const sleeper = createSleeper({
   idle,
   stopAndHold: restarter.stopAndHold,
   releaseAndStart: restarter.releaseAndStart,
+  terminals: terminalCommands,
   log,
 });
 
@@ -149,3 +163,5 @@ async function loop(): Promise<void> {
   setTimeout(loop, TICK_MS);
 }
 void loop();
+// After a fresh boot, the commands recorded before the last sleep run again in T3's terminals.
+void terminalCommands.rerunAfterBoot().catch((e: unknown) => log(`rerunning terminal commands failed: ${e instanceof Error ? e.message : String(e)}`));

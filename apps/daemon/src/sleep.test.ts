@@ -12,6 +12,7 @@ import { sign } from "./signing.ts";
 import {
   createSleeper,
   DEFAULT_DRAIN_TIMEOUT_MS,
+  DEFAULT_RECORD_TIMEOUT_MS,
   DEFAULT_IDLE_BEFORE_STANDBY_MS,
   DEFAULT_STANDBY_MS,
   ROLLOVER_FORCED_MS,
@@ -1460,4 +1461,134 @@ test("a clone's hold, wired as main.ts wires it, ends at the forced rollover, wh
   await waitUntil(() => s.logs.some((l) => l.includes("at the forced rollover")));
   await s.advance(5_000);
   assert.equal(s.sleeper.status().phase, "draining");
+});
+
+/** Terminal commands that log each call, with a record that holds until release() when held. */
+function fakeTerminalCommands(order: string[] = []) {
+  let release: (() => void) | null = null;
+  const state = {
+    signals: [] as AbortSignal[],
+    discards: 0,
+    hold() {
+      const held = new Promise<void>((r) => (release = r));
+      state.record = async (signal: AbortSignal) => {
+        state.signals.push(signal);
+        order.push("record");
+        await held;
+      };
+    },
+    release: () => release?.(),
+    record: async (signal: AbortSignal) => {
+      state.signals.push(signal);
+      order.push("record");
+    },
+  };
+  return Object.assign(state, {
+    terminals: {
+      record: (signal: AbortSignal) => state.record(signal),
+      discard: () => {
+        state.discards++;
+        order.push("discard");
+      },
+    },
+  });
+}
+
+test("records terminals before quiescing, for a memory sleep and for a disk sleep", async () => {
+  for (const mode of ["memory", "disk"] as const) {
+    const order: string[] = [];
+    const cmds = fakeTerminalCommands(order);
+    const s = await setup({
+      memorySleep: mode === "memory",
+      terminals: cmds.terminals,
+      timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+      backupDb: async () => void order.push("backup"),
+      stopAndHold: async () => void order.push("stop"),
+    });
+    await s.advance(5_000);
+    const req = await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+    assert.equal(JSON.parse(req.body.toString()).mode, mode);
+    assert.deepEqual(order, ["record", mode === "memory" ? "backup" : "stop"]);
+    assert.equal(cmds.signals[0]!.aborted, false);
+  }
+});
+
+test("a recording that hangs doesn't hold the sleep past its limit, and its record is discarded", async () => {
+  const order: string[] = [];
+  const cmds = fakeTerminalCommands(order);
+  cmds.hold();
+  const s = await setup({ terminals: cmds.terminals, recordTimeoutMs: 100, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
+  const started = Date.now();
+  await s.advance(5_000);
+  await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+  assert.ok(Date.now() - started < 2_000);
+  assert.equal(cmds.signals[0]!.aborted, true);
+  assert.deepEqual(order, ["record", "discard"]);
+  assert.ok(s.logs.includes("recording terminal commands took over 0.1 s, so the sleep goes on without them"));
+  cmds.release();
+});
+
+test("the recording runs while the drain waits for the laptop, so a quick one adds no wait", async () => {
+  const order: string[] = [];
+  const cmds = fakeTerminalCommands(order);
+  const s = await setup({ terminals: cmds.terminals, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 60_000 } });
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().phase, "draining");
+  assert.deepEqual(order, ["record"]);
+});
+
+test("a cancelled drain aborts the recording and removes the record it wrote", async () => {
+  const order: string[] = [];
+  const cmds = fakeTerminalCommands(order);
+  const s = await setup({ terminals: cmds.terminals, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 60_000 } });
+  await s.advance(5_000);
+  s.tr.idle.activity();
+  s.sleeper.notifyUse();
+  assert.equal(s.sleeper.status().phase, "active");
+  assert.equal(cmds.signals[0]!.aborted, true);
+  assert.deepEqual(order, ["record", "discard"]);
+});
+
+test("a sleep the controller refuses removes the record it wrote", async () => {
+  const order: string[] = [];
+  const cmds = fakeTerminalCommands(order);
+  const ctrl = await fakeController({ sleepStatuses: [409] });
+  const s = await setup({ controller: ctrl, terminals: cmds.terminals, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
+  await s.advance(5_000);
+  await ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+  for (let i = 0; i < 200 && s.sleeper.status().phase !== "active"; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(s.sleeper.status().phase, "active");
+  assert.deepEqual(order, ["record", "discard"]);
+});
+
+test("the recording waits 10 s at most by default", () => {
+  assert.equal(DEFAULT_RECORD_TIMEOUT_MS, 10_000);
+});
+
+test("use while quiescing waits on the recording cancels the sleep before T3 stops", async () => {
+  const order: string[] = [];
+  const cmds = fakeTerminalCommands(order);
+  cmds.hold();
+  const s = await setup({
+    memorySleep: false,
+    terminals: cmds.terminals,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+    stopAndHold: async () => void order.push("stop"),
+  });
+  await s.advance(5_000);
+  for (let i = 0; i < 200 && s.sleeper.status().phase !== "quiescing"; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(s.sleeper.status().phase, "quiescing");
+  s.sleeper.notifyUse();
+  cmds.release();
+  for (let i = 0; i < 200 && s.sleeper.status().phase !== "active"; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(s.sleeper.status().phase, "active");
+  assert.ok(!order.includes("stop"), order.join(","));
+  assert.equal(s.ctrl.seen.length, 0);
+});
+
+test("a memory restore removes the record", async () => {
+  const cmds = fakeTerminalCommands();
+  const s = await setup({ terminals: cmds.terminals });
+  s.sleeper.restored("sb-2");
+  assert.equal(cmds.discards, 1);
 });

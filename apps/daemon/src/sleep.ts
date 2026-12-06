@@ -74,6 +74,10 @@ export type SleepOptions = {
   postRetryDelaysMs?: number[];
   /** How long a checkpoint backup holds off sleeps if the controller never says its snapshot ended. */
   checkpointHoldMs?: number;
+  /** Records the commands in T3's terminals before each sleep, for a fresh boot to rerun (§4.4). */
+  terminals?: { record: (signal: AbortSignal) => Promise<void>; discard: () => void };
+  /** How long a sleep waits for the terminal recording. Defaults to DEFAULT_RECORD_TIMEOUT_MS. */
+  recordTimeoutMs?: number;
   log: (line: string) => void;
 };
 
@@ -99,6 +103,8 @@ export const DEFAULT_CHECKPOINT_HOLD_MS = 10 * 60_000;
 export const ROLLOVER_SOFT_MS = 23 * 60 * 60_000;
 /** At this sandbox age, the machine rolls over even if an agent is working (§9.6). */
 export const ROLLOVER_FORCED_MS = (23 * 60 + 40) * 60_000;
+/** How long a sleep waits for the terminal recording, which starts with the drain (§4.4). */
+export const DEFAULT_RECORD_TIMEOUT_MS = 10_000;
 /** Brief retry delays for transient 5xx or network errors on POST /machines/{id}/sleep. */
 export const DEFAULT_POST_RETRY_DELAYS_MS = [2_000, 4_000];
 
@@ -159,6 +165,60 @@ export function createSleeper(opts: SleepOptions) {
   let inFlightIdleTick: Promise<void> = Promise.resolve();
   let closed = false;
   const closeController = new AbortController();
+  const recordTimeoutMs = opts.recordTimeoutMs ?? DEFAULT_RECORD_TIMEOUT_MS;
+  /** The terminal recording the active drain started, or null. */
+  let recording: { ac: AbortController; done: Promise<void>; timedOut: boolean; timer: ReturnType<typeof setTimeout> } | null = null;
+
+  /** Starts recording T3's terminal commands. It runs while the drain waits for the laptop. */
+  function startRecording(): void {
+    dropRecording(false);
+    if (!opts.terminals) return;
+    const ac = new AbortController();
+    const r = {
+      ac,
+      done: opts.terminals.record(ac.signal).catch(() => {}),
+      timedOut: false,
+      timer: setTimeout(() => {
+        r.timedOut = true;
+        ac.abort();
+      }, recordTimeoutMs),
+    };
+    recording = r;
+  }
+
+  /**
+   * Waits for the recording, up to recordTimeoutMs after it started. One that runs over is aborted
+   * and its record removed, so the sleep never waits on it longer.
+   */
+  async function finishRecording(): Promise<void> {
+    const r = recording;
+    if (!r) return;
+    await Promise.race([r.done, new Promise<void>((resolve) => r.ac.signal.addEventListener("abort", () => resolve(), { once: true }))]);
+    clearTimeout(r.timer);
+    if (r.timedOut) {
+      opts.log(`recording terminal commands took over ${recordTimeoutMs / 1000} s, so the sleep goes on without them`);
+      safeDiscard();
+    }
+  }
+
+  /** Stops the recording. With discard, removes the record it wrote, since no sleep follows it. */
+  function dropRecording(discard: boolean): void {
+    const r = recording;
+    recording = null;
+    if (r) {
+      clearTimeout(r.timer);
+      r.ac.abort();
+    }
+    if (discard && r) safeDiscard();
+  }
+
+  function safeDiscard(): void {
+    try {
+      opts.terminals?.discard();
+    } catch (e) {
+      opts.log(`removing the terminal record failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
 
   function safeClearBackup(): void {
     try {
@@ -276,6 +336,7 @@ export function createSleeper(opts: SleepOptions) {
       wake?.();
       phase = "active";
       activeDrain = null;
+      dropRecording(true);
       opts.log(`cancelled draining: ${reason}`);
     } else if (phase === "quiescing") {
       if (!quiesceCancelled) {
@@ -324,6 +385,7 @@ export function createSleeper(opts: SleepOptions) {
       safeClearBackup();
     }
     if (myRun !== runId || closed) return;
+    dropRecording(true);
     if (resetIdle) opts.idle.resetIdle();
     cancelController = null;
     activeDrain = null;
@@ -426,6 +488,7 @@ export function createSleeper(opts: SleepOptions) {
       acked: false,
     };
     opts.log(`draining for ${mode} sleep sequence ${sequence}${wakeAfter ? " with wakeAfter" : ""}`);
+    startRecording();
     void runDrainAndSleep(myRun, cfg.drainTimeoutMs, ac);
   }
 
@@ -463,6 +526,11 @@ export function createSleeper(opts: SleepOptions) {
     phase = "quiescing";
     opts.log(`quiescing for ${mode} sleep sequence ${activeDrain.sequence} (acked=${activeDrain.acked})`);
     try {
+      await finishRecording();
+      if (quiesceCancelled || myRun !== runId || closed) {
+        await recoverToActive(myRun, false, mode);
+        return;
+      }
       if (mode === "memory") {
         try {
           await backupDb();
@@ -705,6 +773,8 @@ export function createSleeper(opts: SleepOptions) {
   function restored(newSandboxId: string): void {
     sandboxId = newSandboxId;
     safeClearBackup();
+    dropRecording(false);
+    safeDiscard();
     if (phase === "stopping") {
       runId++;
       cancelController?.abort();
@@ -723,6 +793,7 @@ export function createSleeper(opts: SleepOptions) {
 
   function close(): void {
     closed = true;
+    dropRecording(false);
     runId++;
     closeController.abort();
     cancelController?.abort();
