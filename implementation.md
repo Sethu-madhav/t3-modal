@@ -366,6 +366,7 @@ One file per machine, `/state/machines/<machineId>.json`:
   "memorySnapshotId": null, "memoryChainStartedAt": null, // the memory sleep a wake can restore, and its chain's first snapshot (§4.4)
   "bootCredentials": {"claude": 0}, // each credential Secret's set time at the last fresh boot. A restore needs the same
   "memoryFallbacks": 0,            // memory snapshots and restores that failed in a row. The laptop notifies at 3
+  "sleepFailures": 0,              // sleeps that saved nothing in a row, takeovers included. A sleep that saves the disk sets it to 0. The laptop notifies at 3
   "baseImage": "t3-<t3Version>-<revision>",
   "sandboxId": null, "startedAt": 0, "stoppedAt": 0, // startedAt is when the start's operation began. The sandbox gets it as T3MODAL_STARTED_AT
   "endpoints": {"t3": {"url": "https://…", "token": "…"}, "daemon": {"url": "https://…", "token": "…"}}, // connect URLs and tokens, made at each wake (ADR 0003)
@@ -416,7 +417,7 @@ Authentication:
 | `POST /machines/{id}/checkpoint` | laptop, timer | Asks the daemon for a database backup, then takes a disk snapshot without ending the sandbox (§9.7). Without the backup it takes no snapshot, and the operation fails. Answers 202 `{opId}`. A machine that isn't running gets 409 `not_running` |
 | `POST /machines/{id}/sleep` `{sandboxId, sequence, acked, mode, wakeAfter}` | daemon | Snapshots and ends the sandbox (§9.3). `mode` is `"disk"` or `"memory"`, and any other gets 400 `invalid_mode`. A non-positive or non-integer `sequence` gets 400 `invalid_sequence`. Records `lastSleep` with `sequence` and `acked`, or clears it when `sequence` is omitted. Retrying with the same `sandboxId` and `sequence` while that sleep operation still runs joins it and answers 202 with its `opId`. When `wakeAfter` is true and the sandbox ended, starts a wake through `begin_wake` subject to the monthly budget and the 10-minute per-machine limit, recording `wakeOpId` or `wakeSkipped` on the sleep operation. The operation's result names the sleep that happened in `mode`, since a memory sleep can turn into a disk sleep (§4.4). Answers 202 `{opId}`. A `sandboxId` that isn't the machine's current one gets 409 `stale_sandbox` |
 | `POST /machines/{id}/heartbeat` `{sandboxId, nextDueAt, keepAwakeUntil}` | daemon, every 60 s | Liveness for cleanup and schedule data for the timer |
-| `GET /machines` | laptop | Every machine's power state, sandbox id, connect URLs and tokens, `stoppedAt`, `lastSleep`, `lastSleepOpId`, `pendingSize`, image count, `memoryFallbacks` and `rolloverAt`, which is `startedAt` plus 23 hours 40 minutes while running and null otherwise (§9.6) |
+| `GET /machines` | laptop | Every machine's power state, sandbox id, connect URLs and tokens, `stoppedAt`, `lastSleep`, `lastSleepOpId`, `pendingSize`, image count, `memoryFallbacks`, `sleepFailures` and `rolloverAt`, which is `startedAt` plus 23 hours 40 minutes while running and null otherwise (§9.6) |
 | `GET /machines/{id}` | laptop | The same for one machine |
 | `POST /machines/{id}/endpoints` | laptop | Makes fresh connect tokens for the running sandbox, stores them and answers 200 with the machine. The old tokens keep working. The laptop calls it after a 401 from Modal. A stopped machine gets 409 `not_running`. A `starting` or `stopping` machine gets 409 `busy`, and so does one that moved to another sandbox while the tokens were made. If Modal won't make a token for the sandbox the machine still runs in, answers 502 `connect_failed` and keeps the old tokens |
 | `POST /machines/{id}/resize` `{size}` | laptop | Sets `pendingSize` and answers 200 with the machine. Clears `pendingSize` when `size` matches the current size, except while starting with an earlier `pendingSize` in flight. An unknown size gets 400 `unknown_size` and an unknown machine gets 404 `not_found`. On wake, a fresh boot uses `pendingSize` when set, updates `size` and clears `pendingSize` if unchanged since boot began |
@@ -476,7 +477,7 @@ The test deploy, `t3modal-controller-it`, has no schedule. A schedule there woul
 
 | Failure | What happens |
 |---|---|
-| The disk snapshot fails | The controller doesn't end the sandbox. The operation fails. The daemon restarts T3, returns to active and tries again after the next idle period. After 3 failures in a row, the laptop shows a notification |
+| The disk snapshot fails | The controller doesn't end the sandbox. The operation fails. The daemon restarts T3, returns to active and tries again after the next idle period. Each failed sleep adds 1 to `sleepFailures`, and a sleep that saves the disk sets it to 0. After 3 failures in a row, the laptop shows a notification |
 | Writing the state file fails after a snapshot | The controller doesn't end the sandbox, and tries to return the machine to `running`. The image id and the error go into the operation's result and the log. Nothing else records the image, so its storage leaks. Snapshot storage is outside the budget |
 | Ending the sandbox fails after the snapshot and state write | The state already marks the machine `stopped`, so Cleanup ends the sandbox within a minute (§6.4). If someone uses the machine meanwhile, the daemon sees the sleep didn't finish after 5 minutes, restarts T3 and returns to active. The next sleep saves a newer snapshot |
 | The controller crashes during an operation | A crash during a state write leaves the lease held until it expires 2 minutes later. A crash between writes leaves the machine's mark, which expires after 20 minutes (§6.2). The daemon times out on the operation and returns to active |
@@ -487,7 +488,7 @@ The test deploy, `t3modal-controller-it`, has no schedule. A schedule there woul
 | Every image fails to boot | The wake fails and the machine stays `stopped` with the error and its images unchanged, so a later wake tries them again. The controller never falls back to the base image, which would hide that the files are missing |
 | A checkpoint's database backup fails | The checkpoint takes no snapshot and fails. The sandbox keeps running, and the timer tries again 15 minutes later (§9.7) |
 | A checkpoint's controller dies after the backup | The daemon holds off sleeps for 10 minutes, then drops the hold by itself (§9.7) |
-| A sleep's or checkpoint's worker dies | The machine keeps its `stopping` or checkpointing mark for 20 minutes, then the next operation treats it as `running` (§6.2). Cleanup ends any sandbox left behind |
+| A sleep's or checkpoint's worker dies | The machine keeps its `stopping` or checkpointing mark for 20 minutes, then the next operation treats it as `running` (§6.2). A dead sleep that saved no disk adds 1 to `sleepFailures`. Cleanup ends any sandbox left behind |
 | A wake finds a sandbox with the same name running | The controller adopts it, makes fresh connect tokens and returns its URLs and tokens |
 | A create's worker is lost after `Sandbox.create`, and Modal runs the create again | The sandbox name is taken, so the create adopts the running sandbox. The operation ends done with one sandbox |
 | A laptop wake and a timer wake race | The lease makes the first wake's `starting` mark one step. The second wake finds the machine `starting` and joins its operation, or finds it running and gets its URLs |
@@ -767,7 +768,7 @@ MCP clients send the local API token. `t3modal mcp headers` prints it as `{"Auth
 
 The service shows a macOS notification when:
 - A machine will roll over in 20 minutes while kept awake (§9.6).
-- A sleep failed 3 times in a row. The controller doesn't count failed sleeps yet, so this notice doesn't show until it reports `sleepFailures`.
+- A sleep failed 3 times in a row. A failed takeover counts too (§9.6). A controller before revision 30 doesn't report `sleepFailures`, so the service counts it as 0.
 - Memory sleeps or memory restores fell back 3 times in a row (§4.4).
 - A wake fell back to the previous image.
 - Spending reached 80% of the budget, or the budget blocked a wake.
@@ -780,7 +781,7 @@ Where each notice comes from:
 
 Each event notifies once. `~/.t3modal/notices.json`, mode 0600 and written atomically, records what was shown, so a restart doesn't repeat it:
 - The rollover notice keeps the `rolloverAt` it named, so the next sandbox's rollover notifies again.
-- The memory fallback notice keeps a mark while the count stays at 3 or more. A count below 3 clears the mark, so a new run of 3 notifies again. Failed sleeps work the same way.
+- The memory fallback notice keeps a mark while the count stays at 3 or more. A count below 3 clears the mark, so a new run of 3 notifies again. Failed sleeps work the same way. A run that ends and reaches 3 again between 2 polls, as while the laptop sleeps, shows no second notice.
 - The fallback wake notice keeps the sandbox id, since `restoredFromPrevious` stays true until the next sleep.
 - The 80% notice keeps the UTC month, so it shows once a month. The month comes from the laptop's clock, because `GET /budget` doesn't say which month it summed, so a laptop clock that is wrong at the turn of a month can put the notice in the wrong month.
 - The blocked notice keeps `blockedAt`. `PUT /budget` clears it, and the next refused wake sets a new one.

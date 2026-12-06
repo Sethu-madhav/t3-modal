@@ -107,6 +107,8 @@ type MachineNotices = {
   rolloverAt?: number;
   /** Whether the current run of memory fallbacks was notified. It clears when the run ends. */
   memoryFallbacks?: boolean;
+  /** Whether the current run of failed sleeps was notified. It clears when the run ends. */
+  sleepFailures?: boolean;
   /** The sandbox of the last wake that fell back to the previous image. */
   restoredSandboxId?: string;
 };
@@ -120,6 +122,23 @@ type NoticesFile = {
   /** The GitHub token expiry last checked, and when each of its notices was shown. */
   github?: { expiresAt: number; soonNoticeAt?: number; expiredNoticeAt?: number };
 };
+
+/**
+ * Calls notify once when count reaches 3 in a row, and clears the mark when the run ends, so a new
+ * run of 3 notifies again. Returns whether the record changed.
+ */
+function inARow(seen: MachineNotices, key: "memoryFallbacks" | "sleepFailures", count: number, notify: () => unknown): boolean {
+  if (count >= IN_A_ROW && seen[key] !== true) {
+    seen[key] = true;
+    notify();
+    return true;
+  }
+  if (count < IN_A_ROW && seen[key] !== undefined) {
+    delete seen[key];
+    return true;
+  }
+  return false;
+}
 
 function usd(amount: number): string {
   return `$${amount.toFixed(2)}`;
@@ -170,17 +189,22 @@ export class Notices {
           `${m.name} is kept awake and rolls over in ${minutes === 1 ? "1 minute" : `${minutes} minutes`}.`,
         ]);
       }
-      if (m.memoryFallbacks >= IN_A_ROW && seen.memoryFallbacks !== true) {
-        seen.memoryFallbacks = true;
-        changed = true;
-        pending.push([
-          "Memory sleeps keep failing",
-          `${m.name} fell back to a disk sleep or a fresh boot ${m.memoryFallbacks} times in a row, so its wakes are slower.`,
-        ]);
-      } else if (m.memoryFallbacks < IN_A_ROW && seen.memoryFallbacks !== undefined) {
-        delete seen.memoryFallbacks;
-        changed = true;
-      }
+      changed =
+        inARow(seen, "memoryFallbacks", m.memoryFallbacks, () =>
+          pending.push([
+            "Memory sleeps keep failing",
+            `${m.name} fell back to a disk sleep or a fresh boot ${m.memoryFallbacks} times in a row, so its wakes are slower.`,
+          ]),
+        ) || changed;
+      // A controller before revision 30 doesn't report failed sleeps.
+      const sleepFailures = m.sleepFailures ?? 0;
+      changed =
+        inARow(seen, "sleepFailures", sleepFailures, () =>
+          pending.push([
+            "Sleeps keep failing",
+            `${m.name} failed to sleep ${sleepFailures} times in a row, so it keeps running and costing money.`,
+          ]),
+        ) || changed;
       if (m.restoredFromPrevious && m.sandboxId !== null && seen.restoredSandboxId !== m.sandboxId) {
         seen.restoredSandboxId = m.sandboxId;
         changed = true;
