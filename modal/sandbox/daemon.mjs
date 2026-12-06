@@ -2193,15 +2193,12 @@ function createSleeper(opts) {
 }
 
 // apps/daemon/src/t3projects.ts
-import { execFile as execFile4 } from "node:child_process";
 import { randomUUID as randomUUID2 } from "node:crypto";
-var START_TIMEOUT_MS2 = 60000;
-var CLONE_DEADLINE_MS = 60 * 60000;
-var SESSION_TTL = "75m";
-var SESSION_LABEL = "t3modal-projects";
-var CANCEL_WAIT_MS = 1e4;
+
+// apps/daemon/src/t3session.ts
+import { execFile as execFile4 } from "node:child_process";
 var ORCHESTRATION_PROTOCOL = "2";
-function createT3Projects(opts) {
+function createT3Session(opts) {
   const env = () => ({ HOME: opts.home, PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" });
   const live = new Set;
   function t3(args) {
@@ -2216,7 +2213,7 @@ function createT3Projects(opts) {
   }
   async function mint(scopes) {
     const scopeArgs = scopes.flatMap((s) => ["--scope", s]);
-    const out = await t3(["auth", "session", "issue", ...scopeArgs, "--ttl", SESSION_TTL, "--label", SESSION_LABEL, "--json"]);
+    const out = await t3(["auth", "session", "issue", ...scopeArgs, "--ttl", opts.ttl, "--label", opts.label, "--json"]);
     let parsed;
     try {
       parsed = JSON.parse(out);
@@ -2245,9 +2242,9 @@ function createT3Projects(opts) {
     if (!Array.isArray(sessions))
       return opts.log("t3 auth session list printed no list");
     for (const s of sessions) {
-      if (s?.client?.label !== SESSION_LABEL || typeof s.sessionId !== "string" || live.has(s.sessionId))
+      if (s?.client?.label !== opts.label || typeof s.sessionId !== "string" || live.has(s.sessionId))
         continue;
-      opts.log("revoking a leftover T3 token from an earlier project call");
+      opts.log(`revoking a leftover T3 token from an earlier ${opts.leftoverFrom}`);
       await revokeId(s.sessionId);
     }
   }
@@ -2290,6 +2287,33 @@ function createT3Projects(opts) {
     url.searchParams.set("wsTicket", ticketBody.ticket);
     return new WebSocket(url);
   }
+  return { mint, revoke, revokeLeftovers, withSession, http, openSocket };
+}
+function failureDetail(exit) {
+  const cause = exit && exit._tag === "Failure" && Array.isArray(exit.cause) ? exit.cause[0] : undefined;
+  const error = cause?.error;
+  if (typeof error?.detail === "string")
+    return error.detail;
+  if (typeof error?.message === "string")
+    return error.message;
+  return typeof error?._tag === "string" ? error._tag : "unknown error";
+}
+
+// apps/daemon/src/t3projects.ts
+var START_TIMEOUT_MS2 = 60000;
+var CLONE_DEADLINE_MS = 60 * 60000;
+var SESSION_TTL = "75m";
+var CANCEL_WAIT_MS = 1e4;
+function createT3Projects(opts) {
+  const { mint, revoke, revokeLeftovers, withSession, http, openSocket } = createT3Session({
+    t3Url: opts.t3Url,
+    t3Bin: opts.t3Bin,
+    home: opts.home,
+    label: "t3modal-projects",
+    ttl: SESSION_TTL,
+    leftoverFrom: "project call",
+    log: opts.log
+  });
   async function startClone(req) {
     const session = await mint(["orchestration:read", "source-control:write"]);
     try {
@@ -2445,15 +2469,6 @@ function createT3Projects(opts) {
       await http(token, "POST", "/api/projects/mutate", { type: "project.delete", commandId: randomUUID2(), projectId });
     })
   };
-}
-function failureDetail(exit) {
-  const cause = exit && exit._tag === "Failure" && Array.isArray(exit.cause) ? exit.cause[0] : undefined;
-  const error = cause?.error;
-  if (typeof error?.detail === "string")
-    return error.detail;
-  if (typeof error?.message === "string")
-    return error.message;
-  return typeof error?._tag === "string" ? error._tag : "unknown error";
 }
 
 // apps/daemon/src/main.ts
