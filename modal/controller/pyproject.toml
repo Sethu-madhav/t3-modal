@@ -2,6 +2,7 @@
 name = "t3modal-controller"
 version = "0.0.0"
 description = "The t3modal controller, deployed to the user's Modal workspace."
+license = "MIT"
 requires-python = ">=3.12,<3.16"
 dependencies = [
     "fastapi==0.165.0",
