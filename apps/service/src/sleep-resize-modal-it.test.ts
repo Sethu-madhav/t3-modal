@@ -328,7 +328,8 @@ describe("real-Modal sleep and resize CLI integration", () => {
         const createIo = makeIo();
         const createCode = await runCli(
           ["create", machineName, "--size", "small", "--t3-version", T3_VERSION, "--force"],
-          { env: cliEnv, io: createIo.io },
+          // create copies its pairing link, which must not land on the clipboard of whoever runs the test.
+          { env: cliEnv, io: createIo.io, clipboard: async () => {} },
         );
         logIt(`create exited ${createCode} in ${((Date.now() - tCreate) / 1000).toFixed(1)} s`);
         if (createCode !== 0) {

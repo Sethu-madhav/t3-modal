@@ -36,6 +36,13 @@ describe("MCP server", () => {
     server = startLocalApi({
       runtime: deps.runtime,
       projects,
+      // A hub that always pairs, so every create's answer from the local API holds a link.
+      proxies: {
+        sync() {},
+        pair: () => ({ url: "http://127.0.0.1:4773/pair#token=mcp-code-abcdef", expiresAt: 0 }),
+        revoke: async () => ({ removed: 0, corrupt: false }),
+        remove: async () => {},
+      },
       apiToken: TOKEN,
       port: 0,
       mcpWaitMs,
@@ -264,7 +271,9 @@ describe("MCP server", () => {
   test("create_machine creates a machine with its size and force", async () => {
     const created = await call("create_machine", { name: "dev", size: "large" });
     expect(created.isError).toBe(false);
-    expect(created.text.split("\n")[0]).toBe(`Created dev. It is awake at size large. T3 Code reaches it at http://127.0.0.1:${deps.runtime.get("dev").port}.`);
+    expect(created.text.split("\n")[0]).toBe(
+      `Created dev. It is awake at size large. T3 Code reaches it at http://127.0.0.1:${deps.runtime.get("dev").port}. Run \`t3modal pair dev\` to pair T3 Code.`,
+    );
     expect(JSON.parse(created.text.split("\n").slice(1).join("\n"))).toMatchObject({ name: "dev", size: "large", power: "running" });
     expect(created.text).not.toContain("secret-connect");
 
@@ -272,6 +281,20 @@ describe("MCP server", () => {
     const forced = await call("create_machine", { name: "big", force: true });
     expect(forced.isError).toBe(false);
     expect(deps.runtime.get("big").size).toBe("default");
+  });
+
+  test("create_machine never hands the pairing link to the agent, and says how a person pairs", async () => {
+    const created = await call("create_machine", { name: "dev", size: "small" });
+    const listed = await call("list_machines", {});
+    const status = await call("wake_machine", { machine: "dev" });
+
+    expect(created.isError).toBe(false);
+    expect(created.text.split("\n")[0]).toEndWith("Run `t3modal pair dev` to pair T3 Code.");
+    expect(JSON.parse(created.text.split("\n").slice(1).join("\n"))).not.toHaveProperty("pairingLink");
+    for (const answer of [created, listed, status]) {
+      expect(answer.text).not.toContain("/pair#token=");
+      expect(answer.text).not.toContain("mcp-code-abcdef");
+    }
   });
 
   test("create_machine refused by the budget returns a tool error with the spend and the force hint", async () => {
@@ -669,7 +692,7 @@ describe("MCP server", () => {
     release();
     await until(() => logs.length > 0);
     expect(logs).toEqual([
-      `mcp: create_machine on dev ended in the background ok: Created dev. It is awake at size small. T3 Code reaches it at http://127.0.0.1:${deps.runtime.get("dev").port}.`,
+      `mcp: create_machine on dev ended in the background ok: Created dev. It is awake at size small. T3 Code reaches it at http://127.0.0.1:${deps.runtime.get("dev").port}. Run \`t3modal pair dev\` to pair T3 Code.`,
     ]);
   });
 
@@ -719,7 +742,7 @@ describe("MCP server", () => {
     release();
     await until(() => logs.length > 0);
     const port = deps.runtime.get("dev").port;
-    const created = `Created dev. It is awake at size small. T3 Code reaches it at http://127.0.0.1:${port}.`;
+    const created = `Created dev. It is awake at size small. T3 Code reaches it at http://127.0.0.1:${port}. Run \`t3modal pair dev\` to pair T3 Code.`;
 
     const listed = JSON.parse((await call("list_machines")).text).machines;
     expect(listed[0].lastBackgroundCall).toEqual({ tool: "create_machine", endedAt: "2026-12-06T12:00:00.000Z", ok: true, message: created });

@@ -424,11 +424,13 @@ function apiRequest(tool: string, args: Record<string, unknown>): ApiRequest {
 }
 
 /** What a tool says when the local API answered 2xx. */
-function successText(tool: string, args: Record<string, unknown>, body: Record<string, unknown>): string {
+function successText(tool: string, args: Record<string, unknown>, answer: Record<string, unknown>): string {
+  // Pairing stays a person's step, so the pairing link never reaches an agent.
+  const { pairingLink: _link, ...body } = answer;
   const view = `${describeMachine(body)}\n${JSON.stringify(body)}`;
   switch (tool) {
     case "create_machine":
-      return `Created ${body.name}. ${view}`;
+      return `Created ${body.name}. ${describeMachine(body)} Run \`t3modal pair ${body.name}\` to pair T3 Code.\n${JSON.stringify(body)}`;
     case "wake_machine":
       return `Woke ${body.name}. ${view}`;
     case "sleep_machine":

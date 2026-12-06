@@ -9,7 +9,7 @@ A machine sleeps when no one uses it, so it costs money only while it works. Unt
 ## Status
 
 > [!NOTE]
-> **Work in progress.** You can create, wake, sleep, resize and delete machines from the CLI and the MCP server today. T3 Code can't reach a machine through t3modal yet, because the localhost proxy isn't built.
+> **Work in progress.** You can create, wake, sleep, resize and delete machines from the CLI and the MCP server today. T3 Code pairs with a machine and chats with it while it is awake. A sleeping machine doesn't wake for T3 Code yet.
 
 What works today:
 
@@ -17,6 +17,7 @@ What works today:
 - The daemon on each machine. It decides when the machine is idle, takes it through standby to a memory sleep or a disk sleep, backs up T3's database, and reruns recorded terminal commands after a fresh boot.
 - The laptop service and the `t3modal` CLI, with a launchd agent, the Keychain and macOS notifications.
 - The MCP server, for coding agents on your laptop.
+- A localhost proxy for each machine, which T3 Code pairs with through `t3modal pair`.
 - Shared Claude Code and GitHub credentials for every machine, and projects with their `.env` files.
 - Costs per machine and a monthly budget.
 
@@ -25,14 +26,13 @@ What isn't built yet:
 | Missing | Issue |
 |---|---|
 | `t3modal setup` is not built. It will install everything on a clean Mac | [#25](https://github.com/Sethu-madhav/t3-modal/issues/25) |
-| The localhost proxy, pairing with T3 Code and chatting through it | [#27](https://github.com/Sethu-madhav/t3-modal/issues/27) |
 | Waking a sleeping machine when T3 Code sends it a message | [#28](https://github.com/Sethu-madhav/t3-modal/issues/28) |
 | Saving the capture while a machine drains | [#29](https://github.com/Sethu-madhav/t3-modal/issues/29) |
 | Answering T3 Code from the capture while a machine sleeps | [#30](https://github.com/Sethu-madhav/t3-modal/issues/30) |
 | Signing in one machine with its own Claude Code or GitHub login | [#32](https://github.com/Sethu-madhav/t3-modal/issues/32) |
 | Getting a new daemon onto machines that already exist | [#59](https://github.com/Sethu-madhav/t3-modal/issues/59) |
 
-`t3modal pair` and `t3modal logs` from [implementation.md §8.2](implementation.md#82-local-api-and-cli) are not built either. Pairing comes with #27, and no issue covers the log command yet.
+`t3modal logs` from [implementation.md §8.2](implementation.md#82-local-api-and-cli) is not built either, and no issue covers it yet.
 
 ## Cost warning
 
@@ -159,19 +159,31 @@ You need macOS, [Bun](https://bun.sh), [uv](https://docs.astral.sh/uv/) and a [M
 | Command | What it does |
 |---|---|
 | `t3modal create <name> [--size small\|default\|large] [--t3-version <ver>] [--force]` | Creates a machine and waits until it runs. The first machine on a new T3 version builds an image, which takes 1 to 3 minutes |
-| `t3modal list` | Each machine's power state, size and local URL, and the hours until an awake machine's rollover. The proxy will serve the local URL once [#27](https://github.com/Sethu-madhav/t3-modal/issues/27) is built |
+| `t3modal list` | Each machine's power state, size and local URL, and the hours until an awake machine's rollover. The local URL is the machine's proxy |
 | `t3modal status [name]` | What `list` shows, plus each machine's cost this month. Without a name, it adds the month's total and the controller's own cost |
 | `t3modal wake <name> [--force]` | Wakes a machine. `--force` wakes it past the budget |
 | `t3modal sleep <name>` | Asks the daemon to sleep the machine now. A machine that is working refuses |
 | `t3modal resize <name> <size>` | Sets the size for the next wake. An idle machine sleeps and wakes at the new size |
 | `t3modal settings <name> [--rerun-commands on\|off]` | Shows or changes whether a fresh boot reruns the recorded terminal commands |
 | `t3modal delete <name> [--anyway]` | Deletes a machine and its images. `--anyway` deletes it while an agent works |
+| `t3modal pair <name> [--revoke]` | Prints a pairing link for T3 Code and copies it. `--revoke` ends every pairing of the machine |
 | `t3modal project add <name> <repo> [--env <file>]` | Clones a repo on the machine through T3 and writes its `.env` |
 | `t3modal budget [usd]` | Shows or sets the monthly budget |
 | `t3modal accounts claude` | Runs `claude setup-token` and stores the token for every machine |
 | `t3modal accounts github [--git-identity github\|laptop]` | Stores a GitHub token and a commit name and email for every machine |
 | `t3modal service [install\|uninstall]` | Runs the service in the foreground, or installs or removes its launchd agent |
 | `t3modal mcp [headers]` | Prints how to add the MCP server to Claude Code and Codex |
+
+## Pair T3 Code
+
+`t3modal create` prints a pairing link for the new machine and copies it to the clipboard. `t3modal pair <name>` makes a new one the same way. A link pairs one T3 Code install and expires after 15 minutes.
+
+1. In T3 Code, open Settings, then Connections.
+2. Click "Add environment" and choose "Remote link".
+3. Paste the link into Host. T3 Code fills in the pairing code from it.
+4. Click "Add environment".
+
+T3 Code then talks to the machine through its proxy on `127.0.0.1`. The pairing lasts until `t3modal pair <name> --revoke` or `t3modal delete <name>`. Several T3 Code installs can pair with one machine. While the machine sleeps, T3 Code shows an error that says to run `t3modal wake <name>`.
 
 ## Use it from an agent
 

@@ -16,6 +16,8 @@ import {
 import type { MachineView, ResizeView, SettingsView } from "../machines/index.ts";
 import { MAX_ENV_BYTES, envProblem, envSecrets } from "../projects/env.ts";
 import type { AddProjectResult } from "../projects/index.ts";
+import type { PairingLink } from "../proxy/hub.ts";
+import type { RevokeResult } from "../proxy/tokens.ts";
 import { resolveCliApiPort, resolveStateDir, runServiceUntilSignal } from "../service.ts";
 import { readApiToken } from "../state/index.ts";
 import { budgetReachedSentence, formatUsd, withSentence } from "../messages.ts";
@@ -41,6 +43,8 @@ export type CliOptions = {
   runService?: () => Promise<void>;
   /** For tests only. How long project add waits for the service. Defaults to 20 minutes. */
   projectAddDeadlineMs?: number;
+  /** Puts text on the clipboard. Defaults to pbcopy. */
+  clipboard?: (text: string) => Promise<void>;
 };
 
 const USAGE = `Usage: t3modal <command> [options]
@@ -54,6 +58,7 @@ Commands:
   t3modal resize <name> <size>
   t3modal settings <name> [--rerun-commands on|off]
   t3modal delete <name> [--anyway]
+  t3modal pair <name> [--revoke]
   t3modal project add <name> <repo> [--env <file>]
   t3modal budget [usd]
   t3modal accounts claude
@@ -155,8 +160,31 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
 
     if (parsedCommand.kind === "create") {
       io.stdout("Preparing image\n");
-      const created = await client.request<MachineView>("POST", "/machines", parsedCommand.body);
+      const created = await client.request<MachineView & { pairingLink?: PairingLink | null }>(
+        "POST",
+        "/machines",
+        parsedCommand.body,
+      );
       io.stdout(formatMachineDetail(created, clock()));
+      if (created.pairingLink) {
+        const copied = await copyLink(created.pairingLink.url, opts.clipboard);
+        io.stdout(formatPairingLink(created.name, created.pairingLink.url, copied));
+      } else {
+        io.stdout(`${created.name} has no pairing link yet. Run "t3modal pair ${created.name}" to make one.\n`);
+      }
+      return 0;
+    }
+
+    if (parsedCommand.kind === "pair") {
+      const path = `/machines/${encodeURIComponent(parsedCommand.name)}/pair`;
+      if (parsedCommand.revoke) {
+        const result = await client.request<RevokeResult>("DELETE", path);
+        io.stdout(formatRevoke(parsedCommand.name, result));
+        return 0;
+      }
+      const link = await client.request<PairingLink>("POST", path);
+      const copied = await copyLink(link.url, opts.clipboard);
+      io.stdout(formatPairingLink(parsedCommand.name, link.url, copied));
       return 0;
     }
 
@@ -261,6 +289,7 @@ type ParsedApiCommand =
   | { kind: "resize"; name: string; size: string }
   | { kind: "settings"; name: string; rerunCommands?: boolean }
   | { kind: "delete"; name: string; anyway: boolean }
+  | { kind: "pair"; name: string; revoke: boolean }
   | { kind: "budget"; monthlyUsd?: number }
   | ProjectAddCommand
   | { kind: "accounts-claude" }
@@ -300,6 +329,9 @@ function parseApiCommand(command: string, args: readonly string[]): ParsedApiCom
   }
   if (command === "delete") {
     return { kind: "delete", ...parseDeleteArgs(args) };
+  }
+  if (command === "pair") {
+    return { kind: "pair", ...parsePairArgs(args) };
   }
   if (command === "accounts") {
     return parseAccountsArgs(args);
@@ -486,6 +518,66 @@ function parseWakeArgs(args: readonly string[]): { name: string; force: boolean 
     throw new CliUsageError("wake requires a machine name: t3modal wake <name> [--force]");
   }
   return { name, force };
+}
+
+function parsePairArgs(args: readonly string[]): { name: string; revoke: boolean } {
+  let name: string | null = null;
+  let revoke = false;
+  for (const arg of args) {
+    if (arg === "--revoke") {
+      revoke = true;
+    } else if (arg.startsWith("-")) {
+      throw new CliUsageError(`Unknown option "${arg}" for pair`);
+    } else if (name === null) {
+      name = arg;
+    } else {
+      throw new CliUsageError(`Unexpected argument "${arg}" for pair`);
+    }
+  }
+  if (name === null) {
+    throw new CliUsageError("pair requires a machine name: t3modal pair <name> [--revoke]");
+  }
+  return { name, revoke };
+}
+
+const PASTE_HINT =
+  'In T3 Code, open Settings, then Connections. Click "Add environment", choose "Remote link" and paste the link into Host.';
+
+/** The pairing link, whether it reached the clipboard, and where to paste it. */
+function formatPairingLink(name: string, url: string, copied: boolean): string {
+  const clipboard = copied ? "It's on the clipboard." : "Copying it to the clipboard failed, so copy it from here.";
+  return `Pairing link for ${name}:\n  ${url}\n${clipboard} It pairs one T3 Code install and expires in 15 minutes.\n${PASTE_HINT}\n`;
+}
+
+/** Copies the link, and says whether that worked. A failed copy never fails the command. */
+async function copyLink(url: string, clipboard: ((text: string) => Promise<void>) | undefined): Promise<boolean> {
+  try {
+    await (clipboard ?? copyWithPbcopy)(url);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function formatRevoke(name: string, result: RevokeResult): string {
+  const again = "Each T3 Code install must pair again.";
+  if (result.corrupt) {
+    return `The saved pairings for ${name} were corrupt, so they are cleared. ${again}\n`;
+  }
+  if (result.removed === 0) {
+    return `${name} had no pairings.\n`;
+  }
+  return `Removed ${result.removed} ${result.removed === 1 ? "pairing" : "pairings"} from ${name}. ${again}\n`;
+}
+
+/** Copies through pbcopy's stdin, so the link never sits on a command line. */
+async function copyWithPbcopy(text: string): Promise<void> {
+  const proc = Bun.spawn(["pbcopy"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
+  proc.stdin.write(text);
+  await proc.stdin.end();
+  if ((await proc.exited) !== 0) {
+    throw new Error("pbcopy failed");
+  }
 }
 
 function parseSleepArgs(args: readonly string[]): { name: string } {

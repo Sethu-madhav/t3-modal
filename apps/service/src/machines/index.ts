@@ -657,6 +657,8 @@ export class MachineRuntime {
     this.deletedIds.add(record.id);
     await this.secrets.delete(secretKeys.machineSecret(record.id));
     await this.secrets.delete(secretKeys.upstreamToken(record.id));
+    // T3 Code's pairings die with the machine, even when the delete didn't come through the API.
+    await this.secrets.delete(secretKeys.proxyTokens(record.id));
     this.endpoints.delete(record.id);
     this.controllerStates.delete(record.id);
     this.daemonStatuses.delete(record.id);

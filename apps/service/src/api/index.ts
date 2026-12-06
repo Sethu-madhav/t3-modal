@@ -27,12 +27,24 @@ import {
 import { envSecrets } from "../projects/env.ts";
 import { ProjectEnvNotWrittenError, ProjectError, type Projects } from "../projects/index.ts";
 import { McpServer } from "../mcp/index.ts";
+import { ProxyNotRunningError, type PairingLink } from "../proxy/hub.ts";
+import type { RevokeResult } from "../proxy/tokens.ts";
 import { BodyTooLargeError, MAX_LOCAL_API_BODY_BYTES, readBodyText } from "./body.ts";
 
 export { MAX_LOCAL_API_BODY_BYTES };
 
+/** The machines' proxies, as the API uses them. ProxyHub implements it. */
+export type LocalApiProxies = {
+  /** Starts a proxy for each machine in state.json that lacks one. */
+  sync(): void;
+  pair(machineId: string): PairingLink;
+  revoke(machineId: string): Promise<RevokeResult>;
+  remove(machineId: string): Promise<void>;
+};
+
 export type LocalApiOptions = {
   runtime: MachineRuntime;
+  proxies?: LocalApiProxies;
   accounts?: Accounts;
   projects?: Projects;
   apiToken: string;
@@ -61,6 +73,25 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
     throw new Error("local API token must not be empty");
   }
   const expectedDigest = sha256(`Bearer ${opts.apiToken}`);
+  const log = opts.log ?? (() => {});
+
+  /**
+   * A new machine's first pairing link, or null. A failed pairing never fails the create, and
+   * `t3modal pair` makes a link later. The log names only the error's kind, never a code.
+   */
+  const firstPairingLink = (machineId: string, name: string): PairingLink | null => {
+    if (opts.proxies === undefined) {
+      return null;
+    }
+    try {
+      opts.proxies.sync();
+      return opts.proxies.pair(machineId);
+    } catch (err) {
+      const kind = err instanceof Error ? err.name : typeof err;
+      log(`couldn't make a pairing link for ${name}: ${kind}. Run "t3modal pair ${name}" to try again.`);
+      return null;
+    }
+  };
 
   /** Answers one request that already passed the Origin, Host and token checks. */
   const route = async (req: Request): Promise<Response> => {
@@ -119,7 +150,16 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
           t3Version: body.t3Version,
           force: body.force,
         });
-        return jsonResponse(201, created);
+        return jsonResponse(201, { ...created, pairingLink: firstPairingLink(created.id, created.name) });
+      }
+
+      const pairMatch = /^\/machines\/([^/]+)\/pair$/.exec(pathname);
+      if ((method === "POST" || method === "DELETE") && pairMatch !== null && opts.proxies !== undefined) {
+        const machine = opts.runtime.get(decodeSegment(pairMatch[1]!));
+        if (method === "POST") {
+          return jsonResponse(200, opts.proxies.pair(machine.id));
+        }
+        return jsonResponse(200, await opts.proxies.revoke(machine.id));
       }
 
       const wakeMatch = /^\/machines\/([^/]+)\/wake$/.exec(pathname);
@@ -200,7 +240,15 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
           const queryAnyway = url.searchParams.get("anyway");
           const anyway =
             body.anyway === true || queryAnyway === "true" || queryAnyway === "1";
+          const { id, name } = opts.runtime.get(nameOrId);
           await opts.runtime.delete(nameOrId, { anyway });
+          try {
+            await opts.proxies?.remove(id);
+          } catch (err) {
+            // The machine is gone, so the delete stands. A restart's sync never starts its proxy again.
+            const kind = err instanceof Error ? err.name : typeof err;
+            log(`deleted ${name}, but stopping its proxy failed: ${kind}. Restart the service to stop it.`);
+          }
           return jsonResponse(200, { deleted: true });
         }
       }
@@ -375,6 +423,9 @@ function errorResponse(err: unknown, secrets: readonly string[]): Response {
   }
   if (err instanceof MachineNotFoundError || err instanceof NotFoundError) {
     return jsonResponse(404, { error: "not_found", message: redactSecrets(err.message, secrets) });
+  }
+  if (err instanceof ProxyNotRunningError) {
+    return jsonResponse(409, { error: err.code, message: err.message });
   }
   if (err instanceof AgentWorkingError) {
     return jsonResponse(409, { error: "agent_working", message: redactSecrets(err.message, secrets) });

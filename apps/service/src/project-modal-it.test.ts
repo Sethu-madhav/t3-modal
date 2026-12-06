@@ -183,7 +183,8 @@ describe("real-Modal project add", () => {
         const createIo = makeIo();
         const createCode = await runCli(
           ["create", machineName, "--size", "small", "--t3-version", T3_VERSION, "--force"],
-          { env: cliEnv, io: createIo.io },
+          // create copies its pairing link, which must not land on the clipboard of whoever runs the test.
+          { env: cliEnv, io: createIo.io, clipboard: async () => {} },
         );
         logIt(`create exited ${createCode} in ${seconds(tCreate)}`);
         if (createCode !== 0) {

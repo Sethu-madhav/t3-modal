@@ -14,6 +14,8 @@ import type { GitHubClient } from "./github/index.ts";
 import { BunKeychain, DEFAULT_KEYCHAIN_SERVICE, secretKeys, type SecretStore } from "./keychain/index.ts";
 import { MachineRuntime } from "./machines/index.ts";
 import { Notices, serviceNotifier, type Notifier } from "./notices/index.ts";
+import { ProxyHub } from "./proxy/hub.ts";
+import { ProxyTokens } from "./proxy/tokens.ts";
 import {
   DEFAULT_API_PORT,
   ensureApiToken,
@@ -123,7 +125,15 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
 
   const accounts = new Accounts({ cloud, log, stateStore, notices, ...(opts.github ? { github: opts.github } : {}) });
   const projects = new Projects({ runtime, daemon: opts.projectsDaemon ?? httpDaemon, log });
-  const server: LocalApiServer = startLocalApi({ runtime, accounts, projects, apiToken, port: config.apiPort, log });
+  // One proxy per machine, each on the machine's own port, for T3 Code (§10.2).
+  const proxies = new ProxyHub({
+    list: () => stateStore.load().machines.map(({ id, name, port }) => ({ id, name, port })),
+    machines: runtime,
+    tokens: new ProxyTokens({ secrets, log }),
+    log,
+  });
+  proxies.sync();
+  const server: LocalApiServer = startLocalApi({ runtime, accounts, projects, proxies, apiToken, port: config.apiPort, log });
   const portFile = join(stateDir, "api-port");
   writeAtomic(portFile, `${server.port}\n`, 0o600);
 
@@ -164,6 +174,7 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
       stopExpiryChecks();
       timers.clearInterval(budgetTimer);
       server.stop();
+      proxies.stop();
       try {
         rmSync(portFile, { force: true });
       } catch {

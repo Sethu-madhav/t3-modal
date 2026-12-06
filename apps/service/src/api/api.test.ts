@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DaemonError, DaemonLockedOutError } from "../daemon/index.ts";
 import { ResizeQueuedError } from "../machines/index.ts";
+import { ProxyNotRunningError, type PairingLink } from "../proxy/hub.ts";
+import type { RevokeResult } from "../proxy/tokens.ts";
 import { MAX_LOCAL_API_BODY_BYTES, startLocalApi, type LocalApiServer } from "./index.ts";
 import { makeFakeDeps } from "./fake-deps.ts";
 
@@ -322,5 +324,186 @@ describe("Local API", () => {
       error: "resize_queued",
       message: "The new size large is queued for dev and applies at its next sleep. Draining it now failed: boom",
     });
+  });
+});
+
+describe("Local API pairing", () => {
+  let dir: string;
+  let server: LocalApiServer | null = null;
+  const token = "tok-pair";
+  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  const LINK: PairingLink = { url: "http://127.0.0.1:4773/pair#token=code-abc", expiresAt: 1_700_000_900_000 };
+
+  /** A fake proxy hub that records each call in order. */
+  function fakeProxies() {
+    const calls: string[] = [];
+    let pairError: Error | null = null;
+    let revokeResult: RevokeResult = { removed: 2, corrupt: false };
+    let removeError: Error | null = null;
+    return {
+      calls,
+      failRemove(err: Error) {
+        removeError = err;
+      },
+      failPair(err: Error) {
+        pairError = err;
+      },
+      setRevokeResult(result: RevokeResult) {
+        revokeResult = result;
+      },
+      sync() {
+        calls.push("sync");
+      },
+      pair(machineId: string): PairingLink {
+        calls.push(`pair ${machineId}`);
+        if (pairError !== null) throw pairError;
+        return LINK;
+      },
+      async revoke(machineId: string): Promise<RevokeResult> {
+        calls.push(`revoke ${machineId}`);
+        return revokeResult;
+      },
+      async remove(machineId: string): Promise<void> {
+        calls.push(`remove ${machineId}`);
+        if (removeError !== null) throw removeError;
+      },
+    };
+  }
+
+  function start(proxies = fakeProxies()) {
+    const deps = makeFakeDeps(dir);
+    const logs: string[] = [];
+    server = startLocalApi({ runtime: deps.runtime, proxies, apiToken: token, port: 0, log: (line) => logs.push(line) });
+    return { deps, proxies, logs, base: `http://127.0.0.1:${server.port}` };
+  }
+
+  async function create(base: string, name = "dev"): Promise<Response> {
+    return fetch(`${base}/machines`, { method: "POST", headers, body: JSON.stringify({ name }) });
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "t3modal-api-pair-"));
+  });
+
+  afterEach(() => {
+    server?.stop();
+    server = null;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("POST /machines/:name/pair answers a new pairing link for the machine", async () => {
+    const { base, proxies } = start();
+    const created = (await (await create(base)).json()) as { id: string };
+    proxies.calls.length = 0;
+
+    const res = await fetch(`${base}/machines/dev/pair`, { method: "POST", headers });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual(LINK);
+    expect(proxies.calls).toEqual([`pair ${created.id}`]);
+  });
+
+  test("pairing an unknown machine answers 404 not_found and asks the hub nothing", async () => {
+    const { base, proxies } = start();
+
+    const res = await fetch(`${base}/machines/nope/pair`, { method: "POST", headers });
+
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({ error: "not_found" });
+    expect(proxies.calls).toEqual([]);
+  });
+
+  test("pairing a machine whose proxy isn't running answers 409 proxy_not_running with the hub's message", async () => {
+    const proxies = fakeProxies();
+    const { base } = start(proxies);
+    await create(base);
+    proxies.failPair(new ProxyNotRunningError("dev's proxy isn't running, because port 4773 is in use."));
+
+    const res = await fetch(`${base}/machines/dev/pair`, { method: "POST", headers });
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error: "proxy_not_running",
+      message: "dev's proxy isn't running, because port 4773 is in use.",
+    });
+  });
+
+  test("DELETE /machines/:name/pair revokes and answers how many tokens it removed", async () => {
+    const proxies = fakeProxies();
+    const { base } = start(proxies);
+    const created = (await (await create(base)).json()) as { id: string };
+    proxies.setRevokeResult({ removed: 0, corrupt: true });
+
+    const res = await fetch(`${base}/machines/dev/pair`, { method: "DELETE", headers });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ removed: 0, corrupt: true });
+    expect(proxies.calls).toContain(`revoke ${created.id}`);
+  });
+
+  test("POST /machines starts the new machine's proxy, then answers a pairing link with the machine", async () => {
+    const { base, proxies } = start();
+
+    const res = await create(base);
+
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { id: string; name: string; pairingLink: PairingLink };
+    expect(body.name).toBe("dev");
+    expect(body.pairingLink).toEqual(LINK);
+    expect(proxies.calls).toEqual(["sync", `pair ${body.id}`]);
+  });
+
+  test("a create whose pairing fails still answers 201, with pairingLink null and a fixed log line", async () => {
+    const proxies = fakeProxies();
+    proxies.failPair(new Error("code-abc leaked"));
+    const { base, logs } = start(proxies);
+
+    const res = await create(base);
+
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { name: string; pairingLink: PairingLink | null };
+    expect(body.name).toBe("dev");
+    expect(body.pairingLink).toBeNull();
+    expect(logs.some((line) => line.includes("dev") && line.includes("pair"))).toBe(true);
+    expect(logs.join("\n")).not.toContain("code-abc");
+  });
+
+  test("deleting a machine removes it from the hub after the runtime deletes it", async () => {
+    const { base, proxies, deps } = start();
+    const created = (await (await create(base)).json()) as { id: string };
+    proxies.calls.length = 0;
+
+    const res = await fetch(`${base}/machines/dev?anyway=true`, { method: "DELETE", headers });
+
+    expect(res.status).toBe(200);
+    expect(proxies.calls).toEqual([`remove ${created.id}`]);
+    expect(deps.runtime.list()).toEqual([]);
+  });
+
+  test("a delete whose proxy cleanup fails still answers deleted, and logs a fixed line", async () => {
+    const proxies = fakeProxies();
+    const { base, logs, deps } = start(proxies);
+    await create(base);
+    proxies.failRemove(new Error("keychain said secret-xyz"));
+
+    const res = await fetch(`${base}/machines/dev?anyway=true`, { method: "DELETE", headers });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ deleted: true });
+    expect(deps.runtime.list()).toEqual([]);
+    expect(logs).toContain("deleted dev, but stopping its proxy failed: Error. Restart the service to stop it.");
+    expect(logs.join("\n")).not.toContain("secret-xyz");
+  });
+
+  test("a delete the runtime refuses leaves the hub alone", async () => {
+    const { base, proxies, deps } = start();
+    await create(base);
+    proxies.calls.length = 0;
+    deps.setWorkingThreads(1);
+
+    const res = await fetch(`${base}/machines/dev`, { method: "DELETE", headers });
+
+    expect(res.status).toBe(409);
+    expect(proxies.calls).toEqual([]);
   });
 });
