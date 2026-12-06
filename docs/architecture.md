@@ -30,7 +30,7 @@ t3modal runs cloud machines for T3 Code in the user's own Modal workspace. This 
 | CLI | The Mac. It is the same `t3modal` binary as the service | Calls the local API | [§8.2](../implementation.md#82-local-api-and-cli) |
 | MCP server | Inside the laptop service, at `POST /mcp` on the local API's port | Gives coding agents 7 tools that call the local API | [§8.3](../implementation.md#83-mcp-server) |
 | Proxy | Not built. [#27](https://github.com/Sethu-madhav/t3-modal/issues/27) to [#30](https://github.com/Sethu-madhav/t3-modal/issues/30) | Will give T3 Code one stable localhost port per machine and answer from the capture while the machine sleeps | [§10](../implementation.md#10-proxy-pairing-and-capture) |
-| Controller | The user's Modal workspace, as the Python app `t3modal-controller` | Creates, wakes, saves and ends sandboxes. Its timer runs due wakes, checkpoints, rollovers, cleanup and cost reads every minute, with the laptop open or closed | [§6](../implementation.md#6-the-controller-modalcontrollerapppy) |
+| Controller | The user's Modal workspace, as the Python app `t3modal-controller` | Creates and wakes machines, saves them, and ends their sandboxes. Its timer runs due wakes, checkpoints, rollovers, cleanup and cost reads every minute, with the laptop open or closed | [§6](../implementation.md#6-the-controller-modalcontrollerapppy) |
 | Sandbox | Modal, named `m-<machineId>` on the VM runtime | One run of a machine, from a wake to the next sleep. Modal ends it after 24 hours | [§7.1](../implementation.md#71-base-image), [ADR 0004](adr/0004-vm-runtime-for-every-machine.md) |
 | `init.sh` | Each sandbox, as its first process under `tini` | Restores T3's database backup after a fresh boot, exports credentials and the git identity, and restarts T3, the daemon and `dockerd` when they exit | [§7.2](../implementation.md#72-initsh-the-supervisor) |
 | Daemon | Each sandbox, on port 3774 | Decides when the machine is idle, drives standby and sleep, backs up T3's database, sends heartbeats, starts rollovers, provisions T3 and adds projects | [§7.3](../implementation.md#73-the-daemon-appsdaemon) |
@@ -57,7 +57,7 @@ The laptop reaches T3 and the daemon through Modal connect-token URLs, never pub
 
 ### Sleep
 
-The daemon decides when the machine sleeps, so a machine sleeps even with the laptop closed. It checks every 5 seconds whether something holds the machine: a working agent, CPU load, a keep-awake or work due within 5 minutes.
+The daemon decides when the machine sleeps, so a machine sleeps even with the laptop closed. It checks every 5 seconds whether something holds the machine. A working agent, CPU load, a keep-awake and work due within 5 minutes each hold it.
 
 1. After 5 idle minutes, the machine goes into standby. The sandbox stays up, and Modal bills about its small request of 0.25 cores and 1 GiB.
 2. After 1 hour of standby, the daemon drains, records the commands running in T3's terminals and asks the controller to sleep the machine.
@@ -85,7 +85,7 @@ A checkpoint saves the disk while the machine keeps running, so a sandbox that d
 
 ### Rollover
 
-Modal ends a sandbox after 24 hours without a snapshot. So t3modal rolls the machine over first: a sleep and an immediate wake.
+Modal ends a sandbox after 24 hours without a snapshot. So t3modal rolls the machine over first, with a sleep and an immediate wake.
 
 | Sandbox age | What happens |
 |---|---|
@@ -119,9 +119,9 @@ These checks need a person, a Mac, T3 Code, and real GitHub and Claude accounts.
 | Reopening T3 Code doesn't wake a sleeping machine | [#27](https://github.com/Sethu-madhav/t3-modal/issues/27), [#29](https://github.com/Sethu-madhav/t3-modal/issues/29), [#30](https://github.com/Sethu-madhav/t3-modal/issues/30) | |
 | A private repo clones | None | |
 | Claude Code signs in, in both modes | [#32](https://github.com/Sethu-madhav/t3-modal/issues/32), for one machine's own sign-in | |
-| Docker runs a container on a machine, and its images survive a disk sleep | None | |
-| Resize works while idle and while working | None | |
-| Delete works while working | None | |
+| Docker runs a container on a machine, and its images survive a disk sleep | [#27](https://github.com/Sethu-madhav/t3-modal/issues/27), to run the container from T3 Code | |
+| Resize works while idle and while working | [#27](https://github.com/Sethu-madhav/t3-modal/issues/27), to give the machine work through T3 Code | |
+| Delete works while working | [#27](https://github.com/Sethu-madhav/t3-modal/issues/27), to give the machine work through T3 Code | |
 | A rollover completes | None | |
 | A memory restore keeps a running dev server | [#27](https://github.com/Sethu-madhav/t3-modal/issues/27), to start the server from a T3 terminal | |
 | The budget blocks a wake, and `--force` overrides it | None | |

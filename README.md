@@ -4,7 +4,7 @@
 
 Cloud machines for [T3 Code](https://t3.codes) running on [Modal](https://modal.com) Sandboxes.
 
-A machine sleeps when no one uses it and wakes when someone does, so it costs money only while it works. Everything runs in your own Modal workspace under your own Modal login. There is no hosted service in between.
+A machine sleeps when no one uses it, so it costs money only while it works. Until the proxy wakes machines for T3 Code in [#28](https://github.com/Sethu-madhav/t3-modal/issues/28), a machine wakes on `t3modal wake` or when its scheduled work is due. Everything runs in your own Modal workspace under your own Modal login. There is no hosted service in between.
 
 ## Status
 
@@ -13,7 +13,7 @@ A machine sleeps when no one uses it and wakes when someone does, so it costs mo
 
 What works today:
 
-- The controller in your Modal workspace. It creates, wakes, saves and ends sandboxes, and its timer runs every minute for due wakes, checkpoints, rollovers, cleanup and costs.
+- The controller in your Modal workspace. It creates and wakes machines, saves them, and ends their sandboxes. Its timer runs every minute for due wakes, checkpoints, rollovers, cleanup and costs.
 - The daemon on each machine. It decides when the machine is idle, takes it through standby to a memory sleep or a disk sleep, backs up T3's database, and reruns recorded terminal commands after a fresh boot.
 - The laptop service and the `t3modal` CLI, with a launchd agent, the Keychain and macOS notifications.
 - The MCP server, for coding agents on your laptop.
@@ -24,7 +24,7 @@ What isn't built yet:
 
 | Missing | Issue |
 |---|---|
-| A setup command that installs everything on a clean Mac | [#25](https://github.com/Sethu-madhav/t3-modal/issues/25) |
+| `t3modal setup` is not built. It will install everything on a clean Mac | [#25](https://github.com/Sethu-madhav/t3-modal/issues/25) |
 | The localhost proxy, pairing with T3 Code and chatting through it | [#27](https://github.com/Sethu-madhav/t3-modal/issues/27) |
 | Waking a sleeping machine when T3 Code sends it a message | [#28](https://github.com/Sethu-madhav/t3-modal/issues/28) |
 | Saving the capture while a machine drains | [#29](https://github.com/Sethu-madhav/t3-modal/issues/29) |
@@ -32,7 +32,7 @@ What isn't built yet:
 | Signing in one machine with its own Claude Code or GitHub login | [#32](https://github.com/Sethu-madhav/t3-modal/issues/32) |
 | Getting a new daemon onto machines that already exist | [#59](https://github.com/Sethu-madhav/t3-modal/issues/59) |
 
-The pairing and log commands in [implementation.md §8.2](implementation.md#82-local-api-and-cli) come with #27.
+`t3modal pair` and `t3modal logs` from [implementation.md §8.2](implementation.md#82-local-api-and-cli) are not built either. Pairing comes with #27, and no issue covers the log command yet.
 
 ## Cost warning
 
@@ -52,7 +52,7 @@ What a machine costs while it is awake:
 - An agent waits on the model's API for most of a turn. A machine that averages 0.3 cores and 2 GiB costs about $0.09 an hour.
 - After 5 idle minutes the machine goes into standby, which costs about $0.06 an hour at the request. After 1 hour of standby it sleeps.
 - A machine you forget about while it is idle costs about $0.06 for its 5 idle minutes and 1 hour of standby, and then it sleeps on its own.
-- These keep a machine awake: an agent that is working, a process using more than 0.5 cores, and a keep-awake on the daemon. CPU load holds a machine for at most 30 minutes after its last use.
+- An agent that is working keeps a machine awake. So does the machine using more than 0.5 cores on average, or a keep-awake on the daemon. CPU load holds a machine for at most 30 minutes after its last use.
 - A `default` machine that something keeps busy at its full limit costs $18.23 a day. One held in standby all month costs about $43.
 
 The budget:
@@ -81,8 +81,11 @@ You need macOS, [Bun](https://bun.sh), [uv](https://docs.astral.sh/uv/) and a [M
    ```sh
    bun install --frozen-lockfile
    bun run build:service
+   mkdir -p ~/.local/bin
    cp dist/t3modal ~/.local/bin/t3modal
    ```
+
+   If `command -v t3modal` prints nothing, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` and open a new terminal.
 
 2. Sign in to Modal with the controller's pinned `modal`. The command opens your browser:
 
@@ -91,7 +94,7 @@ You need macOS, [Bun](https://bun.sh), [uv](https://docs.astral.sh/uv/) and a [M
    uv run --locked modal token new
    ```
 
-3. Create the 2 Secrets the controller needs. Python makes each key and writes it to a JSON file created with umask 077, so only you can read it. The steps delete each file right after use. No secret goes on a command line or into your shell history:
+3. Create the 2 Secrets the controller needs. Run steps 3 and 4 in the same shell, because both use `$dir`. Python makes each key and writes it to a JSON file created with umask 077, so only you can read it. Step 3 deletes the HMAC key's file once Modal has the key. Step 4 deletes the admin token's file once the Keychain has it. No secret goes on a command line or into your shell history:
 
    ```sh
    dir="$(mktemp -d)"
@@ -111,6 +114,12 @@ You need macOS, [Bun](https://bun.sh), [uv](https://docs.astral.sh/uv/) and a [M
 
    The first time the service reads the token, macOS may ask whether `t3modal` can use the Keychain item.
 
+   If a command in step 3 or 4 fails, remove the folder before you start again, so no admin token stays in it:
+
+   ```sh
+   rm -rf "$dir"
+   ```
+
 5. Deploy the controller. It creates the Volume and Dicts it needs:
 
    ```sh
@@ -119,11 +128,11 @@ You need macOS, [Bun](https://bun.sh), [uv](https://docs.astral.sh/uv/) and a [M
 
    The deploy prints the API's URL, which ends in `.modal.run`.
 
-6. Tell the service where the controller is. Put the URL from step 5 in `~/.t3modal/state.json`:
+6. Tell the service where the controller is. On a first install, put the URL from step 5 in a new `~/.t3modal/state.json`. `noclobber` makes the write fail if the file already exists, so it never replaces your machines' records. If it fails, set `controllerUrl` in the existing file instead:
 
    ```sh
    mkdir -p ~/.t3modal
-   printf '{"controllerUrl": "%s"}\n' 'https://<your-workspace>--t3modal-controller-api.modal.run' >~/.t3modal/state.json
+   (set -o noclobber && printf '{"controllerUrl": "%s"}\n' 'https://<your-workspace>--t3modal-controller-api.modal.run' >~/.t3modal/state.json)
    ```
 
    Machines get T3 0.1.10 unless you add `"t3Version"` to the same file.
@@ -150,7 +159,7 @@ You need macOS, [Bun](https://bun.sh), [uv](https://docs.astral.sh/uv/) and a [M
 | Command | What it does |
 |---|---|
 | `t3modal create <name> [--size small\|default\|large] [--t3-version <ver>] [--force]` | Creates a machine and waits until it runs. The first machine on a new T3 version builds an image, which takes 1 to 3 minutes |
-| `t3modal list` | Each machine's power state, size and local URL, and the hours until an awake machine's rollover |
+| `t3modal list` | Each machine's power state, size and local URL, and the hours until an awake machine's rollover. The proxy will serve the local URL once [#27](https://github.com/Sethu-madhav/t3-modal/issues/27) is built |
 | `t3modal status [name]` | What `list` shows, plus each machine's cost this month. Without a name, it adds the month's total and the controller's own cost |
 | `t3modal wake <name> [--force]` | Wakes a machine. `--force` wakes it past the budget |
 | `t3modal sleep <name>` | Asks the daemon to sleep the machine now. A machine that is working refuses |
@@ -197,6 +206,12 @@ Delete the machines first. Stopping the controller before that leaves their imag
    t3modal delete <name>
    ```
 
+   Then check from `modal/controller` that no t3modal sandbox still runs. Controller functions that are winding down can show for a minute or so, so check again if any do:
+
+   ```sh
+   uv run --locked modal container list
+   ```
+
 2. Stop the service and remove its launchd agent:
 
    ```sh
@@ -219,9 +234,10 @@ Delete the machines first. Stopping the controller before that leaves their imag
 
    `t3modal-claude` exists only if you ran `t3modal accounts claude`, and `t3modal-github` only if you ran `t3modal accounts github`.
 
-4. Remove the laptop's files and Keychain items. The service keeps the admin token, each machine secret and each upstream T3 token in the Keychain under the service name `dev.t3modal`. Delete them in Keychain Access, then remove the folder:
+4. Remove the laptop's files and Keychain items. The service keeps the admin token, each machine secret and each upstream T3 token in the Keychain under the service name `dev.t3modal`. The loop deletes one item of that service at a time until none is left, and touches no other service:
 
    ```sh
+   while security delete-generic-password -s dev.t3modal >/dev/null 2>&1; do :; done
    rm -r ~/.t3modal ~/.local/bin/t3modal
    ```
 

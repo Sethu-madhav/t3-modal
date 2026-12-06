@@ -5,8 +5,17 @@ import { runCli } from "./cli/index.ts";
 
 const README = join(import.meta.dir, "..", "..", "..", "README.md");
 
-/** Subcommands that are part of the command's name, so `project add` and `accounts github` are two commands. */
+/**
+ * Subcommands that are part of the command's name, so `project add` and `accounts github` are two
+ * commands. Add a new command group here when the CLI gets one.
+ */
 const GROUPS = new Set(["project", "accounts"]);
+
+/**
+ * Commands that implementation.md §8.2 plans and the CLI doesn't have yet. The README may name one
+ * only in inline code, on lines that say it is not built. Remove a command from here once it's built.
+ */
+const PLANNED = new Set(["setup", "pair", "logs"]);
 
 /** The commands in text such as "t3modal accounts github [--git-identity ...]", as "accounts github". */
 function commandsIn(text: string): Set<string> {
@@ -25,6 +34,15 @@ function codeIn(markdown: string): string {
   return [...fenced, ...inline].join("\n");
 }
 
+/** The commands the markdown names that help lacks, less planned ones it marks not built on every line that names them. */
+function unknownCommands(markdown: string, help: ReadonlySet<string>): string[] {
+  const fenced = commandsIn([...markdown.matchAll(/```[^\n]*\n([\s\S]*?)```/g)].map((m) => m[1]).join("\n"));
+  const lines = markdown.replace(/```[\s\S]*?```/g, "").split("\n");
+  const markedNotBuilt = (command: string) =>
+    !fenced.has(command) && lines.every((line) => !commandsIn(codeIn(line)).has(command) || /not built/i.test(line));
+  return [...commandsIn(codeIn(markdown))].filter((c) => !help.has(c) && !(PLANNED.has(c) && markedNotBuilt(c)));
+}
+
 async function helpCommands(): Promise<Set<string>> {
   let out = "";
   const code = await runCli(["--help"], { io: { stdout: (t) => (out += t), stderr: () => {} } });
@@ -33,10 +51,14 @@ async function helpCommands(): Promise<Set<string>> {
 }
 
 describe("README commands", () => {
-  test("every t3modal command the README names is listed in the CLI's help", async () => {
+  test("every t3modal command the README names is listed in the CLI's help, or marked not built", async () => {
+    expect(unknownCommands(readFileSync(README, "utf8"), await helpCommands())).toEqual([]);
+  });
+
+  test("no command the README marks not built is in the CLI's help", async () => {
     const help = await helpCommands();
-    const unknown = [...commandsIn(codeIn(readFileSync(README, "utf8")))].filter((c) => !help.has(c));
-    expect(unknown).toEqual([]);
+    const named = commandsIn(codeIn(readFileSync(README, "utf8")));
+    expect([...PLANNED].filter((c) => named.has(c) && help.has(c))).toEqual([]);
   });
 
   test("every command in the CLI's help appears in the README", async () => {
@@ -63,5 +85,28 @@ describe("how the README check reads commands", () => {
 
   test("accounts with no subcommand is its own command", () => {
     expect([...commandsIn("t3modal accounts")]).toEqual(["accounts"]);
+  });
+});
+
+describe("planned commands in the README", () => {
+  const help = new Set(["wake"]);
+
+  test("a planned command passes when every line that names it says not built", () => {
+    const markdown = "`t3modal pair <name>` is not built yet.\n\nRun `t3modal wake dev`. `t3modal logs` is Not built either.\n";
+    expect(unknownCommands(markdown, help)).toEqual([]);
+  });
+
+  test("a planned command fails when one line names it without saying not built", () => {
+    const markdown = "`t3modal pair <name>` is not built yet.\n\nThen run `t3modal pair dev`.\n";
+    expect(unknownCommands(markdown, help)).toEqual(["pair"]);
+  });
+
+  test("a planned command in a fenced block fails, since a reader would run it", () => {
+    const markdown = "`t3modal setup` is not built yet.\n\n```sh\nt3modal setup\n```\n";
+    expect(unknownCommands(markdown, help)).toEqual(["setup"]);
+  });
+
+  test("a command outside the planned list fails even when marked not built", () => {
+    expect(unknownCommands("`t3modal deploy` is not built yet.\n", help)).toEqual(["deploy"]);
   });
 });
