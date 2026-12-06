@@ -103,7 +103,7 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
 
   const accounts = new Accounts({ cloud, log, stateStore, ...(opts.github ? { github: opts.github } : {}) });
   const projects = new Projects({ runtime, daemon: opts.projectsDaemon ?? httpDaemon, log });
-  const server: LocalApiServer = startLocalApi({ runtime, accounts, projects, apiToken, port: config.apiPort });
+  const server: LocalApiServer = startLocalApi({ runtime, accounts, projects, apiToken, port: config.apiPort, log });
   const portFile = join(stateDir, "api-port");
   writeAtomic(portFile, `${server.port}\n`, 0o600);
 

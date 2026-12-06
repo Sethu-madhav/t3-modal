@@ -641,7 +641,7 @@ State that isn't secret lives in `~/.t3modal/state.json`, written atomically.
 
 ### 8.2 Local API and CLI
 
-The local API listens on `127.0.0.1` only, defaulting to port `3775` and writing its bound port to `~/.t3modal/api-port` while running. Every request needs a token from `~/.t3modal/api-token`, mode 0600. Requests with a browser `Origin` header are rejected, so web pages can't call it.
+The local API listens on `127.0.0.1` only, defaulting to port `3775` and writing its bound port to `~/.t3modal/api-port` while running. Every request needs a token from `~/.t3modal/api-token`, mode 0600. Requests with a browser `Origin` header get 403 `forbidden_origin`, so web pages can't call it. A `Host` other than `127.0.0.1:<port>` or `localhost:<port>` gets 403 `forbidden_host`, which stops a page that points its own DNS name at `127.0.0.1`.
 
 The `t3modal` binary is both the service and the CLI. A machine name is one word, because commands take it as an argument. It has 1 to 40 lowercase letters, digits and hyphens, and doesn't start with a hyphen. The controller refuses any other name with 400 `invalid_name`. Commands:
 
@@ -682,7 +682,33 @@ A Tauri tray later becomes another client of the same local API.
 
 ### 8.3 MCP server
 
-The MCP server keeps t3boat's tool names, so agents' prompts carry over: `create_machine`, `list_machines`, `wake_machine`, `sleep_machine`, `resize_machine`, `delete_machine`, `add_project`. `wake_machine` takes a `force` flag. `add_project` takes the machine, the repo and the `.env` contents, and calls `POST /machines/:name/projects` (§8.2). The server listens on localhost, checks `Host` and `Origin`, and calls the local API.
+The MCP server keeps t3boat's tool names, so agents' prompts carry over: `create_machine`, `list_machines`, `wake_machine`, `sleep_machine`, `resize_machine`, `delete_machine`, `add_project`. `add_project` takes the machine, the repo and the `.env` contents, and calls `POST /machines/:name/projects` (§8.2). The server lists the other six tools now. `add_project` comes in the second part of #36.
+
+The server is `apps/service/src/mcp`. It answers `POST /mcp` on the local API's own port, behind the same `Origin`, `Host` and token checks (§8.2):
+- It speaks MCP's Streamable HTTP transport in its stateless form. Each POST carries one JSON-RPC message and gets one JSON answer. It opens no SSE stream and keeps no session, so GET and DELETE get 405.
+- It speaks protocol versions `2025-11-25`, `2025-06-18` and `2025-03-26`. `initialize` offers `2025-06-18` to a client that asks for another one. A request whose `MCP-Protocol-Version` header names another version gets 400.
+- A notification, or a reply from the client, gets 202 with no body. Malformed JSON gets 400 with JSON-RPC error -32700. A message that isn't JSON-RPC 2.0, or whose `id` isn't a string or an integer, gets 400 with -32600 before anything runs. An unknown method gets -32601, and an unknown tool gets -32602. No error repeats an argument's value, and an odd tool or argument name isn't repeated either.
+- A JSON array is a batch, which version `2025-03-26` allows. The server takes a request with no `MCP-Protocol-Version` header to be `2025-03-26`, as that version says. It answers a batch with an array that leaves out notifications and replies, or with 202 when nothing is left. An empty batch gets 400 with -32600. Under the later versions, which dropped batches, a batch gets 400 with -32600.
+- An unexpected failure gets 500 with -32603 `internal error` and no detail. The log names only the error's type, since its message could repeat what the request carried.
+- The server is written by hand, with no MCP SDK. The SDK would add 17 packages to a service that has none (§15.3).
+
+Each tool checks its arguments against its input schema, then calls the local API in the same process, so it gets the same status, code and redaction as the CLI. A missing, mistyped or unknown argument is a tool error that names the argument but never its value. `machine` must be a machine name or a controller id such as `m_0123456789ab`, and `name` must be a machine name (§8.2). So an empty name, `.` or `..` never becomes a different route. A refusal with no message says which tool failed and the local API's code.
+
+| Tool | Arguments | Local API call |
+|---|---|---|
+| `list_machines` | none | `GET /machines?refresh=1` |
+| `create_machine` | `name`, `size`, `force` | `POST /machines` |
+| `wake_machine` | `machine`, `force` | `POST /machines/:name/wake` |
+| `sleep_machine` | `machine` | `POST /machines/:name/sleep` |
+| `resize_machine` | `machine`, `size` | `POST /machines/:name/resize` |
+| `delete_machine` | `machine`, `discard` | `DELETE /machines/:name`, with `anyway` set from `discard` |
+
+`machine` is a name or an id. `size` is `small`, `default` or `large`. A success answers with a sentence on the machine's state and its view as JSON. `list_machines` answers with the views as JSON.
+
+A refusal is a tool result with `isError` set and a plain message:
+- A budget refusal starts with the same sentence the CLI prints, from `apps/service/src/messages.ts`. It ends by telling the agent to call the same tool with `force` true.
+- A resize whose wake was skipped says why, and when to call `wake_machine`.
+- `delete_machine` carries MCP's `destructiveHint`, and its description tells the agent to ask the user first. It takes no confirming argument, since an agent could fill one in as easily as it calls the tool. While an agent works on the machine, it refuses and says to pass `discard` true, t3boat's name for the CLI's `--anyway`.
 
 ### 8.4 Notifications
 
@@ -984,7 +1010,7 @@ Steps, each skipped if already done:
 | T3, port 3773 | Anyone with the connect URL and its token | Modal answers 401 to any request without the connect token. Behind it, T3's own pairing and bearer tokens. The sandbox opens no public tunnel |
 | Daemon, port 3774 | Anyone with the connect URL and its token | Modal's connect token, then the machine secret, 256 bits, compared in constant time. A fixed list of operations. A lockout after repeated failures. No arbitrary commands in release builds |
 | Controller API | Anyone with the URL | The admin token for laptop calls. Signed requests with timestamp and nonce for daemon calls. A machine secret works only for that machine's sleep, heartbeat and operations |
-| Local API and MCP server | Programs on the laptop | Bound to `127.0.0.1`. A token file with mode 0600. Requests with a browser `Origin` are rejected |
+| Local API and MCP server | Programs on the laptop | Bound to `127.0.0.1`. A token file with mode 0600. Requests with a browser `Origin`, or a `Host` other than the loopback address and port, are rejected |
 | Proxy ports | Programs on the laptop | Bound to `127.0.0.1`. T3 Code must pair, and the proxy checks its tokens |
 | Laptop secrets | The local user | The Keychain (§8.5) |
 | Snapshots | The user's Modal workspace | They contain repos and on-disk credentials. Deleting a machine deletes its images. A memory snapshot expires 7 days after its chain began, since Modal SDK 1.6.4 can't delete one |
