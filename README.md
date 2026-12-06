@@ -51,6 +51,24 @@ t3modal splits the work across three parts:
 - **Agent & GitHub credentials:** v1 targets macOS laptops and **Claude Code** (via `claude setup-token` shared across machines, or per-machine login) plus **GitHub** (fine-grained personal access token by default, or per-machine device login), with git identity synced at boot.
 - **CLI & MCP server:** Manage machines from `t3modal` (`setup`, `create`, `list`, `status`, `wake`, `sleep`, `resize`, `delete`, `pair`, `project add`, `accounts`, `budget`, `logs`) or via MCP tools (`create_machine`, `list_machines`, `wake_machine`, `sleep_machine`, `resize_machine`, `delete_machine`, `add_project`).
 
+## Use it from an agent
+
+The laptop service serves its MCP tools at `http://127.0.0.1:3775/mcp`. It needs the local API token, which `t3modal mcp headers` prints as an `Authorization` header. Both Claude Code and Codex can run that command for the header, so the token never sits in their config. Run `t3modal mcp` to print these lines with your service's port. The `t3modal` binary must be on your `PATH`.
+
+Claude Code, through its `headersHelper` field:
+
+```sh
+claude mcp add-json --scope user t3modal '{"type":"http","url":"http://127.0.0.1:3775/mcp","headersHelper":"t3modal mcp headers"}'
+```
+
+Codex, in `~/.codex/config.toml`, through its `http_headers_helper` key:
+
+```toml
+[mcp_servers.t3modal]
+url = "http://127.0.0.1:3775/mcp"
+http_headers_helper = "t3modal mcp headers"
+```
+
 ## Sizing & cost warning
 
 > [!WARNING]

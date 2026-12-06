@@ -661,6 +661,7 @@ The `t3modal` binary is both the service and the CLI. A machine name is one word
 | `t3modal budget [usd]` | Shows or sets the monthly budget, with the spend this month and its share of the budget. It shows the UTC day of the month's first refused wake, if any. `usd` must be digits with an optional decimal part, such as `5` or `7.50`. The CLI refuses anything else, including `$5`, before it calls the service. The shell turns `$5` into an empty word |
 | `t3modal logs [name]` | Service logs, or a machine's daemon log |
 | `t3modal service [install\|uninstall]` | Runs the foreground laptop service, or installs and removes its launchd agent |
+| `t3modal mcp [headers]` | Prints how to add the MCP server to Claude Code and Codex. `headers` prints the local API token as an `Authorization` header, for those clients to run (§8.3) |
 
 `t3modal project add` and the local API route `POST /machines/:name/projects {repo, env}` share one step, `Projects.add` in `apps/service/src/projects`, which the MCP server's `add_project` reaches through the same route (§8.3):
 - `env` is optional. It must be at most 16 KiB of UTF-8 with no control characters but tab, LF and CR, the daemon's own rule (§7.3). A `.env` that breaks it gets 400 `invalid_env` before anything wakes. The CLI checks the file the same way, refuses a file that isn't UTF-8 or can't be read, and calls nothing.
@@ -682,7 +683,7 @@ A Tauri tray later becomes another client of the same local API.
 
 ### 8.3 MCP server
 
-The MCP server keeps t3boat's tool names, so agents' prompts carry over: `create_machine`, `list_machines`, `wake_machine`, `sleep_machine`, `resize_machine`, `delete_machine`, `add_project`. `add_project` takes the machine, the repo and the `.env` contents, and calls `POST /machines/:name/projects` (§8.2). The server lists the other six tools now. `add_project` comes in the second part of #36.
+The MCP server keeps t3boat's tool names, so agents' prompts carry over: `create_machine`, `list_machines`, `wake_machine`, `sleep_machine`, `resize_machine`, `delete_machine`, `add_project`. `add_project` takes the machine, the repo and the `.env` contents, and calls `POST /machines/:name/projects` (§8.2).
 
 The server is `apps/service/src/mcp`. It answers `POST /mcp` on the local API's own port, behind the same `Origin`, `Host` and token checks (§8.2):
 - It speaks MCP's Streamable HTTP transport in its stateless form. Each POST carries one JSON-RPC message and gets one JSON answer. It opens no SSE stream and keeps no session, so GET and DELETE get 405.
@@ -702,14 +703,25 @@ Each tool checks its arguments against its input schema, then calls the local AP
 | `sleep_machine` | `machine` | `POST /machines/:name/sleep` |
 | `resize_machine` | `machine`, `size` | `POST /machines/:name/resize` |
 | `delete_machine` | `machine`, `discard` | `DELETE /machines/:name`, with `anyway` set from `discard` |
+| `add_project` | `machine`, `repo`, `env` | `POST /machines/:name/projects` |
 
-`machine` is a name or an id. `size` is `small`, `default` or `large`. A success answers with a sentence on the machine's state and its view as JSON. `list_machines` answers with the views as JSON.
+`machine` is a name or an id. `size` is `small`, `default` or `large`. A success answers with a sentence on the machine's state and its view as JSON. `list_machines` answers with the views as JSON. `add_project` answers with the project's path, and the `.env`'s path, size and mode when it wrote one.
 
 A refusal is a tool result with `isError` set and a plain message:
-- A budget refusal starts with the same sentence the CLI prints, from `apps/service/src/messages.ts`. It ends by telling the agent to call the same tool with `force` true.
+- A budget refusal starts with the same sentence the CLI prints, from `apps/service/src/messages.ts`. It ends by telling the agent to call the same tool with `force` true. For `add_project`, it says to call `wake_machine` with `force` true first.
+- An `add_project` whose `.env` wasn't written says the project was added and to call it again with the same arguments. So do a clone that may still run after 15 minutes and any failure after the clone started. No answer, error or log line repeats the `.env`, since the local API has already removed it (§8.2).
 - A resize whose wake was skipped says why, and when to call `wake_machine`.
 - A sleep the daemon refused or cancelled because the machine was working gives the CLI's sentence from `messages.ts` (§9.3). It ends by telling the agent to call `sleep_machine` again in a minute.
 - `delete_machine` carries MCP's `destructiveHint`, and its description tells the agent to ask the user first. It takes no confirming argument, since an agent could fill one in as easily as it calls the tool. While an agent works on the machine, it refuses and says to pass `discard` true, t3boat's name for the CLI's `--anyway`.
+
+Calls that take minutes, such as a create, a wake or an `add_project`, would outlast some clients. Codex gives up on a tool call after 60 s, and Claude Code's idle window for HTTP servers is 5 minutes. So a call waits at most 40 s:
+- When its answer comes in time, the tool answers as usual.
+- Otherwise it answers "still running" and says to call `list_machines`. The call goes on in the service.
+- When it ends, the service logs how it ended. It keeps the result in memory for that machine: the tool, when it ended, and whether it worked, with its first line of text. `list_machines` shows it as the machine's `lastBackgroundCall`. The next tool call on that machine starts its answer with the result, then forgets it.
+- While a `create_machine`, `wake_machine`, `resize_machine` or `add_project` runs for a machine, the same tool on the same machine answers "still running" at once and starts nothing. Other tools on that machine reach the local API, which refuses what conflicts.
+- A machine is matched by the name or id the call gave, so a call by id doesn't report a result kept under the name. A restart of the service forgets every result.
+
+MCP clients send the local API token. `t3modal mcp headers` prints it as `{"Authorization":"Bearer …"}`. Claude Code runs that command through the `headersHelper` field of its MCP config, at each connection, as documented at https://code.claude.com/docs/en/mcp under "Use dynamic headers for custom authentication". Codex runs it through its `http_headers_helper` key, a string command it runs in a shell. So the token never sits in a client's config file, and the 0600 token file still keeps other macOS users from calling the server. `t3modal mcp` prints both configs with the service's port.
 
 ### 8.4 Notifications
 

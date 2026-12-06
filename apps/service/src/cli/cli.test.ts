@@ -882,3 +882,57 @@ describe("CLI commands against a live loopback local API", () => {
     expect(help.stdout()).toContain("t3modal resize");
   });
 });
+
+describe("t3modal mcp", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "t3modal-cli-mcp-"));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("mcp headers prints the bearer header from the token file", async () => {
+    const token = ensureApiToken(dir);
+    const cap = captureIo();
+    const code = await runCli(["mcp", "headers"], { env: { T3MODAL_STATE_DIR: dir }, io: cap.io });
+    expect(code).toBe(0);
+    expect(cap.stderr()).toBe("");
+    expect(JSON.parse(cap.stdout())).toEqual({ Authorization: `Bearer ${token}` });
+  });
+
+  test("mcp headers fails with a plain message when there is no token file", async () => {
+    const cap = captureIo();
+    const code = await runCli(["mcp", "headers"], { env: { T3MODAL_STATE_DIR: dir }, io: cap.io });
+    expect(code).toBe(1);
+    expect(cap.stdout()).toBe("");
+    expect(cap.stderr()).toBe(
+      `API token file not found at ${join(dir, "api-token")}. Start the service with "t3modal service install" first.\n`,
+    );
+  });
+
+  test("mcp prints how to add the server to Claude Code and Codex, with the service's port and no token", async () => {
+    const token = ensureApiToken(dir);
+    const cap = captureIo();
+    const code = await runCli(["mcp"], { env: { T3MODAL_STATE_DIR: dir, T3MODAL_API_PORT: "4123" }, io: cap.io });
+    expect(code).toBe(0);
+    expect(cap.stdout()).toContain(
+      `claude mcp add-json --scope user t3modal '{"type":"http","url":"http://127.0.0.1:4123/mcp","headersHelper":"t3modal mcp headers"}'`,
+    );
+    expect(cap.stdout()).toContain(
+      '[mcp_servers.t3modal]\nurl = "http://127.0.0.1:4123/mcp"\nhttp_headers_helper = "t3modal mcp headers"\n',
+    );
+    expect(cap.stdout()).not.toContain(token);
+
+    const bad = captureIo();
+    expect(await runCli(["mcp", "token"], { env: { T3MODAL_STATE_DIR: dir }, io: bad.io })).toBe(1);
+    expect(bad.stderr()).toBe('Unknown mcp command "token". Run "t3modal mcp" or "t3modal mcp headers".\n');
+
+    const extra = captureIo();
+    expect(await runCli(["mcp", "headers", "--json"], { env: { T3MODAL_STATE_DIR: dir }, io: extra.io })).toBe(1);
+    expect(extra.stdout()).toBe("");
+    expect(extra.stderr()).toBe('Unknown mcp command "headers --json". Run "t3modal mcp" or "t3modal mcp headers".\n');
+  });
+});
