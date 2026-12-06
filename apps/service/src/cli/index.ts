@@ -18,6 +18,7 @@ import { MAX_ENV_BYTES, envProblem, envSecrets } from "../projects/env.ts";
 import type { AddProjectResult } from "../projects/index.ts";
 import { resolveCliApiPort, resolveStateDir, runServiceUntilSignal } from "../service.ts";
 import { readApiToken } from "../state/index.ts";
+import { budgetReachedSentence, formatUsd } from "../messages.ts";
 
 const SANDBOX_LIMIT_MS = 24 * 3600_000;
 
@@ -1023,10 +1024,6 @@ function formatMachineDetail(machine: MachineView, nowMs: number): string {
   return `${lines.join("\n")}\n`;
 }
 
-function formatUsd(usd: number): string {
-  return `$${usd.toFixed(2)}`;
-}
-
 function formatBudget(report: BudgetReport): string {
   const spent = `Spent this month: ${formatUsd(report.spentUsd)}`;
   const lines = [
@@ -1073,7 +1070,7 @@ function formatCliError(err: unknown, command: ParsedApiCommand | null): string 
     const forced = forcedCommand(command);
     if (err.code === "budget_exceeded" && forced !== null && typeof spentUsd === "number" && typeof monthlyUsd === "number") {
       return (
-        `The ${formatUsd(monthlyUsd)} monthly budget is reached, with ${formatUsd(spentUsd)} spent this month. ` +
+        `${budgetReachedSentence(monthlyUsd, spentUsd)} ` +
         `Run "t3modal ${forced.args} --force" to ${forced.verb} ${forced.name} anyway` +
         (command?.kind === "project-add" ? ", then run this command again." : ".")
       );

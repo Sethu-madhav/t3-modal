@@ -26,8 +26,10 @@ import {
 } from "../machines/index.ts";
 import { envSecrets } from "../projects/env.ts";
 import { ProjectEnvNotWrittenError, ProjectError, type Projects } from "../projects/index.ts";
+import { McpServer } from "../mcp/index.ts";
+import { BodyTooLargeError, MAX_LOCAL_API_BODY_BYTES, readBodyText } from "./body.ts";
 
-export const MAX_LOCAL_API_BODY_BYTES = 64 * 1024;
+export { MAX_LOCAL_API_BODY_BYTES };
 
 export type LocalApiOptions = {
   runtime: MachineRuntime;
@@ -43,13 +45,6 @@ export type LocalApiServer = {
   stop(): void;
 };
 
-class BodyTooLargeError extends Error {
-  constructor() {
-    super(`request body exceeds ${MAX_LOCAL_API_BODY_BYTES} bytes`);
-    this.name = "BodyTooLargeError";
-  }
-}
-
 class BadRequestError extends Error {
   constructor(message: string) {
     super(message);
@@ -63,178 +58,204 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
   }
   const expectedDigest = sha256(`Bearer ${opts.apiToken}`);
 
+  /** Answers one request that already passed the Origin, Host and token checks. */
+  const route = async (req: Request): Promise<Response> => {
+    const url = new URL(req.url);
+    const pathname = url.pathname;
+    const method = req.method;
+    // Values the request carries that no answer may repeat, such as a token being stored.
+    const secrets = [opts.apiToken];
+
+    try {
+      if (method === "GET" && pathname === "/health") {
+        return jsonResponse(200, { ok: true });
+      }
+
+      if (method === "GET" && pathname === "/machines") {
+        if (url.searchParams.get("refresh") === "1") {
+          await opts.runtime.pollControllerOnce();
+          await opts.runtime.pollDaemonsOnce();
+        }
+        return jsonResponse(200, { machines: opts.runtime.list() });
+      }
+
+      if (method === "GET" && pathname === "/budget") {
+        return jsonResponse(200, await opts.runtime.budget());
+      }
+
+      if (method === "GET" && pathname === "/usage") {
+        return jsonResponse(200, await opts.runtime.usage());
+      }
+
+      if (method === "PUT" && pathname === "/budget") {
+        const body = await readJsonObject(req, true);
+        if (typeof body.monthlyUsd !== "number") {
+          throw new BadRequestError("monthlyUsd must be a number");
+        }
+        return jsonResponse(200, await opts.runtime.setBudget(body.monthlyUsd));
+      }
+
+      if (method === "POST" && pathname === "/machines") {
+        const body = await readJsonObject(req, true);
+        if (typeof body.name !== "string") {
+          throw new BadRequestError("name must be a string");
+        }
+        if (body.size !== undefined && typeof body.size !== "string") {
+          throw new BadRequestError("size must be a string");
+        }
+        if (body.t3Version !== undefined && typeof body.t3Version !== "string") {
+          throw new BadRequestError("t3Version must be a string");
+        }
+        if (body.force !== undefined && typeof body.force !== "boolean") {
+          throw new BadRequestError("force must be a boolean");
+        }
+        const created = await opts.runtime.create({
+          name: body.name,
+          size: body.size as Size | undefined,
+          t3Version: body.t3Version,
+          force: body.force,
+        });
+        return jsonResponse(201, created);
+      }
+
+      const wakeMatch = /^\/machines\/([^/]+)\/wake$/.exec(pathname);
+      if (method === "POST" && wakeMatch !== null) {
+        const nameOrId = decodeSegment(wakeMatch[1]!);
+        const body = await readJsonObject(req, false);
+        if (body.force !== undefined && typeof body.force !== "boolean") {
+          throw new BadRequestError("force must be a boolean");
+        }
+        const woken = await opts.runtime.wake(nameOrId, { force: body.force });
+        return jsonResponse(200, woken);
+      }
+
+      const sleepMatch = /^\/machines\/([^/]+)\/sleep$/.exec(pathname);
+      if (method === "POST" && sleepMatch !== null) {
+        const nameOrId = decodeSegment(sleepMatch[1]!);
+        const slept = await opts.runtime.sleep(nameOrId);
+        return jsonResponse(200, slept);
+      }
+
+      const resizeMatch = /^\/machines\/([^/]+)\/resize$/.exec(pathname);
+      if (method === "POST" && resizeMatch !== null) {
+        const nameOrId = decodeSegment(resizeMatch[1]!);
+        const body = await readJsonObject(req, true);
+        if (typeof body.size !== "string") {
+          throw new BadRequestError("size must be a string");
+        }
+        const resized = await opts.runtime.resize(nameOrId, body.size);
+        return jsonResponse(200, resized);
+      }
+
+      const projectsMatch = /^\/machines\/([^/]+)\/projects$/.exec(pathname);
+      if (method === "POST" && projectsMatch !== null && opts.projects !== undefined) {
+        const machine = decodeSegment(projectsMatch[1]!);
+        const body = await readJsonObject(req, true);
+        if (body.env !== undefined && typeof body.env !== "string") {
+          throw new BadRequestError("env must be a string");
+        }
+        if (typeof body.env === "string") {
+          secrets.push(...envSecrets(body.env));
+        }
+        if (typeof body.repo !== "string") {
+          throw new BadRequestError("repo must be a string");
+        }
+        const added = await opts.projects.add({ machine, repo: body.repo, env: body.env as string | undefined });
+        return jsonResponse(200, added);
+      }
+
+      const machineMatch = /^\/machines\/([^/]+)$/.exec(pathname);
+      if (machineMatch !== null) {
+        const nameOrId = decodeSegment(machineMatch[1]!);
+        if (method === "GET") {
+          if (url.searchParams.get("refresh") === "1") {
+            await opts.runtime.pollControllerOnce();
+            await opts.runtime.pollDaemonsOnce();
+          }
+          return jsonResponse(200, opts.runtime.get(nameOrId));
+        }
+        if (method === "DELETE") {
+          const body = await readJsonObject(req, false);
+          if (body.anyway !== undefined && typeof body.anyway !== "boolean") {
+            throw new BadRequestError("anyway must be a boolean");
+          }
+          const queryAnyway = url.searchParams.get("anyway");
+          const anyway =
+            body.anyway === true || queryAnyway === "true" || queryAnyway === "1";
+          await opts.runtime.delete(nameOrId, { anyway });
+          return jsonResponse(200, { deleted: true });
+        }
+      }
+
+      if (method === "PUT" && pathname === "/accounts/claude" && opts.accounts !== undefined) {
+        const body = await readJsonObject(req, true);
+        const token = requireToken(body, validateClaudeToken);
+        secrets.push(token);
+        await opts.accounts.setClaude(token);
+        return jsonResponse(200, {});
+      }
+
+      if (method === "PUT" && pathname === "/accounts/github" && opts.accounts !== undefined) {
+        const body = await readJsonObject(req, true);
+        const token = requireToken(body, validateGithubToken);
+        secrets.push(token);
+        const gitIdentity = body.gitIdentity ?? "github";
+        let stored;
+        if (gitIdentity === "github") {
+          stored = await opts.accounts.setGithub({ token, gitIdentity });
+        } else if (gitIdentity === "laptop") {
+          if (typeof body.name !== "string" || typeof body.email !== "string") {
+            throw new BadRequestError('name and email must be strings when gitIdentity is "laptop"');
+          }
+          stored = await opts.accounts.setGithub({ token, gitIdentity, name: body.name, email: body.email });
+        } else {
+          throw new BadRequestError('gitIdentity must be "github" or "laptop"');
+        }
+        return jsonResponse(200, stored);
+      }
+
+      return jsonResponse(404, { error: "not_found" });
+    } catch (err) {
+      return errorResponse(err, secrets);
+    }
+  };
+
+  const mcp = new McpServer({
+    // In process, so a tool gets the same status, code and redaction as the CLI, with no socket.
+    async callApi(method, path, body) {
+      const init: RequestInit = { method };
+      if (body !== undefined) {
+        init.headers = { "Content-Type": "application/json" };
+        init.body = JSON.stringify(body);
+      }
+      const res = await route(new Request(`http://127.0.0.1${path}`, init));
+      const text = await res.text();
+      return { status: res.status, body: text === "" ? {} : (JSON.parse(text) as Record<string, unknown>) };
+    },
+  });
+
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: opts.port,
     // Create and wake can take several minutes on a cold image build, so disable Bun's idle timeout.
     idleTimeout: 0,
-    async fetch(req): Promise<Response> {
+    async fetch(req, self): Promise<Response> {
       if (req.headers.has("origin")) {
         return jsonResponse(403, { error: "forbidden_origin" });
+      }
+      // A page that rebinds its own DNS name to 127.0.0.1 still sends its name as the Host.
+      const host = req.headers.get("host");
+      if (host !== `127.0.0.1:${self.port}` && host !== `localhost:${self.port}`) {
+        return jsonResponse(403, { error: "forbidden_host" });
       }
       const actualDigest = sha256(req.headers.get("authorization") ?? "");
       if (!timingSafeEqual(actualDigest, expectedDigest)) {
         return jsonResponse(401, { error: "unauthorized" });
       }
-
-      const url = new URL(req.url);
-      const pathname = url.pathname;
-      const method = req.method;
-      // Values the request carries that no answer may repeat, such as a token being stored.
-      const secrets = [opts.apiToken];
-
-      try {
-        if (method === "GET" && pathname === "/health") {
-          return jsonResponse(200, { ok: true });
-        }
-
-        if (method === "GET" && pathname === "/machines") {
-          if (url.searchParams.get("refresh") === "1") {
-            await opts.runtime.pollControllerOnce();
-            await opts.runtime.pollDaemonsOnce();
-          }
-          return jsonResponse(200, { machines: opts.runtime.list() });
-        }
-
-        if (method === "GET" && pathname === "/budget") {
-          return jsonResponse(200, await opts.runtime.budget());
-        }
-
-        if (method === "GET" && pathname === "/usage") {
-          return jsonResponse(200, await opts.runtime.usage());
-        }
-
-        if (method === "PUT" && pathname === "/budget") {
-          const body = await readJsonObject(req, true);
-          if (typeof body.monthlyUsd !== "number") {
-            throw new BadRequestError("monthlyUsd must be a number");
-          }
-          return jsonResponse(200, await opts.runtime.setBudget(body.monthlyUsd));
-        }
-
-        if (method === "POST" && pathname === "/machines") {
-          const body = await readJsonObject(req, true);
-          if (typeof body.name !== "string") {
-            throw new BadRequestError("name must be a string");
-          }
-          if (body.size !== undefined && typeof body.size !== "string") {
-            throw new BadRequestError("size must be a string");
-          }
-          if (body.t3Version !== undefined && typeof body.t3Version !== "string") {
-            throw new BadRequestError("t3Version must be a string");
-          }
-          if (body.force !== undefined && typeof body.force !== "boolean") {
-            throw new BadRequestError("force must be a boolean");
-          }
-          const created = await opts.runtime.create({
-            name: body.name,
-            size: body.size as Size | undefined,
-            t3Version: body.t3Version,
-            force: body.force,
-          });
-          return jsonResponse(201, created);
-        }
-
-        const wakeMatch = /^\/machines\/([^/]+)\/wake$/.exec(pathname);
-        if (method === "POST" && wakeMatch !== null) {
-          const nameOrId = decodeSegment(wakeMatch[1]!);
-          const body = await readJsonObject(req, false);
-          if (body.force !== undefined && typeof body.force !== "boolean") {
-            throw new BadRequestError("force must be a boolean");
-          }
-          const woken = await opts.runtime.wake(nameOrId, { force: body.force });
-          return jsonResponse(200, woken);
-        }
-
-        const sleepMatch = /^\/machines\/([^/]+)\/sleep$/.exec(pathname);
-        if (method === "POST" && sleepMatch !== null) {
-          const nameOrId = decodeSegment(sleepMatch[1]!);
-          const slept = await opts.runtime.sleep(nameOrId);
-          return jsonResponse(200, slept);
-        }
-
-        const resizeMatch = /^\/machines\/([^/]+)\/resize$/.exec(pathname);
-        if (method === "POST" && resizeMatch !== null) {
-          const nameOrId = decodeSegment(resizeMatch[1]!);
-          const body = await readJsonObject(req, true);
-          if (typeof body.size !== "string") {
-            throw new BadRequestError("size must be a string");
-          }
-          const resized = await opts.runtime.resize(nameOrId, body.size);
-          return jsonResponse(200, resized);
-        }
-
-        const projectsMatch = /^\/machines\/([^/]+)\/projects$/.exec(pathname);
-        if (method === "POST" && projectsMatch !== null && opts.projects !== undefined) {
-          const machine = decodeSegment(projectsMatch[1]!);
-          const body = await readJsonObject(req, true);
-          if (body.env !== undefined && typeof body.env !== "string") {
-            throw new BadRequestError("env must be a string");
-          }
-          if (typeof body.env === "string") {
-            secrets.push(...envSecrets(body.env));
-          }
-          if (typeof body.repo !== "string") {
-            throw new BadRequestError("repo must be a string");
-          }
-          const added = await opts.projects.add({ machine, repo: body.repo, env: body.env as string | undefined });
-          return jsonResponse(200, added);
-        }
-
-        const machineMatch = /^\/machines\/([^/]+)$/.exec(pathname);
-        if (machineMatch !== null) {
-          const nameOrId = decodeSegment(machineMatch[1]!);
-          if (method === "GET") {
-            if (url.searchParams.get("refresh") === "1") {
-              await opts.runtime.pollControllerOnce();
-              await opts.runtime.pollDaemonsOnce();
-            }
-            return jsonResponse(200, opts.runtime.get(nameOrId));
-          }
-          if (method === "DELETE") {
-            const body = await readJsonObject(req, false);
-            if (body.anyway !== undefined && typeof body.anyway !== "boolean") {
-              throw new BadRequestError("anyway must be a boolean");
-            }
-            const queryAnyway = url.searchParams.get("anyway");
-            const anyway =
-              body.anyway === true || queryAnyway === "true" || queryAnyway === "1";
-            await opts.runtime.delete(nameOrId, { anyway });
-            return jsonResponse(200, { deleted: true });
-          }
-        }
-
-        if (method === "PUT" && pathname === "/accounts/claude" && opts.accounts !== undefined) {
-          const body = await readJsonObject(req, true);
-          const token = requireToken(body, validateClaudeToken);
-          secrets.push(token);
-          await opts.accounts.setClaude(token);
-          return jsonResponse(200, {});
-        }
-
-        if (method === "PUT" && pathname === "/accounts/github" && opts.accounts !== undefined) {
-          const body = await readJsonObject(req, true);
-          const token = requireToken(body, validateGithubToken);
-          secrets.push(token);
-          const gitIdentity = body.gitIdentity ?? "github";
-          let stored;
-          if (gitIdentity === "github") {
-            stored = await opts.accounts.setGithub({ token, gitIdentity });
-          } else if (gitIdentity === "laptop") {
-            if (typeof body.name !== "string" || typeof body.email !== "string") {
-              throw new BadRequestError('name and email must be strings when gitIdentity is "laptop"');
-            }
-            stored = await opts.accounts.setGithub({ token, gitIdentity, name: body.name, email: body.email });
-          } else {
-            throw new BadRequestError('gitIdentity must be "github" or "laptop"');
-          }
-          return jsonResponse(200, stored);
-        }
-
-        return jsonResponse(404, { error: "not_found" });
-      } catch (err) {
-        return errorResponse(err, secrets);
+      if (new URL(req.url).pathname === "/mcp") {
+        return mcp.handle(req);
       }
+      return route(req);
     },
   });
 
@@ -269,43 +290,7 @@ function decodeSegment(raw: string): string {
 }
 
 async function readJsonObject(req: Request, required: boolean): Promise<Record<string, unknown>> {
-  const lengthHeader = req.headers.get("content-length");
-  if (lengthHeader !== null) {
-    const declared = Number(lengthHeader);
-    if (Number.isFinite(declared) && declared > MAX_LOCAL_API_BODY_BYTES) {
-      await req.body?.cancel().catch(() => {});
-      throw new BodyTooLargeError();
-    }
-  }
-
-  if (req.body === null) {
-    if (required) {
-      throw new BadRequestError("request body is required");
-    }
-    return {};
-  }
-
-  const reader = req.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      total += value.byteLength;
-      if (total > MAX_LOCAL_API_BODY_BYTES) {
-        await reader.cancel().catch(() => {});
-        throw new BodyTooLargeError();
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const text = Buffer.concat(chunks).toString("utf8").trim();
+  const text = (await readBodyText(req)).trim();
   if (text === "") {
     if (required) {
       throw new BadRequestError("request body is required");
