@@ -305,7 +305,7 @@ The behaviour is a per-machine setting, on by default. `t3modal settings <name> 
 
 ## 5. Architecture
 
-The proxy, its capture and `~/.t3modal/venv` aren't built yet (#25, #27 to #30). The README lists what works today.
+The proxy's wakes, its capture and `~/.t3modal/venv` aren't built yet (#25, #28 to #30). The README lists what works today.
 
 ```
                   User's Mac                                        User's Modal workspace
@@ -668,7 +668,7 @@ Provisioning installs only the daemon that `/opt/t3modal` holds. A machine that 
 ### 8.1 Parts
 
 One Bun process, started at login by a launchd agent, `~/Library/LaunchAgents/dev.t3modal.service.plist`. It holds:
-- The **proxy**, with one localhost port per machine (§10). It isn't built yet (#27 to #30). The service already gives each machine a port, but nothing listens on it.
+- The **proxy**, with one localhost port per machine (§10). T3 Code pairs with it and chats through it while the machine is awake. Waking a machine and answering from the capture come in #28 to #30.
 - The **machine runtime**: power states, wake, sleep, resize, polling (§9).
 - The **local API** on `127.0.0.1`, used by the CLI and the MCP server, and later by the tray.
 - The **MCP server**.
@@ -681,12 +681,12 @@ State that isn't secret lives in `~/.t3modal/state.json`, written atomically.
 
 The local API listens on `127.0.0.1` only, defaulting to port `3775` and writing its bound port to `~/.t3modal/api-port` while running. Every request needs a token from `~/.t3modal/api-token`, mode 0600. Requests with a browser `Origin` header get 403 `forbidden_origin`, so web pages can't call it. A `Host` other than `127.0.0.1:<port>` or `localhost:<port>` gets 403 `forbidden_host`, which stops a page that points its own DNS name at `127.0.0.1`.
 
-The `t3modal` binary is both the service and the CLI. `t3modal --help` lists the commands built so far. `setup`, `pair` and `logs` below aren't built yet. A machine name is one word, because commands take it as an argument. It has 1 to 40 lowercase letters, digits and hyphens, and doesn't start with a hyphen. The controller refuses any other name with 400 `invalid_name`. Commands:
+The `t3modal` binary is both the service and the CLI. `t3modal --help` lists the commands built so far. `setup` and `logs` below aren't built yet. A machine name is one word, because commands take it as an argument. It has 1 to 40 lowercase letters, digits and hyphens, and doesn't start with a hyphen. The controller refuses any other name with 400 `invalid_name`. Commands:
 
 | Command | What it does |
 |---|---|
 | `t3modal setup` | Setup and upgrades (§14). Not built yet, #25 |
-| `t3modal create <name> [--size small\|default\|large] [--t3-version <ver>] [--force]` | Creates a machine. `--t3-version` overrides the T3 version from `state.json`, 0.1.10 by default. `--force` overrides the budget block. Pairing it with T3 Code waits on the proxy, #27 |
+| `t3modal create <name> [--size small\|default\|large] [--t3-version <ver>] [--force]` | Creates a machine. `--t3-version` overrides the T3 version from `state.json`, 0.1.10 by default. `--force` overrides the budget block. It prints the new machine's pairing link. A failed pairing never fails the create, and the CLI then says to run `t3modal pair <name>` |
 | `t3modal list` | Power state, size, URLs, "restarts in X h" |
 | `t3modal status [name]` | What `list` shows, plus each machine's cost this month from `GET /usage`. That cost is the reported stats plus the estimate. Without a name, it ends with the controller's total for the month. That total counts deleted machines, and `status` names their share and the share of machines this laptop doesn't list. A last line gives the controller's own cost as an estimate outside the budget, or says it is unavailable. If the controller can't report usage, it still shows the machines and says the cost is unavailable |
 | `t3modal wake <name> [--force]` | Wakes a machine. `--force` overrides the budget block. A refused wake names the budget, the spend this month and the `--force` command. A refused create does the same |
@@ -694,7 +694,7 @@ The `t3modal` binary is both the service and the CLI. `t3modal --help` lists the
 | `t3modal resize <name> <size>` | §9.5 |
 | `t3modal settings <name> [--rerun-commands on\|off]` | Shows the machine's settings, or changes them, through the local API's `GET` and `PUT /machines/:name/settings`. A change calls the controller's `PUT /machines/{id}/settings` and applies from the machine's next fresh boot (§4.4). A value other than `on` or `off` exits 1 before any call |
 | `t3modal delete <name> [--anyway]` | §9.8 |
-| `t3modal pair <name>` | Prints a new pairing link, valid for 15 minutes, and copies it to the clipboard. Not built yet, #27 |
+| `t3modal pair <name> [--revoke]` | Prints a new pairing link, valid for 15 minutes and 1 pairing, and copies it to the clipboard through `pbcopy`'s stdin. When the copy fails, it still prints the link. `--revoke` ends every pairing of the machine and closes T3 Code's open sockets to it (§10.2) |
 | `t3modal project add <name> <repo> [--env <file>]` | Clones a repo through T3 and writes its `.env` |
 | `t3modal accounts github\|claude` | §11, §12 |
 | `t3modal budget [usd]` | Shows or sets the monthly budget, with the spend this month and its share of the budget. It shows the UTC day of the month's first refused wake, if any. `usd` must be digits with an optional decimal part, such as `5` or `7.50`. The CLI refuses anything else, including `$5`, before it calls the service. The shell turns `$5` into an empty word |
@@ -717,6 +717,12 @@ The `t3modal` binary is both the service and the CLI. `t3modal --help` lists the
 - On success it answers 200 `{machine, projectId, path, existing, env}`, where `env` is `{path, bytes}` or null. The CLI prints the project's path and the `.env`'s path, size and mode.
 - The CLI waits at most 20 minutes for the answer, longer than the service's longest wait. It turns off Bun's idle limit on the socket, so that deadline is the only one. When it passes, the CLI says the add may still finish on the machine and prints the command to run again.
 - The contents never reach a log line, an error or an answer. The service logs the folder and the byte count only. Every layer removes the whole contents, each line and each value from its errors, counting a line or value only at 8 characters or more, so short ones don't blank out common words. A value is also taken cut off at an inline ` #` comment and without its quotes. Each of these is also removed in its JSON-escaped form. The daemon client, `Projects.add`, the local API and the CLI each do this. When `Projects.add` removes something from an error, it throws a new error of the same kind, so the old stack, which repeats the message, goes nowhere.
+
+Pairing goes through 2 routes of the local API, which the hub of proxies in `apps/service/src/proxy/hub.ts` answers:
+- `POST /machines/:name/pair` answers `{url, expiresAt}`. A machine whose proxy couldn't take its port answers 409 `proxy_not_running`, naming the port.
+- `DELETE /machines/:name/pair` answers `{removed, corrupt}`.
+- `POST /machines` adds `pairingLink`, which is `{url, expiresAt}` or null. A failed pairing logs the error's kind and never fails the create.
+- `DELETE /machines/:name` stops the machine's proxy after the runtime deletes the machine.
 
 A Tauri tray later becomes another client of the same local API.
 
@@ -803,7 +809,7 @@ Delivery:
 
 ### 8.5 Secrets on the laptop
 
-The Keychain holds the controller's admin token, each machine secret and each upstream T3 token. Connect tokens change at every wake, so the service keeps them in memory only. After a 401 from Modal, it gets fresh ones from `POST /machines/{id}/endpoints` (ADR 0003). Phase 3 chose Bun's built-in `Bun.secrets` API, which calls macOS Keychain Services through the Security framework directly with 0 external dependencies and never runs the `security` command with a secret on a command line. Later, on Linux, the fallback is a file in `~/.t3modal/` with mode 0600.
+The Keychain holds the controller's admin token, each machine secret, each upstream T3 token and each machine's proxy token hashes (§10.2). Connect tokens change at every wake, so the service keeps them in memory only. After a 401 from Modal, it gets fresh ones from `POST /machines/{id}/endpoints` (ADR 0003). Phase 3 chose Bun's built-in `Bun.secrets` API, which calls macOS Keychain Services through the Security framework directly with 0 external dependencies and never runs the `security` command with a secret on a command line. Later, on Linux, the fallback is a file in `~/.t3modal/` with mode 0600.
 
 ---
 
@@ -818,7 +824,7 @@ Power states: `unknown`, `starting`, `running`, `standby`, `stopping`, `stopped`
 3. `POST {daemonUrl}/provision {t3Version, mintUpstream: true}`, which returns `{environmentId, upstreamToken}` (§7.4).
 4. Apply per-machine sign-ins if the user chose "this machine" mode, such as a GitHub device code or a Claude Code code paste (§11.3, §12.2). Credentials for all machines and the git identity come from the attached Secrets at every boot (§7.2).
 5. `POST /machines/{id}/checkpoint`. Until the first sleep, this snapshot is the only saved copy of the machine's T3 environment id and tokens.
-6. Assign the next free localhost port and save the record. The service does this in step 1 today. The pairing link below waits on the proxy, #27. Print the proxy's pairing link and copy it to the clipboard. The link lasts 15 minutes, and `t3modal pair` makes a new one. The user pastes it into T3 Code under Settings, Environments, Add environment (§10.2). In Phase 0, the `t3code://pair?pairingUrl=` deep link did nothing in T3 Code 0.1.11, so v1 doesn't use it.
+6. Start the machine's proxy on its port, and print the proxy's pairing link. The service assigned the port in step 1. The link lasts 15 minutes, and `t3modal pair` makes a new one and copies it. The user pastes it into T3 Code under Settings, Connections, "Add environment", "Remote link" (§10.2). In Phase 0, the `t3code://pair?pairingUrl=` deep link did nothing in T3 Code 0.1.11, so v1 doesn't use it.
 
 ### 9.2 Wake
 
@@ -933,7 +939,10 @@ If an agent is working, `t3modal delete` refuses unless given `--anyway`. Then i
 
 ## 10. Proxy, pairing and capture
 
-#27 builds pairing and forwarding, #28 Modal's answers and wakes, #29 the capture refresh, and #30 answering from the capture. So far `apps/service/src/proxy` holds the proxy's HTTP side and its token store. The service doesn't start it yet, and the WebSocket and `t3modal pair` come next in #27. Until then, nothing listens on a machine's port.
+#27 built pairing and forwarding while a machine is awake. #28 adds Modal's answers and wakes, #29 the capture refresh, and #30 answering from the capture. The code is in `apps/service/src/proxy`:
+- `index.ts` is one machine's proxy, for HTTP and WebSockets.
+- `tokens.ts` holds pairing codes and proxy tokens.
+- `hub.ts` runs one proxy per machine. The service starts it at startup and stops it at shutdown.
 
 ### 10.1 T3's protocol
 
@@ -945,23 +954,44 @@ t3boat's `docs/t3-protocol.md` describes how T3 Code talks to a T3 server. We us
 
 ### 10.2 Pairing and auth
 
-- The proxy listens on `127.0.0.1:<port>`, one port per machine.
+**Who can reach the proxy**
+- Each machine's proxy listens on `127.0.0.1:<port>`, the port the service gave it at create. A port that is in use is logged, and the other machines' proxies still start.
+- `Origin` must be missing, `t3code://app` or `t3code-dev://app`. Any other origin gets 403 `forbidden_origin`, so a web page can't call the proxy.
+- `Host` must be `127.0.0.1:<port>` or `localhost:<port>`. Any other host gets 403 `forbidden_host`, which stops a page that points its own DNS name at `127.0.0.1`.
+- T3 Code's renderer calls the proxy across origins, so the proxy answers CORS as T3 v0.1.10 does. A preflight gets 204 with T3's allowed methods and headers, without a token or a trip to the machine. Every answer to an allowed origin carries that origin in `Access-Control-Allow-Origin`, plus `Vary: Origin`.
+
+**Pairing**
 - T3 Code pairs with the proxy, not the machine. The proxy runs its own small auth server and issues T3 Code its own tokens, as t3boat does.
-- The proxy talks to the machine with the upstream token from provisioning, through the machine's connect URL.
+- The pairing link is `http://127.0.0.1:<port>/pair#token=<code>`. T3 Code cuts the URL back to its root and sends the code in the token exchange, `POST /oauth/token`.
+- A code is 32 random bytes in base64url. It works once and lasts 15 minutes. Unused codes live only in memory, so a service restart ends them.
+- The exchange answers a proxy token with `expires_in` of 10 years and T3's standard client scopes. A bad, used or expired code gets T3's own 401 `EnvironmentAuthInvalidError`. The log line names the machine and never holds the code.
+- The Keychain entry `machine:<id>:proxy-tokens` holds a JSON list of SHA-256 hashes, so a pairing survives a restart and the Keychain never holds a token. Several T3 Code installs can pair with one machine. The proxy compares hashes in constant time, keeps the list in memory after the first read, and serializes writes to the entry.
+- `t3modal pair <name> --revoke` removes every token and unused code of the machine and closes its open sockets with 1008. Deleting the machine does the same and stops its proxy. A corrupt entry is never overwritten by a pairing. The proxy answers 500 `proxy_tokens_corrupt`, naming `--revoke`, which clears it.
+
+**Routes**
+- The descriptor, `GET /.well-known/t3/environment`, and `POST /oauth/token` need no token. The descriptor's `label` becomes the machine's name, which T3 Code shows.
+- Every other route needs a valid proxy token as `Bearer`, in any case. Without one, T3's own 401 answers and nothing reaches the machine.
+- `POST /api/auth/websocket-ticket/rpc`, `/media` and the bare path answer the proxy's own ticket, which lasts 60 s and opens one socket. An `rpc` ticket opens only `/ws`, a `media` ticket only other paths, and a bare-path ticket either.
+- A sleeping machine gets 503 `machine_asleep`, whose message says to run `t3modal wake <name>`. Nothing wakes it. #28 changes the one call, `MachineRuntime.t3Upstream`, to wake it instead.
+
+**Forwarding**
+- The proxy talks to the machine with the upstream token from provisioning, through the machine's connect URL. T3 Code's `Authorization`, `Cookie`, `Origin`, `Host` and hop-by-hop headers stay at the proxy.
 - The proxy adds Modal's connect token to every upstream request as the `_modal_connect_token` query parameter. It can't use the `Authorization` header, because T3 uses that header for its own bearer token, and Phase 0 showed T3 then sees no session.
-- Modal answers a request that has the token in its query with a `_modal_connect_token` cookie. The proxy removes that `Set-Cookie` header, so T3 Code never holds Modal's token. A Phase 4 test checks this.
-- The proxy passes T3 Code's own query parameters through unchanged. T3's `/ws` answers 426 without `orchestrationProtocol=2`.
-- The proxy removes `_modal_connect_token` from any `Location` or `Content-Location` header. A URL on the machine's own host becomes relative, so T3 Code follows it to the proxy.
+- Modal answers a request that has the token in its query with a `_modal_connect_token` Set-Cookie. #27's real-Modal test saw it on direct calls. The proxy removes it, so T3 Code never holds Modal's token. T3's own cookies pass. It also removes the token from any `Location` or `Content-Location` header. A URL on the machine's own host there becomes relative, so T3 Code follows it to the proxy.
+- The proxy passes T3 Code's own query parameters through unchanged. T3's `/ws` answers 426 without `orchestrationProtocol=2`. Request bodies stream through, so they never sit whole in the service's memory.
 - A 401 from the connect URL whose body isn't T3's `EnvironmentAuthInvalidError` is Modal refusing its token. The proxy then fetches new connect tokens from the controller and answers 502 `upstream_unavailable`. T3's own 401 reaches T3 Code unchanged. #28 adds the retry.
-- T3 Code's renderer calls the proxy across origins, so the proxy answers CORS as T3 v0.1.10 does. A preflight gets 204 with T3's allowed methods and headers, without a token or a trip to the machine. Every answer to `t3code://app` or `t3code-dev://app` carries that origin in `Access-Control-Allow-Origin`, plus `Vary: Origin`.
-- Request bodies stream through the proxy. They never sit whole in the service's memory.
-- The proxy removes `directEndpoints` from the server's answers, so T3 Code never bypasses it for an address that changes at every wake.
+- A machine that gives no answer gets 502 `upstream_unreachable`. No answer or log line holds a URL, a token, a ticket or a code.
 
 ### 10.3 While the machine is awake
 
-The proxy forwards WebSocket messages both ways. When the upstream connection drops at a sleep or rollover, the proxy keeps T3 Code's connection open and switches to answering from the capture.
-
-In Phase 0, an idle WebSocket through a connect URL stayed open for 30 minutes and then answered a ping, so the proxy sends no keepalive pings. If the upstream connection drops while the machine is still running, the proxy reconnects at once and keeps T3 Code's connection open.
+- A WebSocket upgrade on any path needs an unused proxy ticket for that path in `wsTicket`. A socket can't send headers, so the ticket stands in for the proxy token.
+- For each socket from T3 Code, the proxy asks T3 for its own ticket of the same use, through the connect URL. A T3 without ticket uses gets asked at the bare path after a 404. Then the proxy opens its own socket to the same path, with T3 Code's other parameters, the connect token and no `frameParts`. T3 then sends each frame whole.
+- Frames from T3 Code go to T3 unchanged and in order. Frames that arrive before the upstream socket opens wait for it.
+- Frames from T3 go to T3 Code whole. T3 0.1.10 sends `directEndpoints` in its config, which #27's real-Modal test saw through a connect URL. The proxy removes it at any depth, so T3 Code never bypasses the proxy for an address that changes at every wake. Other frames pass byte for byte.
+- When the upstream socket drops, the proxy closes T3 Code's socket with 1012, and T3 Code reconnects. When T3 Code closes its socket, the proxy closes the upstream one.
+- In Phase 0, a connect URL once gave no answer right after a socket closed. So an upstream open that gets no answer is tried once more after 2 s. A refusal isn't tried again. A ticket request that Modal refuses with 401 fetches new connect tokens first, then closes T3 Code's socket with 1012.
+- In Phase 0, an idle WebSocket through a connect URL stayed open for 30 minutes and then answered a ping, so the proxy sends no protocol pings either way. T3 Code sends an RPC ping every 5 s, which flows through. A client that sends nothing for 120 s is dropped.
+- #29 and #30 change what happens when the upstream drops at a sleep or rollover. The proxy then keeps T3 Code's socket open and answers from the capture.
 
 ### 10.4 While the machine sleeps
 
@@ -1283,7 +1313,7 @@ Settled in the grilling round on 2026-11-19:
 | 29 | The budget counts gross sandbox cost. Unreported hours use the machine's 7-day average, or $0.10 an hour for a new machine | §6.5 |
 | 30 | The controller keeps connect tokens and refreshes them after a 401. The laptop keeps them in memory only | ADR 0003, §8.5 |
 | 31 | The proxy tells 404 "Sandbox not found", 401 and no answer apart | §9.4 |
-| 32 | No WebSocket keepalive pings. The proxy reconnects after a drop | §10.3 |
+| 32 | No WebSocket keepalive pings. After a drop, the proxy closes T3 Code's socket with 1012 so it reconnects | §10.3 |
 | 33 | The proxy removes Modal's token cookie | §10.2 |
 
 ---
@@ -1304,7 +1334,7 @@ t3-modal/
 ├─ apps/
 │  ├─ service/                  # laptop service and CLI, compiled to the t3modal binary
 │  │  └─ src/                   # accounts/, api/, cli/, cloud/, daemon/, github/, keychain/, launchd/, machines/, mcp/, notices/, projects/, state/
-│  │                             # proxy/ holds the proxy's HTTP side and token store, not started yet. Planned: the rest of proxy/, capture/ (#27 to #30), setup/ (#25)
+│  │                             # proxy/ holds the proxies, their token store and their hub. Planned: capture/ (#29, #30), setup/ (#25)
 │  └─ daemon/                   # runs on each machine; bundled to daemon.mjs for Node 22
 ├─ packages/
 │  ├─ shared/                   # controller and daemon API types, shared by service and daemon

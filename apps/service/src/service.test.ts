@@ -168,6 +168,70 @@ describe("service startup, shutdown and single compiled binary", () => {
     return { seen, budgetReads: () => budgetReads, apiToken: readFileSync(join(dir, "api-token"), "utf8").trim() };
   }
 
+  /** A port nothing listens on right now. */
+  function freePort(): number {
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = probe.port!;
+    probe.stop(true);
+    return port;
+  }
+
+  function saveMachine(id: string, name: string, port: number): void {
+    new StateStore(dir).upsertMachine({ id, name, size: "default", t3Version: "0.1.10", port, images: [], createdAt: 0 });
+  }
+
+  test("the service starts a proxy on each machine's port at startup, and stop closes them", async () => {
+    const ports = [freePort(), freePort()];
+    saveMachine("m-a", "alpha", ports[0]!);
+    saveMachine("m-b", "beta", ports[1]!);
+
+    await startWithFakeController();
+
+    for (const [i, name] of ["alpha", "beta"].entries()) {
+      const res = await fetch(`http://127.0.0.1:${ports[i]}/.well-known/t3/environment`);
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({
+        error: "machine_asleep",
+        message: `${name} is asleep. Run "t3modal wake ${name}", then try again.`,
+      });
+    }
+    running!.stop();
+    running = null;
+    await expect(fetch(`http://127.0.0.1:${ports[0]}/.well-known/t3/environment`)).rejects.toThrow();
+  });
+
+  test("a machine whose port is in use is logged, and the other machines' proxies still run", async () => {
+    const taken = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("someone else") });
+    const free = freePort();
+    saveMachine("m-a", "alpha", taken.port!);
+    saveMachine("m-b", "beta", free);
+    const logs: string[] = [];
+
+    try {
+      await startWithFakeController({}, logs);
+
+      expect(logs).toContain(`port ${taken.port} for alpha is in use, so T3 Code can't reach alpha`);
+      expect((await fetch(`http://127.0.0.1:${free}/.well-known/t3/environment`)).status).toBe(503);
+    } finally {
+      taken.stop(true);
+    }
+  });
+
+  test("POST /machines/:name/pair on the started service answers a link to the machine's proxy port", async () => {
+    const port = freePort();
+    saveMachine("m-a", "alpha", port);
+    const { apiToken } = await startWithFakeController();
+
+    const res = await fetch(`http://127.0.0.1:${running!.port}/machines/alpha/pair`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiToken}` },
+    });
+
+    expect(res.status).toBe(200);
+    const link = (await res.json()) as { url: string };
+    expect(link.url).toMatch(new RegExp(`^http://127\\.0\\.0\\.1:${port}/pair#token=[A-Za-z0-9_-]{43}$`));
+  });
+
   test("the service's GitHub expiry check notifies instead of logging", async () => {
     new StateStore(dir).save({ machines: [], retiredPorts: [], githubTokenExpiresAt: Date.now() + 2 * 24 * 3600_000 });
     const logLines: string[] = [];

@@ -15,7 +15,9 @@ import type {
   UsageReport,
   WakeMachineResponse,
 } from "@t3modal/shared";
-import { startLocalApi, type LocalApiServer } from "../api/index.ts";
+import { startLocalApi, type LocalApiProxies, type LocalApiServer } from "../api/index.ts";
+import { ProxyNotRunningError } from "../proxy/hub.ts";
+import type { RevokeResult } from "../proxy/tokens.ts";
 import {
   BudgetExceededError,
   ControllerTransportError,
@@ -75,6 +77,11 @@ describe("CLI commands against a live loopback local API", () => {
   let budgetReport: BudgetReport;
   let budgetNumbers: [number, number];
   let usageReport: UsageReport | Error;
+  /** What the fake proxy hub does on pair and revoke. */
+  let pairError: Error | null;
+  let revokeResult: RevokeResult;
+
+  const PAIR_URL = "http://127.0.0.1:4773/pair#token=code-xyz";
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "t3modal-cli-"));
@@ -89,6 +96,8 @@ describe("CLI commands against a live loopback local API", () => {
     budgetReport = { monthlyUsd: 20, spentUsd: 0, blockedAt: null };
     budgetNumbers = [20.5, 20];
     usageReport = { statsUntil: null, machines: [], totalUsd: 0 };
+    pairError = null;
+    revokeResult = { removed: 2, corrupt: false };
 
     let seq = 0;
 
@@ -288,7 +297,18 @@ describe("CLI commands against a live loopback local API", () => {
       clock: () => now,
     });
 
-    server = startLocalApi({ runtime, apiToken, port: 0 });
+    const proxies: LocalApiProxies = {
+      sync() {},
+      pair() {
+        if (pairError !== null) throw pairError;
+        return { url: PAIR_URL, expiresAt: now + 15 * 60_000 };
+      },
+      async revoke() {
+        return revokeResult;
+      },
+      async remove() {},
+    };
+    server = startLocalApi({ runtime, proxies, apiToken, port: 0 });
   });
 
   afterEach(() => {
@@ -303,6 +323,119 @@ describe("CLI commands against a live loopback local API", () => {
       T3MODAL_API_PORT: String(server!.port),
     };
   }
+
+  /** A clipboard that records what it got, or fails. */
+  function fakeClipboard(fail = false): { copied: string[]; clipboard: (text: string) => Promise<void> } {
+    const copied: string[] = [];
+    return {
+      copied,
+      clipboard: async (text) => {
+        if (fail) throw new Error("pbcopy failed");
+        copied.push(text);
+      },
+    };
+  }
+
+  const PASTE_HINT =
+    'In T3 Code, open Settings, then Connections. Click "Add environment", choose "Remote link" and paste the link into Host.';
+
+  test("pair prints the machine's pairing link, copies it and says where to paste it", async () => {
+    await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now });
+    const c = captureIo();
+    const clip = fakeClipboard();
+
+    const code = await runCli(["pair", "dev"], { env: cliEnv(), io: c.io, clock: () => now, clipboard: clip.clipboard });
+
+    expect(code).toBe(0);
+    expect(clip.copied).toEqual([PAIR_URL]);
+    expect(c.stdout()).toBe(
+      `Pairing link for dev:\n  ${PAIR_URL}\n` +
+        "It's on the clipboard. It pairs one T3 Code install and expires in 15 minutes.\n" +
+        `${PASTE_HINT}\n`,
+    );
+  });
+
+  test("pair still prints the link when the clipboard fails", async () => {
+    await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now });
+    const c = captureIo();
+
+    const code = await runCli(["pair", "dev"], { env: cliEnv(), io: c.io, clock: () => now, clipboard: fakeClipboard(true).clipboard });
+
+    expect(code).toBe(0);
+    expect(c.stdout()).toContain(`  ${PAIR_URL}\n`);
+    expect(c.stdout()).toContain("Copying it to the clipboard failed, so copy it from here. It pairs one T3 Code install");
+    expect(c.stderr()).toBe("");
+  });
+
+  test.each([
+    [{ removed: 2, corrupt: false }, "Removed 2 pairings from dev. Each T3 Code install must pair again.\n"],
+    [{ removed: 1, corrupt: false }, "Removed 1 pairing from dev. Each T3 Code install must pair again.\n"],
+    [{ removed: 0, corrupt: false }, "dev had no pairings.\n"],
+    [{ removed: 0, corrupt: true }, "The saved pairings for dev were corrupt, so they are cleared. Each T3 Code install must pair again.\n"],
+  ])("pair --revoke reports %p", async (result, expected) => {
+    await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now });
+    revokeResult = result;
+    const c = captureIo();
+    const clip = fakeClipboard();
+
+    const code = await runCli(["pair", "dev", "--revoke"], { env: cliEnv(), io: c.io, clipboard: clip.clipboard });
+
+    expect(code).toBe(0);
+    expect(c.stdout()).toBe(expected);
+    expect(clip.copied).toEqual([]);
+  });
+
+  test("pair on an unknown machine exits 1 with the not-found message", async () => {
+    const c = captureIo();
+    const clip = fakeClipboard();
+
+    const code = await runCli(["pair", "nope"], { env: cliEnv(), io: c.io, clipboard: clip.clipboard });
+
+    expect(code).toBe(1);
+    expect(c.stderr()).toBe("machine nope not found\n");
+    expect(clip.copied).toEqual([]);
+  });
+
+  test("pair on a machine whose proxy isn't running exits 1 with the service's message", async () => {
+    await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now });
+    pairError = new ProxyNotRunningError("dev's proxy isn't running, because port 4773 is in use.");
+    const c = captureIo();
+
+    expect(await runCli(["pair", "dev"], { env: cliEnv(), io: c.io, clipboard: fakeClipboard().clipboard })).toBe(1);
+    expect(c.stderr()).toBe("dev's proxy isn't running, because port 4773 is in use.\n");
+  });
+
+  test.each([
+    [["pair"], "pair requires a machine name: t3modal pair <name> [--revoke]"],
+    [["pair", "dev", "extra"], 'Unexpected argument "extra" for pair'],
+    [["pair", "dev", "--bad"], 'Unknown option "--bad" for pair'],
+  ])("pair %p exits 1 with a usage error", async (argv, message) => {
+    const c = captureIo();
+
+    expect(await runCli(argv, { env: cliEnv(), io: c.io, clipboard: fakeClipboard().clipboard })).toBe(1);
+    expect(c.stderr()).toBe(`${message}\n`);
+  });
+
+  test("create prints the new machine's pairing link and where to paste it", async () => {
+    const c = captureIo();
+
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+
+    expect(c.stdout()).toContain(`Pairing link for dev:\n  ${PAIR_URL}\n`);
+    expect(c.stdout()).toContain("It pairs one T3 Code install and expires in 15 minutes.");
+    expect(c.stdout()).toContain(PASTE_HINT);
+  });
+
+  test("a create whose pairing failed still succeeds and says to run t3modal pair", async () => {
+    pairError = new Error("boom");
+    const c = captureIo();
+
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+
+    expect(c.stdout()).toContain("dev");
+    expect(c.stdout()).toContain('dev has no pairing link yet. Run "t3modal pair dev" to make one.\n');
+    expect(c.stdout()).not.toContain("/pair#token=");
+  });
 
   test("create prints Preparing image and summary, and list and status show power, size, URLs, saving and restarts in X h", async () => {
     const c = captureIo();

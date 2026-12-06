@@ -15,7 +15,7 @@ const GROUPS = new Set(["project", "accounts"]);
  * Commands that implementation.md §8.2 plans and the CLI doesn't have yet. The README may name one
  * only in inline code, on lines that say it is not built. Remove a command from here once it's built.
  */
-const PLANNED = new Set(["setup", "pair", "logs"]);
+const PLANNED = new Set(["setup", "logs"]);
 
 /** The commands in text such as "t3modal accounts github [--git-identity ...]", as "accounts github". */
 function commandsIn(text: string): Set<string> {
@@ -92,13 +92,13 @@ describe("planned commands in the README", () => {
   const help = new Set(["wake"]);
 
   test("a planned command passes when every line that names it says not built", () => {
-    const markdown = "`t3modal pair <name>` is not built yet.\n\nRun `t3modal wake dev`. `t3modal logs` is Not built either.\n";
+    const markdown = "`t3modal setup` is not built yet.\n\nRun `t3modal wake dev`. `t3modal logs` is Not built either.\n";
     expect(unknownCommands(markdown, help)).toEqual([]);
   });
 
   test("a planned command fails when one line names it without saying not built", () => {
-    const markdown = "`t3modal pair <name>` is not built yet.\n\nThen run `t3modal pair dev`.\n";
-    expect(unknownCommands(markdown, help)).toEqual(["pair"]);
+    const markdown = "`t3modal logs <name>` is not built yet.\n\nThen run `t3modal logs dev`.\n";
+    expect(unknownCommands(markdown, help)).toEqual(["logs"]);
   });
 
   test("a planned command in a fenced block fails, since a reader would run it", () => {

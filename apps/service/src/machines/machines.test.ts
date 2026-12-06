@@ -727,13 +727,14 @@ describe("MachineRuntime", () => {
     expect(cloud.deleteCalls).toEqual([created.id]);
   });
 
-  test("delete with anyway removes controller machine, Keychain secrets, capture dir and retires localhost port", async () => {
+  test("delete with anyway removes controller machine, Keychain secrets and proxy tokens, capture dir and retires localhost port", async () => {
     const runtime = makeRuntime();
     const created = await runtime.create({ name: "dev" });
     const capDir = stateStore.capturePath(created.id);
     mkdirSync(capDir, { recursive: true });
     writeFileSync(join(capDir, "snap.json"), "{}");
 
+    await secrets.set(secretKeys.proxyTokens(created.id), JSON.stringify(["a".repeat(64)]));
     daemon.statusHandler = async () => makeDaemonStatus({ workingThreads: 2, busy: true });
 
     await runtime.delete("dev", { anyway: true });
@@ -741,6 +742,7 @@ describe("MachineRuntime", () => {
     expect(cloud.deleteCalls).toEqual([created.id]);
     expect(await secrets.get(secretKeys.machineSecret(created.id))).toBeNull();
     expect(await secrets.get(secretKeys.upstreamToken(created.id))).toBeNull();
+    expect(await secrets.get(secretKeys.proxyTokens(created.id))).toBeNull();
     expect(existsSync(capDir)).toBe(false);
     expect(stateStore.load().machines).toEqual([]);
     expect(stateStore.load().retiredPorts).toEqual([4773]);
