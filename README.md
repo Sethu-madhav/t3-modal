@@ -60,7 +60,7 @@ The budget:
 - The monthly budget is $20 by default. Set it with `t3modal budget <usd>`.
 - The service shows a notification at 80% of the budget.
 - At 100% the controller refuses new wakes, including the wake that follows a rollover. `t3modal wake <name> --force` wakes a machine anyway.
-- A machine that is already awake keeps running. Modal ends a sandbox after 24 hours, and the wake after its rollover is refused. So one machine can run up to 1 day past the budget, which is $18.24 for a busy `default` machine.
+- A machine that is already awake keeps running. Modal ends a sandbox after 24 hours, and the controller refuses the wake after its rollover. So one machine can run up to 1 day past the budget, which is $18.24 for a busy `default` machine.
 
 Costs outside the budget:
 
@@ -91,7 +91,7 @@ You need macOS, [Bun](https://bun.sh), [uv](https://docs.astral.sh/uv/) and a [M
    uv run --locked modal token new
    ```
 
-3. Create the 2 Secrets the controller needs. Python makes each key and writes it to a JSON file created with umask 077, so only you can read it. Each file is deleted right after use. No secret goes on a command line or into your shell history:
+3. Create the 2 Secrets the controller needs. Python makes each key and writes it to a JSON file created with umask 077, so only you can read it. The steps delete each file right after use. No secret goes on a command line or into your shell history:
 
    ```sh
    dir="$(mktemp -d)"
@@ -236,12 +236,12 @@ t3-modal/
 ├─ implementation.md      # Full design, security model, and work plan
 ├─ GLOSSARY.md            # Project vocabulary
 ├─ apps/
-│  ├─ service/            # Laptop service, CLI and MCP server (Bun, TypeScript)
-│  └─ daemon/             # Per-machine daemon (TypeScript bundled for Node 22)
+│  ├─ service/            # Laptop service, CLI and MCP server, in TypeScript on Bun
+│  └─ daemon/             # Per-machine daemon, in TypeScript bundled for Node 22
 ├─ packages/
 │  └─ shared/             # Shared TypeScript types and test fixtures
 ├─ modal/
-│  ├─ controller/         # Deployed Modal Python app (API, timer, tests)
+│  ├─ controller/         # Deployed Modal Python app: API, timer and tests
 │  └─ sandbox/            # init.sh and the daemon's bundle, copied into every machine image
 ├─ docs/
 │  ├─ architecture.md     # The parts, and how a machine sleeps and wakes
@@ -299,4 +299,4 @@ bun run lock:controller
 
 ## Credits
 
-t3modal is inspired by [t3boat](https://github.com/paukraft/t3boat), which runs sleeping cloud machines for T3 Code on [Boat](https://boat.dev). t3boat is released under the MIT license. t3modal is written from scratch for Modal Sandboxes and uses t3boat as a reference for T3 Code's protocol and its idle and sleep design ([ADR 0001](docs/adr/0001-build-instead-of-forking-t3boat.md)). Any code copied from t3boat keeps its MIT notice.
+t3modal takes its idea from [t3boat](https://github.com/paukraft/t3boat), which runs sleeping cloud machines for T3 Code on [Boat](https://boat.dev). t3boat uses the MIT license. t3modal is new code for Modal Sandboxes. It uses t3boat as a reference for T3 Code's protocol and its idle and sleep design. [ADR 0001](docs/adr/0001-build-instead-of-forking-t3boat.md) records why. Any code that t3modal copies from t3boat keeps its MIT notice.

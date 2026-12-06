@@ -35,7 +35,7 @@ t3modal runs cloud machines for T3 Code in the user's own Modal workspace. This 
 | `init.sh` | Each sandbox, as its first process under `tini` | Restores T3's database backup after a fresh boot, exports credentials and the git identity, and restarts T3, the daemon and `dockerd` when they exit | [§7.2](../implementation.md#72-initsh-the-supervisor) |
 | Daemon | Each sandbox, on port 3774 | Decides when the machine is idle, drives standby and sleep, backs up T3's database, sends heartbeats, starts rollovers, provisions T3 and adds projects | [§7.3](../implementation.md#73-the-daemon-appsdaemon) |
 
-The laptop reaches T3 and the daemon through Modal connect-token URLs, never public tunnels. The controller makes new URLs and tokens at every wake ([ADR 0003](adr/0003-connect-tokens-instead-of-public-tunnels.md)).
+The laptop reaches T3 and the daemon through Modal connect-token URLs, never public tunnels. The controller makes new URLs and tokens at every wake. [ADR 0003](adr/0003-connect-tokens-instead-of-public-tunnels.md) explains why.
 
 ## How a machine lives
 
@@ -68,7 +68,7 @@ A sleep is one of 2 kinds:
 - A **memory sleep** keeps the running processes as well as the disk. The daemon backs up T3's database while T3 runs. The controller takes a disk snapshot, then a memory snapshot, which ends the sandbox. This is the default.
 - A **disk sleep** keeps only the disk. The daemon stops T3 and flushes its database before the controller snapshots the disk and ends the sandbox.
 
-A sleep is a disk sleep when the memory chain is 6 days old or more, when a resize is pending, when the memory snapshot fails, or when memory sleeps are turned off. A memory snapshot expires 7 days after its chain's first one. See [§4.4](../implementation.md#44-getting-close-to-pause-and-resume) and [§9.3](../implementation.md#93-sleep-decided-on-the-machine).
+A sleep is a disk sleep when the memory chain is 6 days old or more, when a resize is pending, when the memory snapshot fails, or when the daemon's config turns memory sleeps off. A memory snapshot expires 7 days after its chain's first one. See [§4.4](../implementation.md#44-getting-close-to-pause-and-resume) and [§9.3](../implementation.md#93-sleep-decided-on-the-machine).
 
 ### Wake
 

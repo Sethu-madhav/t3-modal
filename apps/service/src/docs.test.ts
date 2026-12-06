@@ -18,11 +18,10 @@ function commandsIn(text: string): Set<string> {
   return found;
 }
 
-/** The text inside the README's inline code and fenced code blocks, where it names commands. */
-function readmeCode(): string {
-  const readme = readFileSync(README, "utf8");
-  const fenced = [...readme.matchAll(/```[^\n]*\n([\s\S]*?)```/g)].map((m) => m[1]);
-  const inline = [...readme.replace(/```[\s\S]*?```/g, "").matchAll(/`([^`\n]+)`/g)].map((m) => m[1]);
+/** The text inside markdown's inline code and fenced code blocks, where the README names commands. */
+function codeIn(markdown: string): string {
+  const fenced = [...markdown.matchAll(/```[^\n]*\n([\s\S]*?)```/g)].map((m) => m[1]);
+  const inline = [...markdown.replace(/```[\s\S]*?```/g, "").matchAll(/`([^`\n]+)`/g)].map((m) => m[1]);
   return [...fenced, ...inline].join("\n");
 }
 
@@ -36,13 +35,33 @@ async function helpCommands(): Promise<Set<string>> {
 describe("README commands", () => {
   test("every t3modal command the README names is listed in the CLI's help", async () => {
     const help = await helpCommands();
-    const unknown = [...commandsIn(readmeCode())].filter((c) => !help.has(c));
+    const unknown = [...commandsIn(codeIn(readFileSync(README, "utf8")))].filter((c) => !help.has(c));
     expect(unknown).toEqual([]);
   });
 
   test("every command in the CLI's help appears in the README", async () => {
-    const named = commandsIn(readmeCode());
+    const named = commandsIn(codeIn(readFileSync(README, "utf8")));
     const missing = [...(await helpCommands())].filter((c) => !named.has(c));
     expect(missing).toEqual([]);
+  });
+});
+
+describe("how the README check reads commands", () => {
+  test("a command in a fenced block or in inline code counts, and one in prose doesn't", () => {
+    const markdown = "Run t3modal logs in prose.\n\n```sh\nt3modal wake dev\n```\n\nThen `t3modal sleep dev`.\n";
+    expect([...commandsIn(codeIn(markdown))].sort()).toEqual(["sleep", "wake"]);
+  });
+
+  test("accounts and project take their subcommand into the command's name", () => {
+    const text = "t3modal accounts claude\nt3modal accounts github\nt3modal project add dev o/r\nt3modal wake dev";
+    expect([...commandsIn(text)].sort()).toEqual(["accounts claude", "accounts github", "project add", "wake"]);
+  });
+
+  test("a word that only ends in t3modal names no command", () => {
+    expect([...commandsIn("myt3modal logs")]).toEqual([]);
+  });
+
+  test("accounts with no subcommand is its own command", () => {
+    expect([...commandsIn("t3modal accounts")]).toEqual(["accounts"]);
   });
 });
