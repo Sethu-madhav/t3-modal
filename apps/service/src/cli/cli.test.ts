@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -644,6 +644,26 @@ describe("CLI commands against a live loopback local API", () => {
     } finally {
       rawSrv.stop(true);
     }
+
+    // Only sleep adds the run-again hint to a busy answer, with a period between.
+    const busySrv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return Response.json({ error: "busy", message: "machine dev is starting" }, { status: 409 });
+      },
+    });
+    try {
+      const env = { T3MODAL_STATE_DIR: dir, T3MODAL_API_PORT: String(busySrv.port) };
+      const sleepIo = captureIo();
+      expect(await runCli(["sleep", "dev"], { env, io: sleepIo.io })).toBe(1);
+      expect(sleepIo.stderr()).toBe('machine dev is starting. Run "t3modal sleep dev" again in a minute.\n');
+      const resizeIo = captureIo();
+      expect(await runCli(["resize", "dev", "large"], { env, io: resizeIo.io })).toBe(1);
+      expect(resizeIo.stderr()).toBe("machine dev is starting\n");
+    } finally {
+      busySrv.stop(true);
+    }
   });
 
   test("service install and uninstall write and remove the isolated launchd plist", async () => {
@@ -775,8 +795,7 @@ describe("CLI commands against a live loopback local API", () => {
     workingThreads = 1;
     const busy = captureIo();
     expect(await runCli(["sleep", "dev"], { env: cliEnv(), io: busy.io, clock: () => now })).toBe(1);
-    expect(busy.stderr()).toContain("busy");
-    expect(busy.stderr()).not.toContain("--anyway");
+    expect(busy.stderr()).toBe('dev was working, for example right after the last action or because an agent or a process was busy. The sleep was not done, and nothing was lost. Run "t3modal sleep dev" again in a minute.\n');
 
     workingThreads = 0;
     const slept = captureIo();
@@ -861,5 +880,73 @@ describe("CLI commands against a live loopback local API", () => {
     expect(await runCli(["--help"], { env: cliEnv(), io: help.io })).toBe(0);
     expect(help.stdout()).toContain("t3modal sleep");
     expect(help.stdout()).toContain("t3modal resize");
+  });
+});
+
+describe("t3modal mcp", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "t3modal-cli-mcp-"));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("mcp headers prints the bearer header from the token file", async () => {
+    const token = ensureApiToken(dir);
+    const cap = captureIo();
+    const code = await runCli(["mcp", "headers"], { env: { T3MODAL_STATE_DIR: dir }, io: cap.io });
+    expect(code).toBe(0);
+    expect(cap.stderr()).toBe("");
+    expect(JSON.parse(cap.stdout())).toEqual({ Authorization: `Bearer ${token}` });
+  });
+
+  test("mcp headers prints nothing when the token file can be read by the group or others", async () => {
+    ensureApiToken(dir);
+    const tokenPath = join(dir, "api-token");
+    for (const mode of [0o640, 0o604, 0o620]) {
+      chmodSync(tokenPath, mode);
+      const cap = captureIo();
+      expect(await runCli(["mcp", "headers"], { env: { T3MODAL_STATE_DIR: dir }, io: cap.io })).toBe(1);
+      expect(cap.stdout()).toBe("");
+      expect(cap.stderr()).toBe(
+        `The API token file at ${tokenPath} can be read or written by others. Run "chmod 600 ${tokenPath}" first.\n`,
+      );
+    }
+  });
+
+  test("mcp headers fails with a plain message when there is no token file", async () => {
+    const cap = captureIo();
+    const code = await runCli(["mcp", "headers"], { env: { T3MODAL_STATE_DIR: dir }, io: cap.io });
+    expect(code).toBe(1);
+    expect(cap.stdout()).toBe("");
+    expect(cap.stderr()).toBe(
+      `API token file not found at ${join(dir, "api-token")}. Start the service with "t3modal service install" first.\n`,
+    );
+  });
+
+  test("mcp prints how to add the server to Claude Code and Codex, with the service's port and no token", async () => {
+    const token = ensureApiToken(dir);
+    const cap = captureIo();
+    const code = await runCli(["mcp"], { env: { T3MODAL_STATE_DIR: dir, T3MODAL_API_PORT: "4123" }, io: cap.io });
+    expect(code).toBe(0);
+    expect(cap.stdout()).toContain(
+      `claude mcp add-json --scope user t3modal '{"type":"http","url":"http://127.0.0.1:4123/mcp","headersHelper":"t3modal mcp headers"}'`,
+    );
+    expect(cap.stdout()).toContain(
+      '[mcp_servers.t3modal]\nurl = "http://127.0.0.1:4123/mcp"\nhttp_headers_helper = "t3modal mcp headers"\n',
+    );
+    expect(cap.stdout()).not.toContain(token);
+
+    const bad = captureIo();
+    expect(await runCli(["mcp", "token"], { env: { T3MODAL_STATE_DIR: dir }, io: bad.io })).toBe(1);
+    expect(bad.stderr()).toBe('Unknown mcp command "token". Run "t3modal mcp" or "t3modal mcp headers".\n');
+
+    const extra = captureIo();
+    expect(await runCli(["mcp", "headers", "--json"], { env: { T3MODAL_STATE_DIR: dir }, io: extra.io })).toBe(1);
+    expect(extra.stdout()).toBe("");
+    expect(extra.stderr()).toBe('Unknown mcp command "headers --json". Run "t3modal mcp" or "t3modal mcp headers".\n');
   });
 });

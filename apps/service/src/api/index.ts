@@ -37,7 +37,10 @@ export type LocalApiOptions = {
   projects?: Projects;
   apiToken: string;
   port: number;
+  /** How long an MCP tool call waits before it answers "still running". Defaults to 40 s. */
+  mcpWaitMs?: number;
   log?: (line: string) => void;
+  clock?: () => number;
 };
 
 export type LocalApiServer = {
@@ -233,7 +236,9 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
       const text = await res.text();
       return { status: res.status, body: text === "" ? {} : (JSON.parse(text) as Record<string, unknown>) };
     },
+    ...(opts.mcpWaitMs !== undefined ? { waitMs: opts.mcpWaitMs } : {}),
     ...(opts.log !== undefined ? { log: opts.log } : {}),
+    ...(opts.clock !== undefined ? { clock: opts.clock } : {}),
   });
 
   const server = Bun.serve({

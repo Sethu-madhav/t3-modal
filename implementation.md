@@ -661,6 +661,7 @@ The `t3modal` binary is both the service and the CLI. A machine name is one word
 | `t3modal budget [usd]` | Shows or sets the monthly budget, with the spend this month and its share of the budget. It shows the UTC day of the month's first refused wake, if any. `usd` must be digits with an optional decimal part, such as `5` or `7.50`. The CLI refuses anything else, including `$5`, before it calls the service. The shell turns `$5` into an empty word |
 | `t3modal logs [name]` | Service logs, or a machine's daemon log |
 | `t3modal service [install\|uninstall]` | Runs the foreground laptop service, or installs and removes its launchd agent |
+| `t3modal mcp [headers]` | Prints how to add the MCP server to Claude Code and Codex. `headers` prints the local API token as an `Authorization` header, for those clients to run (§8.3) |
 
 `t3modal project add` and the local API route `POST /machines/:name/projects {repo, env}` share one step, `Projects.add` in `apps/service/src/projects`, which the MCP server's `add_project` reaches through the same route (§8.3):
 - `env` is optional. It must be at most 16 KiB of UTF-8 with no control characters but tab, LF and CR, the daemon's own rule (§7.3). A `.env` that breaks it gets 400 `invalid_env` before anything wakes. The CLI checks the file the same way, refuses a file that isn't UTF-8 or can't be read, and calls nothing.
@@ -682,13 +683,14 @@ A Tauri tray later becomes another client of the same local API.
 
 ### 8.3 MCP server
 
-The MCP server keeps t3boat's tool names, so agents' prompts carry over: `create_machine`, `list_machines`, `wake_machine`, `sleep_machine`, `resize_machine`, `delete_machine`, `add_project`. `add_project` takes the machine, the repo and the `.env` contents, and calls `POST /machines/:name/projects` (§8.2). The server lists the other six tools now. `add_project` comes in the second part of #36.
+The MCP server keeps t3boat's tool names, so agents' prompts carry over: `create_machine`, `list_machines`, `wake_machine`, `sleep_machine`, `resize_machine`, `delete_machine`, `add_project`. `add_project` takes the machine, the repo and the `.env` contents, and calls `POST /machines/:name/projects` (§8.2).
 
 The server is `apps/service/src/mcp`. It answers `POST /mcp` on the local API's own port, behind the same `Origin`, `Host` and token checks (§8.2):
 - It speaks MCP's Streamable HTTP transport in its stateless form. Each POST carries one JSON-RPC message and gets one JSON answer. It opens no SSE stream and keeps no session, so GET and DELETE get 405.
 - It speaks protocol versions `2025-11-25`, `2025-06-18` and `2025-03-26`. `initialize` offers `2025-06-18` to a client that asks for another one. A request whose `MCP-Protocol-Version` header names another version gets 400.
 - A notification, or a reply from the client, gets 202 with no body. Malformed JSON gets 400 with JSON-RPC error -32700. A message that isn't JSON-RPC 2.0, or whose `id` isn't a string or an integer, gets 400 with -32600 before anything runs. An unknown method gets -32601, and an unknown tool gets -32602. No error repeats an argument's value, and an odd tool or argument name isn't repeated either.
 - A JSON array is a batch, which version `2025-03-26` allows. The server takes a request with no `MCP-Protocol-Version` header to be `2025-03-26`, as that version says. It answers a batch with an array that leaves out notifications and replies, or with 202 when nothing is left. An empty batch gets 400 with -32600. Under the later versions, which dropped batches, a batch gets 400 with -32600.
+- A batch's calls start together and share one 40 s wait, so a batch of long calls answers within 40 s too.
 - An unexpected failure gets 500 with -32603 `internal error` and no detail. The log names only the error's type, since its message could repeat what the request carried.
 - The server is written by hand, with no MCP SDK. The SDK would add 17 packages to a service that has none (§15.3).
 
@@ -702,13 +704,28 @@ Each tool checks its arguments against its input schema, then calls the local AP
 | `sleep_machine` | `machine` | `POST /machines/:name/sleep` |
 | `resize_machine` | `machine`, `size` | `POST /machines/:name/resize` |
 | `delete_machine` | `machine`, `discard` | `DELETE /machines/:name`, with `anyway` set from `discard` |
+| `add_project` | `machine`, `repo`, `env` | `POST /machines/:name/projects` |
 
-`machine` is a name or an id. `size` is `small`, `default` or `large`. A success answers with a sentence on the machine's state and its view as JSON. `list_machines` answers with the views as JSON.
+`machine` is a name or an id. `size` is `small`, `default` or `large`. A success answers with a sentence on the machine's state and its view as JSON. `list_machines` answers with the views as JSON. `add_project` answers with the project's path, and the `.env`'s path, size and mode when it wrote one.
 
 A refusal is a tool result with `isError` set and a plain message:
-- A budget refusal starts with the same sentence the CLI prints, from `apps/service/src/messages.ts`. It ends by telling the agent to call the same tool with `force` true.
+- A budget refusal starts with the same sentence the CLI prints, from `apps/service/src/messages.ts`. It ends by telling the agent to call the same tool with `force` true. For `add_project`, it says to call `wake_machine` with `force` true first.
+- An `add_project` whose `.env` wasn't written says the project was added and to call it again with the same arguments. So do a clone that may still run after 15 minutes and any failure after the clone started. No answer, error or log line repeats the `.env`, since the local API has already removed it (§8.2).
+- The redaction removes each `.env` line and value of 8 characters or more, `MIN_SECRET_LENGTH` in `apps/service/src/projects/env.ts`. A shorter value, such as `PORT=3000` or `DEBUG=true`, can show in an error. Removing every short string would blank out common words like `true` from every message. The CLI and the daemon client use the same rule.
 - A resize whose wake was skipped says why, and when to call `wake_machine`.
+- A sleep the daemon refused or cancelled because the machine was working gives the CLI's sentence from `messages.ts` (§9.3). It ends by telling the agent to call `sleep_machine` again in a minute.
 - `delete_machine` carries MCP's `destructiveHint`, and its description tells the agent to ask the user first. It takes no confirming argument, since an agent could fill one in as easily as it calls the tool. While an agent works on the machine, it refuses and says to pass `discard` true, t3boat's name for the CLI's `--anyway`.
+
+Calls that take minutes, such as a create, a wake or an `add_project`, would outlast some clients. Codex gives up on a tool call after 60 s, and Claude Code's idle window for HTTP servers is 5 minutes. So a call waits at most 40 s:
+- When its answer comes in time, the tool answers as usual.
+- Otherwise it answers "still running" and says to call `list_machines`. The call goes on in the service.
+- When it ends, the service logs how it ended. It keeps the result in memory for that machine. The result holds the tool, when it ended, and whether it worked, with its first line of text. A call that throws is kept as `internal error`, and the log names only the error's type. `list_machines` shows the result as the machine's `lastBackgroundCall`. The next tool call on that machine starts its answer with the result, then forgets it.
+- While a `create_machine`, `wake_machine`, `resize_machine` or `add_project` runs for a machine, the same tool on the same machine answers "still running" at once and starts nothing. Other tools on that machine reach the local API, which refuses what conflicts.
+- Before a call runs, the server asks the local API for the machine, so a call by name and a call by id find the same running call and the same result. Results are kept under the machine's id. A create's result is kept under the name it gave, which later calls also look under.
+- A successful `delete_machine` drops what is kept for that machine. So a new machine that takes the name starts with nothing.
+- `list_machines` reports a result whose machine it doesn't list once, in `endedBackgroundCalls`, then drops it. Each entry has the tool, the machine as the call named it, when it ended, and whether it worked, with its first line of text. In practice that is a create that failed in the background, so its machine never existed. The create's "still running" answer points at `list_machines`, and this is where the agent learns how it ended. The server keeps results for at most 100 machines and drops the oldest first. A restart of the service forgets every result.
+
+MCP clients send the local API token. `t3modal mcp headers` prints it as `{"Authorization":"Bearer …"}`. Claude Code runs that command through the `headersHelper` field of its MCP config, at each connection, as documented at https://code.claude.com/docs/en/mcp under "Use dynamic headers for custom authentication". Codex runs it through its `http_headers_helper` key, a string command it runs in a shell. So the token never sits in a client's config file, and the 0600 token file still keeps other macOS users from calling the server. When the token file has any group or other permission bit set, `t3modal mcp headers` prints nothing and says to run `chmod 600` on it. `t3modal mcp` prints both configs with the service's port.
 
 ### 8.4 Notifications
 
@@ -776,7 +793,7 @@ Rules carried over from t3boat:
 - Any use during `standby` or `draining` cancels the sleep.
 - Use during `quiescing` restarts T3 and cancels the sleep.
 - Use during `stopping` is too late. The proxy waits for `stopped`, then wakes the machine.
-- `t3modal sleep` calls the daemon's `POST /drain` and waits until the controller reports `stopped`. It returns 200 idempotently on an already stopped machine, joins an in-progress sleep when already `stopping` or `quiescing`, and returns 409 if the machine is busy or new activity cancels the drain.
+- `t3modal sleep` calls the daemon's `POST /drain` and waits until the controller reports `stopped`. It returns 200 idempotently on an already stopped machine, joins an in-progress sleep when already `stopping` or `quiescing`, and returns 409 if the machine is busy or new activity cancels the drain. A busy machine gets `busy`, and a cancelled drain gets `sleep_cancelled`. Both carry the same message from `messages.ts`. It says the machine was working, for example right after the last action or because an agent or a process was busy, and that the sleep was not done and nothing was lost. The CLI adds `Run "t3modal sleep <name>" again in a minute.` and `sleep_machine` adds `Call sleep_machine again in a minute.` The daemon backs off on purpose, to protect running work. A sleep right after `add_project` can meet it. The MCP IT met it in 2 of 6 runs.
 
 ### 9.4 Detecting a sleeping machine in the proxy
 

@@ -1237,6 +1237,7 @@ describe("MachineRuntime", () => {
       } catch (e) {
         expect(e).toBeInstanceOf(ConflictError);
         expect((e as ConflictError).code).toBe("busy");
+        expect((e as ConflictError).message).toBe("dev was working, for example right after the last action or because an agent or a process was busy. The sleep was not done, and nothing was lost.");
       }
     });
 
@@ -1266,6 +1267,7 @@ describe("MachineRuntime", () => {
       } catch (e) {
         expect(e).toBeInstanceOf(ConflictError);
         expect((e as ConflictError).code).toBe("sleep_cancelled");
+        expect((e as ConflictError).message).toBe("dev was working, for example right after the last action or because an agent or a process was busy. The sleep was not done, and nothing was lost.");
       }
     });
 

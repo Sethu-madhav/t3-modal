@@ -2,7 +2,7 @@
  * CLI frontend for the unified `t3modal` binary (implementation.md §8.2).
  * Talks to the local service on 127.0.0.1 with the bearer token from ~/.t3modal/api-token.
  */
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import type { BudgetReport, UsageReport } from "@t3modal/shared";
 import { join } from "node:path";
@@ -18,7 +18,7 @@ import { MAX_ENV_BYTES, envProblem, envSecrets } from "../projects/env.ts";
 import type { AddProjectResult } from "../projects/index.ts";
 import { resolveCliApiPort, resolveStateDir, runServiceUntilSignal } from "../service.ts";
 import { readApiToken } from "../state/index.ts";
-import { budgetReachedSentence, formatUsd } from "../messages.ts";
+import { budgetReachedSentence, formatUsd, withSentence } from "../messages.ts";
 
 const SANDBOX_LIMIT_MS = 24 * 3600_000;
 
@@ -58,6 +58,7 @@ Commands:
   t3modal accounts claude
   t3modal accounts github [--git-identity github|laptop]
   t3modal service [install|uninstall]
+  t3modal mcp [headers]
 `;
 
 class CliUsageError extends Error {
@@ -107,6 +108,9 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
   try {
     if (command === "service") {
       return await handleServiceCommand(argv.slice(1), env, io, opts);
+    }
+    if (command === "mcp") {
+      return handleMcpCommand(argv.slice(1), env, io);
     }
 
     parsedCommand = parseApiCommand(command, argv.slice(1));
@@ -287,6 +291,52 @@ function parseApiCommand(command: string, args: readonly string[]): ParsedApiCom
     return parseProjectArgs(args);
   }
   throw new CliUsageError(`Unknown command "${command}". Run "t3modal --help" for usage.`);
+}
+
+/** The command an MCP client runs for its headers. Claude Code and Codex both run it in a shell. */
+const MCP_HEADERS_COMMAND = "t3modal mcp headers";
+
+/**
+ * `t3modal mcp` prints how to add the MCP server to Claude Code and Codex (§8.3). `t3modal mcp
+ * headers` prints the local API token as an Authorization header for those clients to run, so the
+ * token never sits in their config files.
+ */
+function handleMcpCommand(args: readonly string[], env: Record<string, string | undefined>, io: CliIo): number {
+  const stateDir = resolveStateDir(env);
+  const sub = args[0];
+  if (sub === "headers" && args.length === 1) {
+    const tokenPath = join(stateDir, "api-token");
+    // The header carries the token, so a file others could read or write gives nothing.
+    if (existsSync(tokenPath) && (statSync(tokenPath).mode & 0o077) !== 0) {
+      io.stderr(`The API token file at ${tokenPath} can be read or written by others. Run "chmod 600 ${tokenPath}" first.\n`);
+      return 1;
+    }
+    let token: string;
+    try {
+      token = readApiToken(stateDir);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      io.stderr(`${message}. Start the service with "t3modal service install" first.\n`);
+      return 1;
+    }
+    io.stdout(`${JSON.stringify({ Authorization: `Bearer ${token}` })}\n`);
+    return 0;
+  }
+  if (sub !== undefined) {
+    io.stderr(`Unknown mcp command "${args.join(" ")}". Run "t3modal mcp" or "t3modal mcp headers".\n`);
+    return 1;
+  }
+  const url = `http://127.0.0.1:${resolveCliApiPort(stateDir, env)}/mcp`;
+  const claude = JSON.stringify({ type: "http", url, headersHelper: MCP_HEADERS_COMMAND });
+  io.stdout(
+    "Add t3modal's MCP server to Claude Code:\n\n" +
+      `  claude mcp add-json --scope user t3modal '${claude}'\n\n` +
+      "Or to Codex, in ~/.codex/config.toml:\n\n" +
+      `[mcp_servers.t3modal]\nurl = "${url}"\nhttp_headers_helper = "${MCP_HEADERS_COMMAND}"\n\n` +
+      `Each runs "${MCP_HEADERS_COMMAND}" for the local API token, so the token stays out of their config. ` +
+      "The t3modal binary must be on your PATH.\n",
+  );
+  return 0;
 }
 
 async function handleServiceCommand(
@@ -1077,6 +1127,9 @@ function formatCliError(err: unknown, command: ParsedApiCommand | null): string 
     }
     if (err.code === "budget_exceeded" && !err.message.includes("--force")) {
       return `${err.message}. Pass --force to override the monthly budget for one ${forced?.verb ?? "wake"}.`;
+    }
+    if (command?.kind === "sleep" && (err.code === "busy" || err.code === "sleep_cancelled")) {
+      return withSentence(err.message, `Run "t3modal sleep ${command.name}" again in a minute.`);
     }
     if (err.code === "agent_working" && !err.message.includes("--anyway")) {
       return `${err.message}. Pass --anyway to delete anyway.`;

@@ -22,7 +22,15 @@ import {
   type CreateMachineRequest,
   type ListMachinesResult,
 } from "../cloud/index.ts";
-import { DaemonBusyError, type DaemonClient } from "../daemon/index.ts";
+import {
+  DaemonBusyError,
+  type AddProjectAnswer,
+  type CloneState,
+  type DaemonClient,
+  type DaemonTarget,
+  type EnvWriteAnswer,
+  type ProjectsDaemon,
+} from "../daemon/index.ts";
 import type { SecretStore } from "../keychain/index.ts";
 import { MachineRuntime } from "../machines/index.ts";
 import { StateStore } from "../state/index.ts";
@@ -51,12 +59,15 @@ export function makeFakeDeps(dir: string) {
   let listCalls = 0;
   /** When set, a sleep that should wake onto a new size reports this reason instead. */
   let wakeSkipped: string | null = null;
+  /** When set, creates, wakes and drains wait for it before they answer. */
+  let gate: Promise<void> | null = null;
 
   const cloud: Cloud = {
     async version(): Promise<ControllerVersion> {
       return { revision: "20", modal: "1.6.4" };
     },
     async create(req: CreateMachineRequest): Promise<CreateMachineResponse> {
+      await gate;
       if (forceBudgetBlock && !req.force) {
         throw new BudgetExceededError(21, 20, "over budget");
       }
@@ -90,6 +101,7 @@ export function makeFakeDeps(dir: string) {
       if (wakeError !== null) {
         throw wakeError;
       }
+      await gate;
       if (forceBudgetBlock && !opts.force) {
         throw new BudgetExceededError(21, 20, "over budget");
       }
@@ -202,6 +214,7 @@ export function makeFakeDeps(dir: string) {
       return daemon.status({ endpoint: { url: "", token: "" }, machineSecret: "" });
     },
     async drain(_target, opts = {}) {
+      await gate;
       if (workingThreads > 0) {
         throw new DaemonBusyError("agent working");
       }
@@ -260,5 +273,46 @@ export function makeFakeDeps(dir: string) {
     setWakeSkipped(reason: string | null) {
       wakeSkipped = reason;
     },
+    /** Holds every create, wake and drain until the returned function runs. */
+    hold(): () => void {
+      let release!: () => void;
+      gate = new Promise<void>((resolve) => {
+        release = () => {
+          gate = null;
+          resolve();
+        };
+      });
+      return release;
+    },
   };
+}
+
+/** A daemon's project routes that clone at once and write the .env, or fail as told. */
+export class FakeProjectsDaemon implements ProjectsDaemon {
+  addAnswer: AddProjectAnswer | Error = { cloneId: "c1", projectId: "p1", path: "/home/t3/projects/app" };
+  addCalls = 0;
+  cloneState: CloneState = { state: "done", error: null };
+  /** When set, writing the .env throws this, with the contents in its message. */
+  envError: Error | null = null;
+  envWrites: string[] = [];
+
+  async addProject(_target: DaemonTarget, _repo: string): Promise<AddProjectAnswer> {
+    this.addCalls += 1;
+    if (this.addAnswer instanceof Error) {
+      throw this.addAnswer;
+    }
+    return this.addAnswer;
+  }
+
+  async cloneStatus(): Promise<CloneState> {
+    return this.cloneState;
+  }
+
+  async writeProjectEnv(_target: DaemonTarget, projectPath: string, contents: string): Promise<EnvWriteAnswer> {
+    this.envWrites.push(contents);
+    if (this.envError !== null) {
+      throw this.envError;
+    }
+    return { path: `${projectPath}/.env`, bytes: Buffer.byteLength(contents) };
+  }
 }
