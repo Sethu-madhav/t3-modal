@@ -17,8 +17,10 @@ export type TerminalRecord = { bootId: string; recordedAt: number; terminals: Re
 export type TerminalCommandsOptions = {
   /** ~/.t3modal/terminals.json. */
   recordPath: string;
-  /** ~/.t3modal/config.json, whose rerunCommands false turns the reruns off. */
+  /** ~/.t3modal/config.json, whose rerunCommands overrides the machine's setting. */
   configPath: string;
+  /** T3MODAL_RERUN_COMMANDS, the machine's setting at this fresh boot. "0" turns the reruns off. */
+  rerunCommandsEnv?: string;
   /** This kernel's boot_id. */
   bootId: string;
   /** /proc, or a fixture in tests. */
@@ -65,7 +67,10 @@ export function createTerminalCommands(opts: TerminalCommandsOptions) {
     }
   }
 
-  /** Whether reruns are on. config.json's rerunCommands overrides the default, true. */
+  /**
+   * Whether reruns are on. config.json's rerunCommands comes first, then the controller's
+   * T3MODAL_RERUN_COMMANDS, then the default, true.
+   */
   function enabled(): boolean {
     try {
       const cfg: unknown = JSON.parse(readFileSync(opts.configPath, "utf8"));
@@ -73,9 +78,9 @@ export function createTerminalCommands(opts: TerminalCommandsOptions) {
         return (cfg as { rerunCommands: boolean }).rerunCommands;
       }
     } catch {
-      // A missing or unreadable config keeps the default.
+      // A missing or unreadable config falls through to the machine's setting.
     }
-    return true;
+    return opts.rerunCommandsEnv !== "0";
   }
 
   /** The record on disk, or null when there is none or it doesn't parse. */

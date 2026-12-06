@@ -86,7 +86,7 @@ def signed_path(scope: dict[str, Any]) -> str:
 
 def machine_view(m) -> dict[str, Any]:
     doc = m.to_json()
-    keys = ("id", "name", "size", "pendingSize", "power", "sandboxId", "endpoints", "images", "failedImages", "restoredFromPrevious", "stoppedAt", "error", "lastHeartbeatAt", "nextDueAt", "keepAwakeUntil", "memoryFallbacks", "lastSleep", "lastSleepOpId")
+    keys = ("id", "name", "size", "pendingSize", "power", "sandboxId", "endpoints", "images", "failedImages", "restoredFromPrevious", "stoppedAt", "error", "lastHeartbeatAt", "nextDueAt", "keepAwakeUntil", "memoryFallbacks", "lastSleep", "lastSleepOpId", "rerunCommands")
     # The latest time the machine rolls over, even if an agent is working. The laptop warns 20 minutes before (§9.6).
     return {**{k: doc[k] for k in keys}, "rolloverAt": rollover_at(m)}
 
@@ -264,6 +264,20 @@ def create_api(
             m = controller.resize(machine_id, size=body.size)
         except UnknownSize as e:
             return JSONResponse({"error": "unknown_size", "message": str(e)}, status_code=400)
+        if m is None:
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        return machine_view(m)
+
+    @api.put("/machines/{machine_id}/settings")
+    async def put_settings(machine_id: str, request: Request):
+        # The body is read here rather than by a model, because FastAPI's 422 answer repeats the input.
+        try:
+            body = json.loads(await request.body())
+        except ValueError:
+            return JSONResponse({"error": "invalid_settings", "message": "the body is not JSON"}, status_code=400)
+        if not isinstance(body, dict) or set(body) != {"rerunCommands"} or not isinstance(body["rerunCommands"], bool):
+            return JSONResponse({"error": "invalid_settings", "message": 'the body must be {"rerunCommands": true or false}'}, status_code=400)
+        m = await run_in_threadpool(controller.set_settings, machine_id, rerun_commands=body["rerunCommands"])
         if m is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
         return machine_view(m)

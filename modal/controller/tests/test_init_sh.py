@@ -86,6 +86,7 @@ SANDBOX_ENV = {
     "T3MODAL_MACHINE_SECRET": "s",
     "T3MODAL_CONTROLLER_URL": "https://controller.example",
     "T3MODAL_STARTED_AT": "1763600000000",
+    "T3MODAL_RERUN_COMMANDS": "0",
     "MODAL_SANDBOX_ID": "sb-1",
     "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-x",
     "GH_TOKEN": "github_pat_x",
@@ -108,6 +109,7 @@ def test_the_daemon_runs_as_t3_with_only_the_variables_it_reads(tmp_path):
         "T3MODAL_MACHINE_SECRET": "s",
         "T3MODAL_CONTROLLER_URL": "https://controller.example",
         "T3MODAL_STARTED_AT": "1763600000000",
+        "T3MODAL_RERUN_COMMANDS": "0",
         "MODAL_SANDBOX_ID": "sb-1",
     }
 

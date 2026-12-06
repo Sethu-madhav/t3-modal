@@ -2817,7 +2817,7 @@ function createTerminalCommands(opts) {
         return cfg.rerunCommands;
       }
     } catch {}
-    return true;
+    return opts.rerunCommandsEnv !== "0";
   }
   function load() {
     let doc;
@@ -3031,6 +3031,7 @@ var terminalCommands = createTerminalCommands({
   recordPath: join6(home, ".t3modal", "terminals.json"),
   configPath,
   bootId,
+  rerunCommandsEnv: process.env.T3MODAL_RERUN_COMMANDS,
   procRoot: "/proc",
   t3: createT3Terminals({ t3Url: "http://127.0.0.1:3773", t3Bin: join6(home, ".local", "bin", "t3"), home, log }),
   clock: Date.now,

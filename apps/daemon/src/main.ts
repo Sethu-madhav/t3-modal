@@ -77,6 +77,8 @@ const terminalCommands = createTerminalCommands({
   recordPath: join(home, ".t3modal", "terminals.json"),
   configPath,
   bootId,
+  // The controller's setting for this fresh boot. A memory restore keeps the variable from it (§4.4).
+  rerunCommandsEnv: process.env.T3MODAL_RERUN_COMMANDS,
   procRoot: "/proc",
   t3: createT3Terminals({ t3Url: "http://127.0.0.1:3773", t3Bin: join(home, ".local", "bin", "t3"), home, log }),
   clock: Date.now,

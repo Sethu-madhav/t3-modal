@@ -148,6 +148,7 @@ class Machine:
     boot_credentials: dict[str, int] | None = None  # each credential kind's set time at the last fresh boot
     memory_fallbacks: int = 0  # memory snapshots and restores that failed in a row, for the laptop's notification at 3
     disk_saved: bool = False  # this stopping mark's disk image is already recorded, so a replay skips snapshot_filesystem
+    rerun_commands: bool = True  # a fresh boot reruns the commands recorded in T3's terminals (§4.4)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -188,6 +189,7 @@ class Machine:
             "bootCredentials": None if self.boot_credentials is None else dict(self.boot_credentials),
             "memoryFallbacks": self.memory_fallbacks,
             "diskSaved": self.disk_saved,
+            "rerunCommands": self.rerun_commands,
         }
 
     @classmethod
@@ -229,6 +231,7 @@ class Machine:
             boot_credentials=None if doc.get("bootCredentials") is None else dict(doc["bootCredentials"]),
             memory_fallbacks=doc.get("memoryFallbacks", 0),
             disk_saved=doc.get("diskSaved", False),
+            rerun_commands=doc.get("rerunCommands", True),
         )
 
 

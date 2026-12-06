@@ -70,7 +70,7 @@ function terminal(threadId: string, terminalId: string, pid: number | null, extr
 }
 
 /** A daemon's terminal commands on a fixture /proc, with a dev server run for 10 minutes in term-1. */
-function setup(opts: { bootId?: string; config?: Record<string, unknown>; t3WaitMs?: number; t3RetryMs?: number } = {}) {
+function setup(opts: { bootId?: string; config?: Record<string, unknown>; t3WaitMs?: number; t3RetryMs?: number; envSetting?: string } = {}) {
   const dir = tempDir();
   const recordPath = join(dir, "terminals.json");
   const configPath = join(dir, "config.json");
@@ -89,6 +89,7 @@ function setup(opts: { bootId?: string; config?: Record<string, unknown>; t3Wait
     t3: fake.t3,
     clock: () => NOW,
     t3WaitMs: opts.t3WaitMs ?? 1_000,
+    rerunCommandsEnv: opts.envSetting,
     t3RetryMs: opts.t3RetryMs ?? 5,
     log: (line) => logs.push(line),
   });
@@ -663,4 +664,31 @@ test("shellQuote refuses control characters, newlines and text that isn't valid 
   for (const arg of ["a\nb", "a\rb", "\u0000", "\t", "\u001b[A", "\u007f", "\u0085", "\u009b", "\ud800", "x\udc00"]) {
     assert.throws(() => shellQuote(arg), /characters a terminal can't take/, JSON.stringify(arg));
   }
+});
+
+test("T3MODAL_RERUN_COMMANDS of 0 from the controller turns recording and reruns off", async () => {
+  const s = setup({ envSetting: "0" });
+  await s.commands.record(new AbortController().signal);
+  assert.equal(existsSync(s.recordPath), false);
+  earlierRecord(s.recordPath);
+  await s.commands.rerunAfterBoot();
+  assert.equal(s.fake.operateCalls, 0);
+  assert.equal(existsSync(s.recordPath), false);
+});
+
+test("T3MODAL_RERUN_COMMANDS of 1, or any other value, leaves the reruns on", async () => {
+  for (const value of ["1", "", "off"]) {
+    const s = setup({ envSetting: value });
+    await s.commands.record(new AbortController().signal);
+    assert.equal(s.record()!.terminals.length, 1, value);
+  }
+});
+
+test("rerunCommands in config.json overrides T3MODAL_RERUN_COMMANDS either way", async () => {
+  const on = setup({ envSetting: "0", config: { rerunCommands: true } });
+  await on.commands.record(new AbortController().signal);
+  assert.equal(on.record()!.terminals.length, 1);
+  const off = setup({ envSetting: "1", config: { rerunCommands: false } });
+  await off.commands.record(new AbortController().signal);
+  assert.equal(existsSync(off.recordPath), false);
 });
