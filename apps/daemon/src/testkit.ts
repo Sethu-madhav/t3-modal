@@ -5,7 +5,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -557,7 +557,18 @@ export async function fakeT3Projects() {
     /** Sends a clone-events chunk that holds no list before the first real one. */
     junkChunkFirst: false,
     sockets: [] as import("node:stream").Duplex[],
+    /** T3's terminals, as subscribeTerminalMetadata lists them. terminal.open adds one. */
+    terminals: [] as Record<string, unknown>[],
+    /** Makes terminal.open fail with this message. */
+    terminalOpenFailure: null as string | null,
+    /** Never answers terminal.open or terminal.write. */
+    silentTerminal: false,
+    /** Sends no snapshot when subscribeTerminalMetadata starts. */
+    noTerminalSnapshot: false,
+    /** Sends a Ping before the first snapshot, as T3 does now and then. */
+    pingFirst: false,
   };
+  const terminalEventSenders: ((value: unknown) => void)[] = [];
   let lastClone: { projectId: string; send: (snapshot: Record<string, unknown>) => void; raw: (values: unknown) => void } | null = null;
   const authorized = (h: string | undefined) => h !== undefined && h.startsWith("Bearer ") && state.accept(h.slice(7));
   const server = createServer((req, res) => {
@@ -608,6 +619,8 @@ export async function fakeT3Projects() {
       socket.write(Buffer.concat([head, payload]));
     };
     let subscription: string | null = null;
+    let terminalSubscription: string | null = null;
+    terminalEventSenders.push((value) => terminalSubscription !== null && sendText({ _tag: "Chunk", requestId: terminalSubscription, values: [value] }));
     let buffered = Buffer.alloc(0);
     socket.on("data", (chunk: Buffer) => {
       buffered = Buffer.concat([buffered, chunk]);
@@ -639,6 +652,27 @@ export async function fakeT3Projects() {
           subscription = message.id!;
           if (state.junkChunkFirst) sendText({ _tag: "Chunk", requestId: subscription, values: ["junk"] });
           sendText({ _tag: "Chunk", requestId: subscription, values: [state.snapshots] });
+        }
+        if (message._tag === "Request" && message.tag === "subscribeTerminalMetadata") {
+          terminalSubscription = message.id!;
+          if (state.pingFirst) sendText({ _tag: "Ping" });
+          if (!state.noTerminalSnapshot) sendText({ _tag: "Chunk", requestId: terminalSubscription, values: [{ type: "snapshot", terminals: state.terminals }] });
+        }
+        if (message._tag === "Request" && (message.tag === "terminal.open" || message.tag === "terminal.write")) {
+          if (state.silentTerminal) continue;
+          const p = message.payload!;
+          if (message.tag === "terminal.write") {
+            sendText({ _tag: "Exit", requestId: message.id, exit: { _tag: "Success", value: null } });
+            continue;
+          }
+          if (state.terminalOpenFailure !== null) {
+            sendText({ _tag: "Exit", requestId: message.id, exit: { _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "TerminalCwdError", message: state.terminalOpenFailure } }] } });
+            continue;
+          }
+          const summary = { threadId: p.threadId, terminalId: p.terminalId, cwd: p.cwd, worktreePath: null, status: "running", pid: 1000 + state.terminals.length, exitCode: null, exitSignal: null, hasRunningSubprocess: false, label: "Terminal", updatedAt: "2026-12-06T00:00:00.000Z" };
+          state.terminals = [...state.terminals.filter((t) => t.threadId !== p.threadId || t.terminalId !== p.terminalId), summary];
+          sendText({ _tag: "Exit", requestId: message.id, exit: { _tag: "Success", value: { ...summary, history: "" } } });
+          if (terminalSubscription !== null) sendText({ _tag: "Chunk", requestId: terminalSubscription, values: [{ type: "upsert", terminal: summary }] });
         }
         if (message._tag === "Request" && message.tag === "projectClone.cancel") {
           if (state.silentCancel) continue;
@@ -694,5 +728,26 @@ export async function fakeT3Projects() {
   const rawChunk = (values: unknown) => lastClone!.raw(values);
   /** Ends every WebSocket, as T3 restarting would. */
   const dropSockets = () => state.sockets.forEach((s) => s.destroy());
-  return Object.assign(state, { clone, rawChunk, dropSockets, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
+  /** Sends one subscribeTerminalMetadata event, as it is, on every socket that subscribed. */
+  const terminalEvent = (value: unknown) => terminalEventSenders.forEach((send) => send(value));
+  return Object.assign(state, { clone, rawChunk, dropSockets, terminalEvent, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
+}
+
+/**
+ * A fixture /proc with one process per call to add. stat holds the fields foregroundCommand reads:
+ * pgrp is field 5, tpgid field 8 and starttime field 22, in clock ticks of 1/100 s since boot.
+ */
+export function fakeProc(uptimeSecs: number) {
+  const root = tempDir();
+  writeFileSync(join(root, "uptime"), `${uptimeSecs.toFixed(2)} 1234.56\n`);
+  const add = (p: { pid: number; comm: string; pgrp: number; tpgid: number; startTicks: number; argv?: string[]; cwd?: string }) => {
+    const dir = join(root, String(p.pid));
+    mkdirSync(dir, { recursive: true });
+    // Fields 3 to 22: state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime priority nice num_threads itrealvalue starttime
+    const rest = ["S", 1, p.pgrp, p.pgrp, 34816, p.tpgid, 4194304, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 1, 0, p.startTicks, 1000, 200];
+    writeFileSync(join(dir, "stat"), `${p.pid} (${p.comm}) ${rest.join(" ")}\n`);
+    if (p.argv) writeFileSync(join(dir, "cmdline"), p.argv.map((a) => `${a}\0`).join(""));
+    if (p.cwd) symlinkSync(p.cwd, join(dir, "cwd"));
+  };
+  return { root, add };
 }
