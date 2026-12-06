@@ -3,8 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { makeFakeDeps } from "../api/fake-deps.ts";
+import { DaemonError } from "../daemon/index.ts";
+import { FakeProjectsDaemon, makeFakeDeps } from "../api/fake-deps.ts";
 import { startLocalApi, type LocalApiServer } from "../api/index.ts";
+import { Projects } from "../projects/index.ts";
 import { McpServer } from "./index.ts";
 
 const TOKEN = "mcp-test-api-token-0123456789";
@@ -15,11 +17,39 @@ describe("MCP server", () => {
   let dir: string;
   let server: LocalApiServer | null = null;
   let deps: ReturnType<typeof makeFakeDeps>;
+  let projectsDaemon: FakeProjectsDaemon;
+  let logs: string[];
+
+  /** Starts the local API, whose MCP server answers "still running" after mcpWaitMs. */
+  function start(mcpWaitMs = 10_000): void {
+    server?.stop();
+    // The clone wait runs on its own clock, which each poll's sleep moves on.
+    let now = 0;
+    const projects = new Projects({
+      runtime: deps.runtime,
+      daemon: projectsDaemon,
+      clock: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    });
+    server = startLocalApi({
+      runtime: deps.runtime,
+      projects,
+      apiToken: TOKEN,
+      port: 0,
+      mcpWaitMs,
+      log: (line) => logs.push(line),
+      clock: () => Date.UTC(2026, 11, 6, 12, 0, 0),
+    });
+  }
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "t3modal-mcp-"));
     deps = makeFakeDeps(dir);
-    server = startLocalApi({ runtime: deps.runtime, apiToken: TOKEN, port: 0 });
+    projectsDaemon = new FakeProjectsDaemon();
+    logs = [];
+    start();
   });
 
   afterEach(() => {
@@ -72,7 +102,7 @@ describe("MCP server", () => {
     expect(answer.result.protocolVersion).toBe("2025-06-18");
   });
 
-  test("tools/list names the machine tools with their input schemas", async () => {
+  test("tools/list names the 7 tools with their input schemas", async () => {
     const answer = await rpc("tools/list");
     const tools = answer.result.tools as Array<Record<string, any>>;
     expect(tools.map((t) => t.name)).toEqual([
@@ -82,6 +112,7 @@ describe("MCP server", () => {
       "sleep_machine",
       "resize_machine",
       "delete_machine",
+      "add_project",
     ]);
     const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
     for (const tool of tools) {
@@ -108,6 +139,8 @@ describe("MCP server", () => {
     expect(byName.delete_machine.inputSchema.required).toEqual(["machine"]);
     expect(byName.delete_machine.inputSchema.properties.discard.type).toBe("boolean");
     expect(byName.delete_machine.annotations.destructiveHint).toBe(true);
+    expect(byName.add_project.inputSchema.required).toEqual(["machine", "repo"]);
+    expect(byName.add_project.inputSchema.properties.env.type).toBe("string");
   });
 
   test("a request with a browser Origin is refused with 403", async () => {
@@ -509,6 +542,307 @@ describe("MCP server", () => {
       });
     }
   });
+
+  const ENV = 'API_KEY=sk-live-0123456789abcdef\nDB_URL="postgres://user:hunter2-password@db/app"\n';
+  const ENV_PIECES = ["sk-live-0123456789abcdef", "hunter2-password", "postgres://user:hunter2-password@db/app"];
+
+  async function until(check: () => boolean): Promise<void> {
+    for (let i = 0; i < 200 && !check(); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(check()).toBe(true);
+  }
+
+  function expectNoEnv(text: string): void {
+    for (const piece of ENV_PIECES) {
+      expect(text).not.toContain(piece);
+    }
+  }
+
+  test("add_project returns the project path and the .env size", async () => {
+    await deps.runtime.create({ name: "dev", size: "small" });
+    const added = await call("add_project", { machine: "dev", repo: "octocat/app", env: ENV });
+    expect(added).toEqual({
+      isError: false,
+      text:
+        "Added octocat/app to dev at /home/t3/projects/app. " +
+        `Wrote /home/t3/projects/app/.env, ${Buffer.byteLength(ENV)} bytes, mode 0600.`,
+    });
+    expect(projectsDaemon.envWrites).toEqual([ENV]);
+
+    projectsDaemon.addAnswer = { existing: true, projectId: "p1", path: "/home/t3/projects/app" };
+    const again = await call("add_project", { machine: "dev", repo: "octocat/app" });
+    expect(again).toEqual({ isError: false, text: "octocat/app is already on dev at /home/t3/projects/app." });
+  });
+
+  test("add_project never repeats the .env contents in a result, an error or a log line", async () => {
+    await deps.runtime.create({ name: "dev", size: "small" });
+    projectsDaemon.envError = new DaemonError(500, "env_write_failed", `could not write ${ENV} or sk-live-0123456789abcdef`);
+    const failed = await rpc("tools/call", { name: "add_project", arguments: { machine: "dev", repo: "octocat/app", env: ENV } });
+    expect(failed.result.isError).toBe(true);
+    expectNoEnv(JSON.stringify(failed));
+
+    const invalid = await rpc("tools/call", { name: "add_project", arguments: { machine: "dev", repo: "not a repo", env: ENV } });
+    expect(invalid.result.isError).toBe(true);
+    expectNoEnv(JSON.stringify(invalid));
+
+    const control = await rpc("tools/call", { name: "add_project", arguments: { machine: "dev", repo: "octocat/app", env: `${ENV}\u0001` } });
+    expect(control.result.isError).toBe(true);
+    expectNoEnv(JSON.stringify(control));
+
+    start(0);
+    await deps.runtime.sleep("dev");
+    const release = deps.hold();
+    const background = await call("add_project", { machine: "dev", repo: "octocat/app", env: ENV });
+    expect(background.text).toStartWith("Still adding octocat/app to dev.");
+    release();
+    await until(() => logs.some((line) => line.startsWith("mcp: add_project on dev")));
+    expectNoEnv(logs.join("\n"));
+  });
+
+  test("add_project whose .env was not written says the project was added and to call it again", async () => {
+    await deps.runtime.create({ name: "dev", size: "small" });
+    projectsDaemon.envError = new DaemonError(413, "env_too_large", "the .env is too large for the daemon");
+    const failed = await call("add_project", { machine: "dev", repo: "octocat/app", env: ENV });
+    expect(failed).toEqual({
+      isError: true,
+      text:
+        "Added octocat/app to dev at /home/t3/projects/app. The .env was not written: the .env is too large for the daemon. " +
+        "Call add_project again with the same arguments to write it.",
+    });
+  });
+
+  test("add_project refusals say how to finish the add", async () => {
+    await deps.runtime.create({ name: "dev", size: "small" });
+    await deps.runtime.sleep("dev");
+    deps.setBudgetBlock(true);
+    expect(await call("add_project", { machine: "dev", repo: "octocat/app" })).toEqual({
+      isError: true,
+      text:
+        "The $20.00 monthly budget is reached, with $21.00 spent this month. " +
+        "Call wake_machine with force true to wake dev anyway, then call add_project again.",
+    });
+    deps.setBudgetBlock(false);
+
+    projectsDaemon.cloneState = { state: "failed", error: "repository not found" };
+    expect(await call("add_project", { machine: "dev", repo: "octocat/app" })).toEqual({
+      isError: true,
+      text: "the clone of octocat/app failed: repository not found. Call add_project again with the same arguments to try again.",
+    });
+
+    projectsDaemon.cloneState = { state: "running", error: null };
+    expect(await call("add_project", { machine: "dev", repo: "octocat/app" })).toEqual({
+      isError: true,
+      text:
+        "The clone of octocat/app may still be running after 15 minutes. " +
+        "Call add_project again with the same arguments, which picks up the existing project.",
+    });
+
+    projectsDaemon.addAnswer = new DaemonError(409, "project_exists", "a different repo is already at /home/t3/projects/app");
+    expect(await call("add_project", { machine: "dev", repo: "octocat/app" })).toEqual({
+      isError: true,
+      text: "a different repo is already at /home/t3/projects/app",
+    });
+
+    projectsDaemon.addAnswer = { existing: true, projectId: "p1", path: "/home/t3/projects/app" };
+    projectsDaemon.envError = new DaemonError(500, "env_write_failed", "disk full");
+    expect(await call("add_project", { machine: "dev", repo: "octocat/app", env: ENV })).toEqual({
+      isError: true,
+      text:
+        "octocat/app is already on dev at /home/t3/projects/app. The .env was not written: disk full. " +
+        "Call add_project again with the same arguments to write it.",
+    });
+  });
+
+  test("a call that outlasts the wait answers still running, and its later result reaches the log", async () => {
+    start(30);
+    const release = deps.hold();
+    const started = Date.now();
+    const answer = await call("create_machine", { name: "dev", size: "small" });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(answer).toEqual({
+      isError: false,
+      text: "Still creating dev. Call list_machines to see when it is awake and how the create ended.",
+    });
+    expect(logs).toEqual([]);
+
+    release();
+    await until(() => logs.length > 0);
+    expect(logs).toEqual([
+      `mcp: create_machine on dev ended in the background ok: Created dev. It is awake at size small. T3 Code reaches it at http://127.0.0.1:${deps.runtime.get("dev").port}.`,
+    ]);
+  });
+
+  test("a background call that fails is reported by list_machines and by the next tool call on that machine", async () => {
+    await deps.runtime.create({ name: "dev", size: "small" });
+    await deps.runtime.create({ name: "other", size: "small" });
+    await deps.runtime.sleep("dev");
+    start(50);
+    deps.setBudgetBlock(true);
+    const release = deps.hold();
+    expect((await call("wake_machine", { machine: "dev" })).text).toBe(
+      "Still waking dev. Call list_machines to see when it is awake and how the wake ended.",
+    );
+    release();
+    await until(() => logs.length > 0);
+    const refusal =
+      "The $20.00 monthly budget is reached, with $21.00 spent this month. Call wake_machine with force true to wake dev anyway.";
+    expect(logs).toEqual([`mcp: wake_machine on dev ended in the background with an error: ${refusal}`]);
+
+    const listed = JSON.parse((await call("list_machines")).text).machines as Array<Record<string, any>>;
+    const byName = Object.fromEntries(listed.map((m) => [m.name, m]));
+    expect(byName.dev.lastBackgroundCall).toEqual({
+      tool: "wake_machine",
+      endedAt: "2026-12-06T12:00:00.000Z",
+      ok: false,
+      message: refusal,
+    });
+    expect(byName.other.lastBackgroundCall).toBeUndefined();
+
+    const elsewhere = await call("sleep_machine", { machine: "other" });
+    expect(elsewhere.text).toStartWith("Put other to sleep.");
+
+    deps.setBudgetBlock(false);
+    const next = await call("sleep_machine", { machine: "dev" });
+    expect(next.text).toStartWith(
+      `Earlier, wake_machine on dev ran in the background and failed at 2026-12-06T12:00:00.000Z: ${refusal}\n\nPut dev to sleep.`,
+    );
+    const after = await call("sleep_machine", { machine: "dev" });
+    expect(after.text).toStartWith("Put dev to sleep.");
+    expect(JSON.parse((await call("list_machines")).text).machines[0].lastBackgroundCall).toBeUndefined();
+  });
+
+  test("a background call that succeeds is reported by list_machines and by the next tool call on that machine", async () => {
+    start(50);
+    const release = deps.hold();
+    await call("create_machine", { name: "dev", size: "small" });
+    release();
+    await until(() => logs.length > 0);
+    const port = deps.runtime.get("dev").port;
+    const created = `Created dev. It is awake at size small. T3 Code reaches it at http://127.0.0.1:${port}.`;
+
+    const listed = JSON.parse((await call("list_machines")).text).machines;
+    expect(listed[0].lastBackgroundCall).toEqual({ tool: "create_machine", endedAt: "2026-12-06T12:00:00.000Z", ok: true, message: created });
+
+    const next = await call("wake_machine", { machine: "dev" });
+    expect(next.text).toStartWith(
+      `Earlier, create_machine on dev ran in the background and succeeded at 2026-12-06T12:00:00.000Z: ${created}\n\nWoke dev.`,
+    );
+    expect((await call("wake_machine", { machine: "dev" })).text).toStartWith("Woke dev.");
+  });
+
+  test("a second create, wake, resize or add_project while the same call runs answers still running without a second call", async () => {
+    await deps.runtime.create({ name: "dev", size: "small" });
+    await deps.runtime.sleep("dev");
+    start(300);
+    const release = deps.hold();
+
+    const first = call("wake_machine", { machine: "dev" });
+    const firstAdd = call("add_project", { machine: "dev", repo: "octocat/app" });
+    const firstCreate = call("create_machine", { name: "new", size: "small" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    for (const [name, args, text] of [
+      ["wake_machine", { machine: "dev", force: true }, "Still waking dev. Call list_machines to see when it is awake and how the wake ended."],
+      ["add_project", { machine: "dev", repo: "octocat/app" }, "Still adding octocat/app to dev. A clone can take several minutes. Call list_machines to see how the add ended."],
+      ["create_machine", { name: "new" }, "Still creating new. Call list_machines to see when it is awake and how the create ended."],
+    ] as const) {
+      const started = Date.now();
+      const answer = await call(name, args);
+      expect({ name, answer, fast: Date.now() - started < 150 }).toEqual({ name, answer: { isError: false, text }, fast: true });
+    }
+
+    // A different tool on the same machine reaches the local API, which refuses it while the wake runs.
+    const sleep = await call("sleep_machine", { machine: "dev" });
+    expect(sleep.isError).toBe(true);
+
+    await Promise.all([first, firstAdd, firstCreate]);
+    release();
+    await until(() => logs.length === 3);
+    expect(projectsDaemon.addCalls).toBe(1);
+    expect(deps.runtime.list().map((m) => m.name).sort()).toEqual(["dev", "new"]);
+
+    // Once the calls end, the same tool runs again.
+    const resize = await call("resize_machine", { machine: "dev", size: "large" });
+    expect(resize.text).toContain("Resized dev to large.");
+  });
+
+  test("a second resize waits for the first, while a second sleep and a create of another machine reach the local API", async () => {
+    await deps.runtime.create({ name: "dev", size: "small" });
+    await deps.runtime.create({ name: "two", size: "small" });
+    start(300);
+    const release = deps.hold();
+
+    const firstResize = call("resize_machine", { machine: "dev", size: "large" });
+    const firstSleep = call("sleep_machine", { machine: "two" });
+    const firstCreate = call("create_machine", { name: "new" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    let started = Date.now();
+    expect(await call("resize_machine", { machine: "dev", size: "large" })).toEqual({
+      isError: false,
+      text: "Still resizing dev. Call list_machines to see its size and how the resize ended.",
+    });
+    expect(Date.now() - started).toBeLessThan(150);
+
+    // A second sleep isn't held back here. It reaches the runtime, which either refuses it or
+    // holds it with the first, so it doesn't answer at once.
+    started = Date.now();
+    const secondSleep = await call("sleep_machine", { machine: "two" });
+    expect(secondSleep.isError || Date.now() - started >= 250).toBe(true);
+
+    // A create of another machine starts its own call, which the gate holds past the wait.
+    started = Date.now();
+    const other = await call("create_machine", { name: "other" });
+    expect(other.text).toBe("Still creating other. Call list_machines to see when it is awake and how the create ended.");
+    expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+
+    await Promise.all([firstResize, firstSleep, firstCreate]);
+    release();
+    await until(() => logs.length === 4);
+    expect(deps.runtime.list().map((m) => m.name).sort()).toEqual(["dev", "new", "other", "two"]);
+  });
+
+  test("an earlier background result comes before a still-running answer, and list_machines finds a result kept under an id", async () => {
+    await deps.runtime.create({ name: "dev", size: "small" });
+    await deps.runtime.sleep("dev");
+    const id = deps.runtime.get("dev").id;
+    start(50);
+    deps.setBudgetBlock(true);
+    let release = deps.hold();
+    await call("wake_machine", { machine: id });
+    release();
+    await until(() => logs.length === 1);
+    expect(logs[0]).toStartWith(`mcp: wake_machine on ${id} ended in the background with an error:`);
+
+    const listed = JSON.parse((await call("list_machines")).text).machines;
+    expect(listed[0].lastBackgroundCall).toMatchObject({ tool: "wake_machine", ok: false });
+
+    deps.setBudgetBlock(false);
+    release = deps.hold();
+    const again = await call("wake_machine", { machine: id });
+    expect(again.text).toStartWith(`Earlier, wake_machine on ${id} ran in the background and failed at 2026-12-06T12:00:00.000Z: `);
+    expect(again.text).toEndWith(`\n\nStill waking ${id}. Call list_machines to see when it is awake and how the wake ended.`);
+    release();
+    await until(() => logs.length === 2);
+  });
+
+  test("a client that disconnects during a call doesn't stop the call", async () => {
+    start(10_000);
+    const release = deps.hold();
+    const aborter = new AbortController();
+    const pending = fetch(url(), {
+      method: "POST",
+      headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_machine", arguments: { name: "dev" } } }),
+      signal: aborter.signal,
+    }).catch((err: Error) => err.name);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    aborter.abort();
+    expect(await pending).toBe("AbortError");
+    release();
+    await until(() => deps.runtime.list().some((m) => m.name === "dev" && m.power === "running"));
+  });
 });
 
 
@@ -550,3 +884,4 @@ describe("McpServer on its own", () => {
     expect(await text("resize_machine", { machine: "dev", size: "large" })).toBe("machine dev is starting");
   });
 });
+

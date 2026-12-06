@@ -26,8 +26,26 @@ export type LocalApiCall = (
 
 export type McpServerOptions = {
   callApi: LocalApiCall;
+  /** How long a tool call waits before it answers "still running" and goes on in the background. */
+  waitMs?: number;
   log?: (line: string) => void;
+  clock?: () => number;
 };
+
+/**
+ * How long a tool call waits for its answer. Codex gives up on a tool call after 60 s, and
+ * Claude Code's idle window for HTTP servers is 5 minutes.
+ */
+export const DEFAULT_WAIT_MS = 40_000;
+
+/** Tools that don't start a second call while the same tool still runs for the same machine. */
+const ONE_AT_A_TIME = new Set(["create_machine", "wake_machine", "resize_machine", "add_project"]);
+
+/** How a tool call ended. text is what the tool says, already free of secrets. */
+type Outcome = { ok: boolean; text: string };
+
+/** How the last call that outlasted its wait ended, kept for the machine it was about. */
+type BackgroundResult = { tool: string; endedAt: string; ok: boolean; message: string };
 
 type JsonRpcId = string | number | null;
 type JsonRpcError = { code: number; message: string };
@@ -36,12 +54,20 @@ type RpcAnswer = { result: Record<string, unknown> } | { error: JsonRpcError };
 const INVALID_REQUEST: JsonRpcError = { code: -32600, message: "invalid request" };
 
 export class McpServer {
-  private readonly opts: McpServerOptions;
+  private readonly callApi: LocalApiCall;
+  private readonly waitMs: number;
   private readonly log: (line: string) => void;
+  private readonly clock: () => number;
+  /** "tool machine" for each call still running. */
+  private readonly running = new Set<string>();
+  /** The last background result per machine, until a tool call on that machine reports it. */
+  private readonly background = new Map<string, BackgroundResult>();
 
   constructor(opts: McpServerOptions) {
-    this.opts = opts;
+    this.callApi = opts.callApi;
+    this.waitMs = opts.waitMs ?? DEFAULT_WAIT_MS;
     this.log = opts.log ?? (() => {});
+    this.clock = opts.clock ?? (() => Date.now());
   }
 
   /** Answers one HTTP request to /mcp. The Origin, Host and token checks have already passed. */
@@ -164,13 +190,98 @@ export class McpServer {
     if (problem !== null) {
       return { result: toolResult(problem, true) };
     }
-    const request = apiRequest(tool.name, args);
-    const answer = await this.opts.callApi(request.method, request.path, request.body);
+    const machine = machineOf(tool.name, args);
+    const runKey = `${tool.name} ${machine}`;
+    if (ONE_AT_A_TIME.has(tool.name) && this.running.has(runKey)) {
+      return { result: toolResult(stillRunningText(tool.name, args), false) };
+    }
+    const earlier = this.takeBackgroundNotice(machine);
+
+    this.running.add(runKey);
+    const outcome = this.run(tool.name, args).finally(() => this.running.delete(runKey));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waited = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), this.waitMs);
+    });
+    const first = await Promise.race([outcome, waited]);
+    clearTimeout(timer);
+    if (first !== null) {
+      return { result: toolResult(earlier + first.text, !first.ok) };
+    }
+    void outcome.then((ended) => this.recordBackground(tool.name, machine, ended));
+    return { result: toolResult(earlier + stillRunningText(tool.name, args), false) };
+  }
+
+  /** Calls the local API for a tool and words its answer. */
+  private async run(tool: string, args: Record<string, unknown>): Promise<Outcome> {
+    const request = apiRequest(tool, args);
+    const answer = await this.callApi(request.method, request.path, request.body);
     // The local API answers 2xx on success and 4xx or 5xx otherwise.
     const ok = answer.status < 300;
-    const text = ok ? successText(tool.name, args, answer.body) : errorText(tool.name, args, answer.body);
-    // The local API has already removed its token from any message.
-    return { result: toolResult(text, !ok) };
+    // The local API has already removed its token and any .env from the answer.
+    if (!ok) {
+      return { ok, text: errorText(tool, args, answer.body) };
+    }
+    if (tool === "list_machines") {
+      const machines = answer.body.machines as Record<string, unknown>[];
+      return { ok, text: JSON.stringify({ machines: this.withBackground(machines) }) };
+    }
+    return { ok, text: successText(tool, args, answer.body) };
+  }
+
+  private recordBackground(tool: string, machine: string, ended: Outcome): void {
+    const message = ended.text.split("\n")[0]!;
+    const endedAt = new Date(this.clock()).toISOString();
+    this.background.set(machine, { tool, endedAt, ok: ended.ok, message });
+    this.log(`mcp: ${tool} on ${machine} ended in the background ${ended.ok ? "ok" : "with an error"}: ${message}`);
+  }
+
+  /** The sentence that reports a machine's last background result, which it then forgets. */
+  private takeBackgroundNotice(machine: string): string {
+    const result = this.background.get(machine);
+    if (result === undefined) {
+      return "";
+    }
+    this.background.delete(machine);
+    const how = result.ok ? "succeeded" : "failed";
+    return `Earlier, ${result.tool} on ${machine} ran in the background and ${how} at ${result.endedAt}: ${result.message}\n\n`;
+  }
+
+  /** The machines with each one's last background result, found by name or id. */
+  private withBackground(machines: Record<string, unknown>[]): Record<string, unknown>[] {
+    return machines.map((view) => {
+      const result = this.background.get(String(view.name)) ?? this.background.get(String(view.id));
+      return result === undefined ? view : { ...view, lastBackgroundCall: result };
+    });
+  }
+}
+
+/** The machine a tool call is about, or "" for list_machines. */
+function machineOf(tool: string, args: Record<string, unknown>): string {
+  if (tool === "create_machine") {
+    return String(args.name);
+  }
+  return String(args.machine ?? "");
+}
+
+/** What a call that outlasted its wait says, and how the agent learns how it ended. */
+function stillRunningText(tool: string, args: Record<string, unknown>): string {
+  const m = args.machine;
+  switch (tool) {
+    case "create_machine":
+      return `Still creating ${args.name}. Call list_machines to see when it is awake and how the create ended.`;
+    case "wake_machine":
+      return `Still waking ${m}. Call list_machines to see when it is awake and how the wake ended.`;
+    case "sleep_machine":
+      return `Still putting ${m} to sleep. Call list_machines to see when it is asleep and how the sleep ended.`;
+    case "resize_machine":
+      return `Still resizing ${m}. Call list_machines to see its size and how the resize ended.`;
+    case "delete_machine":
+      return `Still deleting ${m}. Call list_machines to see when it is gone.`;
+    case "add_project":
+      return `Still adding ${args.repo} to ${m}. A clone can take several minutes. Call list_machines to see how the add ended.`;
+    default:
+      return "Still listing the machines. Call list_machines again.";
   }
 }
 
@@ -221,6 +332,8 @@ function apiRequest(tool: string, args: Record<string, unknown>): ApiRequest {
       return { method: "POST", path: `${machine}/resize`, body: { size: args.size } };
     case "delete_machine":
       return { method: "DELETE", path: machine, body: { anyway: args.discard === true } };
+    case "add_project":
+      return { method: "POST", path: `${machine}/projects`, body: { repo: args.repo, env: args.env } };
     default:
       return { method: "GET", path: "/machines?refresh=1" };
   }
@@ -242,6 +355,11 @@ function successText(tool: string, args: Record<string, unknown>, body: Record<s
     }
     case "delete_machine":
       return `Deleted ${args.machine}.`;
+    case "add_project": {
+      const env = body.env as { path: string; bytes: number } | null;
+      const wrote = env === null ? "" : ` Wrote ${env.path}, ${env.bytes} bytes, mode 0600.`;
+      return `${projectSentence(args, body)}${wrote}`;
+    }
     default:
       return JSON.stringify(body);
   }
@@ -276,6 +394,9 @@ function wakeSkippedText(reason: string): string {
 
 /** What a tool says when the local API refused, with the hint an agent can act on. */
 function errorText(tool: string, args: Record<string, unknown>, body: Record<string, unknown>): string {
+  if (tool === "add_project") {
+    return addProjectErrorText(args, body);
+  }
   if (body.error === "budget_exceeded") {
     const verb = tool === "create_machine" ? "create" : "wake";
     const name = tool === "create_machine" ? args.name : args.machine;
@@ -292,6 +413,32 @@ function errorText(tool: string, args: Record<string, unknown>, body: Record<str
     );
   }
   return typeof body.message === "string" ? body.message : `${tool} failed: ${body.error}`;
+}
+
+/** Where the project is, as "Added" or "already on". */
+function projectSentence(args: Record<string, unknown>, body: Record<string, unknown>): string {
+  return body.existing === true
+    ? `${args.repo} is already on ${args.machine} at ${body.path}.`
+    : `Added ${args.repo} to ${args.machine} at ${body.path}.`;
+}
+
+/** A refused add_project, with how to finish it. The local API has removed the .env from body. */
+function addProjectErrorText(args: Record<string, unknown>, body: Record<string, unknown>): string {
+  const again = "Call add_project again with the same arguments";
+  if (body.error === "budget_exceeded") {
+    const sentence = budgetReachedSentence(Number(body.monthlyUsd), Number(body.spentUsd));
+    return `${sentence} Call wake_machine with force true to wake ${args.machine} anyway, then call add_project again.`;
+  }
+  if (body.error === "env_not_written") {
+    return `${projectSentence(args, body)} The .env was not written: ${body.reason}. ${again} to write it.`;
+  }
+  if (body.error === "clone_timeout") {
+    return `The clone of ${args.repo} may still be running after 15 minutes. ${again}, which picks up the existing project.`;
+  }
+  if (body.cloneStarted === true) {
+    return `${body.message}. ${again} to try again.`;
+  }
+  return String(body.message);
 }
 
 function toolResult(text: string, isError: boolean): Record<string, unknown> {

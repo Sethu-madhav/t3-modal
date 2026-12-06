@@ -116,6 +116,23 @@ export const TOOLS: readonly ToolSpec[] = [
     required: ["machine"],
     annotations: { destructiveHint: true },
   },
+  {
+    name: "add_project",
+    description:
+      "Clones a GitHub repo onto a machine as a T3 project, waking the machine first, and writes the " +
+      "project's .env when env is given. A clone can take several minutes. Calling it again with the " +
+      "same arguments picks up a project already there and writes the .env again.",
+    properties: {
+      machine,
+      repo: { type: "string", description: "owner/repo, or an https URL with no user, password, query or fragment" },
+      env: {
+        type: "string",
+        description: "The .env contents, at most 16 KiB of UTF-8. Written with mode 0600 and never repeated in an answer",
+      },
+    },
+    required: ["machine", "repo"],
+    annotations: {},
+  },
 ];
 
 /** The tools as tools/list shows them. */
