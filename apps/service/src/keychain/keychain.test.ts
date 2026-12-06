@@ -26,6 +26,7 @@ describe("BunKeychain", () => {
     expect(secretKeys.adminToken()).toBe("admin-token");
     expect(secretKeys.machineSecret("m_abc123")).toBe("machine:m_abc123:secret");
     expect(secretKeys.upstreamToken("m_abc123")).toBe("machine:m_abc123:upstream");
+    expect(secretKeys.proxyTokens("m_abc123")).toBe("machine:m_abc123:proxy-tokens");
   });
 
   test("stores, reads, overwrites and deletes secrets in macOS Keychain under an isolated service name", async () => {

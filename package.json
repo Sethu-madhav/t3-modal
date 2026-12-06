@@ -8,7 +8,7 @@
   ],
   "scripts": {
     "test": "bun run typecheck && bun run test:bun && bun run test:daemon && bun run test:controller && bun run check:lock && bun run check:daemon",
-    "typecheck": "tsc -p packages/shared && tsc -p packages/shared/test && tsc -p apps/daemon && tsc -p apps/service",
+    "typecheck": "tsc -p packages/shared && tsc -p packages/shared/test && tsc -p packages/t3-contracts && tsc -p apps/daemon && tsc -p apps/service",
     "test:bun": "bun test apps/service packages/shared",
     "test:daemon": "apps/daemon/scripts/test.sh",
     "build:daemon": "bun build apps/daemon/src/main.ts --target=node --format=esm --outfile modal/sandbox/daemon.mjs",

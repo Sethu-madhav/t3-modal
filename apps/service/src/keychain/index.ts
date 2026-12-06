@@ -18,6 +18,8 @@ export const secretKeys = {
   adminToken: (): string => "admin-token",
   machineSecret: (machineId: string): string => `machine:${machineId}:secret`,
   upstreamToken: (machineId: string): string => `machine:${machineId}:upstream`,
+  /** A JSON list of the SHA-256 hashes of the machine's proxy tokens, never the tokens. */
+  proxyTokens: (machineId: string): string => `machine:${machineId}:proxy-tokens`,
 };
 
 /** SecretStore implementation backed by Bun.secrets (macOS Keychain Services). */
