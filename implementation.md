@@ -774,27 +774,29 @@ The service shows a macOS notification when:
 - A GitHub token expires within 7 days, or has expired.
 
 Where each notice comes from:
-- **Machines.** Each controller poll (§9.9) passes the machines from `GET /machines` to the notices. The rollover notice shows when `keepAwakeUntil` is still ahead and the time is between `rolloverAt` minus 20 minutes and `rolloverAt`. A poll runs every 60 seconds, so the notice comes at most 1 minute late. The fallback notices read `memoryFallbacks` and `restoredFromPrevious`.
-- **Budget.** The service reads `GET /budget` at start and every 15 minutes. A faster poll would make the controller read every state file each time (§6.5). The 80% notice needs a budget above $0. It compares `spentUsd × 5` with `monthlyUsd × 4`, so floating point can't move the line. A budget of $0 gets only the blocked notice.
+- **Machines.** Each controller poll (§9.9) passes the machines it read to the notices. The controller has no `GET /machines` route yet, so `ControllerCloud.list` reads `GET /machines/{id}` for each machine. If checking them throws, the poll logs a fixed line and goes on. The rollover notice shows when `keepAwakeUntil` is still ahead and the time is between `rolloverAt` minus 20 minutes and `rolloverAt`. A poll runs every 60 seconds, so the notice comes at most 1 minute late. The fallback notices read `memoryFallbacks` and `restoredFromPrevious`.
+- **Budget.** The service reads `GET /budget` at start and every 15 minutes. A faster poll would make the controller read every state file each time (§6.5). The 80% notice needs a budget above $0. It compares `spentUsd × 5` with `monthlyUsd × 4`, so floating point can't move the line. A budget of $0 gets only the blocked notice. A failed check logs a fixed line without the controller's error text, which could hold a URL or a token. An answer that arrives after the service stops shows nothing.
 - **GitHub.** The daily expiry check (§12.2) passes the saved expiry to the notices.
 
 Each event notifies once. `~/.t3modal/notices.json`, mode 0600 and written atomically, records what was shown, so a restart doesn't repeat it:
 - The rollover notice keeps the `rolloverAt` it named, so the next sandbox's rollover notifies again.
 - The memory fallback notice keeps a mark while the count stays at 3 or more. A count below 3 clears the mark, so a new run of 3 notifies again. Failed sleeps work the same way.
 - The fallback wake notice keeps the sandbox id, since `restoredFromPrevious` stays true until the next sleep.
-- The 80% notice keeps the UTC month, so it shows once a month.
+- The 80% notice keeps the UTC month, so it shows once a month. The month comes from the laptop's clock, because `GET /budget` doesn't say which month it summed, so a laptop clock that is wrong at the turn of a month can put the notice in the wrong month.
 - The blocked notice keeps `blockedAt`. `PUT /budget` clears it, and the next refused wake sets a new one.
 - The GitHub notices keep the expiry and the time of each notice. Each expiry gets 2 notices at most, one within 7 days and one once it has passed. A new token with a new expiry starts again.
-- A machine that leaves `GET /machines` loses its records.
+- A machine that a poll no longer returns loses its records.
+
+The service saves a record before it shows the notice, so a crash between the two loses that notice rather than repeating it. If `notices.json` isn't JSON, the service starts with no records. A field of the wrong type is dropped. Either way, some notices may show again. A failed read or save logs a fixed line that names the file.
 
 An event that starts and ends while the service is down never notifies. For example, a fallback wake whose sandbox slept again before the next poll shows nothing.
 
 Delivery:
 - The service runs `osascript` with the title and body as arguments after `--`. Its script reads them from `argv`, so no shell and no AppleScript parser reads the text, and nothing needs escaping.
-- Control characters become spaces. The title is cut at 120 characters and the body at 400.
+- Control characters, line and paragraph separators, and bidi controls become spaces. The title is cut at 120 characters and the body at 400.
 - Each notice also goes to the service log as `notice: <title>: <body>`.
 - The text comes from fixed templates. It names the machine, dates and dollar amounts, and never an error string, a URL or a token.
-- Off macOS, notices go only to the log. If `osascript` fails to start or exits with an error, the log says so once.
+- Off macOS, or with `T3MODAL_NOTICES=log`, notices go only to the log. Tests that start the service as a process set it. If `osascript` fails to start or exits with an error, the log says so once.
 
 ### 8.5 Secrets on the laptop
 

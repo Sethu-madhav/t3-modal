@@ -8,6 +8,26 @@ import { resolveCliApiPort, startService, type RunningService } from "./service.
 import { StateStore } from "./state/index.ts";
 import { GitHubClient } from "./github/index.ts";
 
+/** A running machine whose last wake fell back to the previous image. */
+const FALLBACK_MACHINE = {
+  id: "m-1",
+  name: "dev",
+  size: "default",
+  power: "running",
+  sandboxId: "sb-1",
+  endpoints: null,
+  images: [],
+  failedImages: [],
+  restoredFromPrevious: true,
+  stoppedAt: 0,
+  error: null,
+  lastHeartbeatAt: 0,
+  nextDueAt: null,
+  keepAwakeUntil: 0,
+  memoryFallbacks: 0,
+  rolloverAt: null,
+};
+
 describe("service startup, shutdown and single compiled binary", () => {
   let dir: string;
   let running: RunningService | null = null;
@@ -105,6 +125,9 @@ describe("service startup, shutdown and single compiled binary", () => {
   type FakeControllerOptions = {
     machines?: unknown[];
     budget?: unknown;
+    /** The GET /budget answer waits for this, so a test can answer after stop(). */
+    budgetGate?: Promise<void>;
+    budgetStatus?: number;
     notify?: (title: string, body: string) => void;
     timers?: { setInterval: (fn: () => void, ms: number) => unknown; clearInterval: (handle: unknown) => void };
   };
@@ -123,7 +146,8 @@ describe("service startup, shutdown and single compiled binary", () => {
         }
         if (path === "/budget") {
           budgetReads += 1;
-          return Response.json(fake.budget ?? { monthlyUsd: 20, spentUsd: 0, blockedAt: null });
+          await fake.budgetGate;
+          return Response.json(fake.budget ?? { monthlyUsd: 20, spentUsd: 0, blockedAt: null }, { status: fake.budgetStatus ?? 200 });
         }
         return Response.json({ machines: fake.machines ?? [] });
       },
@@ -157,30 +181,68 @@ describe("service startup, shutdown and single compiled binary", () => {
 
   test("a controller poll that shows a fallback wake makes a notification", async () => {
     const shown: string[] = [];
-    const fallback = {
-      id: "m-1",
-      name: "dev",
-      size: "default",
-      power: "running",
-      sandboxId: "sb-1",
-      endpoints: null,
-      images: [],
-      failedImages: [],
-      restoredFromPrevious: true,
-      stoppedAt: 0,
-      error: null,
-      lastHeartbeatAt: 0,
-      nextDueAt: null,
-      keepAwakeUntil: 0,
-      memoryFallbacks: 0,
-      rolloverAt: null,
-    };
+    const fallback = FALLBACK_MACHINE;
 
     await startWithFakeController({}, [], { machines: [fallback], notify: (title) => shown.push(title) });
     await running!.runtime.pollControllerOnce();
 
     expect(shown).toEqual(["Machine woke from an older image"]);
     expect(JSON.parse(readFileSync(join(dir, "notices.json"), "utf8")).machines["m-1"].restoredSandboxId).toBe("sb-1");
+  });
+
+  test("a notifier that throws doesn't break the controller poll", async () => {
+    new StateStore(dir).save({
+      machines: [{ id: "m-1", name: "dev", size: "default", t3Version: "0.1.10", port: 41001, images: [], createdAt: 0 }],
+      retiredPorts: [],
+    });
+    const logLines: string[] = [];
+    await startWithFakeController({}, logLines, {
+      machines: [{ ...FALLBACK_MACHINE }],
+      notify: () => {
+        throw new Error("sk-ant-oat01-should-not-be-logged");
+      },
+    });
+
+    const views = await running!.runtime.pollControllerOnce();
+
+    expect(views.map((v) => [v.id, v.power])).toEqual([["m-1", "running"]]);
+    expect(logLines).toContain("checking the machines for notices failed");
+    expect(logLines.filter((l) => l.startsWith("initial controller sync failed"))).toEqual([]);
+    expect(logLines.join("\n")).not.toContain("sk-ant");
+  });
+
+  test("a budget answer that arrives after stop shows no notice", async () => {
+    const shown: string[] = [];
+    let answer!: () => void;
+    const { budgetReads } = await startWithFakeController({}, [], {
+      budget: { monthlyUsd: 20, spentUsd: 20, blockedAt: Date.now() },
+      budgetGate: new Promise((resolve) => (answer = resolve)),
+      notify: (title) => shown.push(title),
+    });
+    for (let i = 0; i < 100 && budgetReads() === 0; i++) {
+      await Bun.sleep(5);
+    }
+
+    running!.stop();
+    running = null;
+    answer();
+    await Bun.sleep(50);
+
+    expect(shown).toEqual([]);
+  });
+
+  test("a failed budget check logs a fixed line", async () => {
+    const logLines: string[] = [];
+    await startWithFakeController({}, logLines, {
+      budget: { error: "internal", message: "token sk-ant-oat01-leak at https://x.modal.run/?_modal_connect_token=abc" },
+      budgetStatus: 500,
+    });
+    for (let i = 0; i < 100 && !logLines.some((l) => l.startsWith("budget check")); i++) {
+      await Bun.sleep(5);
+    }
+
+    expect(logLines.filter((l) => l.startsWith("budget check"))).toEqual(["budget check failed, so budget notices wait for the next check"]);
+    expect(logLines.join("\n")).not.toContain("sk-ant");
   });
 
   test("the service polls the budget at start and every 15 minutes, and notifies at 80%", async () => {
@@ -304,6 +366,7 @@ describe("service startup, shutdown and single compiled binary", () => {
         },
         github: new GitHubClient({ apiBaseUrl: `http://127.0.0.1:${fakeGithub.port}` }),
         log: () => {},
+        notify: () => {},
       });
       const apiToken = readFileSync(join(dir, "api-token"), "utf8").trim();
       const res = await fetch(`http://127.0.0.1:${running.port}/accounts/github`, {
@@ -388,6 +451,7 @@ describe("service startup, shutdown and single compiled binary", () => {
         T3MODAL_CONTROLLER_URL: `http://127.0.0.1:${fakeController.port}`,
         T3MODAL_API_PORT: "0",
         T3MODAL_KEYCHAIN_SERVICE: keychainService,
+        T3MODAL_NOTICES: "log", // a test must never show a macOS notification
       };
       const proc = Bun.spawn(["bun", entryPath, "service"], { env: svcEnv, stdout: "pipe", stderr: "pipe" });
       try {

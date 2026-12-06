@@ -20,8 +20,11 @@ export type Spawn = (argv: string[]) => { exited: Promise<number> };
 const MAX_TITLE = 120;
 const MAX_BODY = 400;
 
+/** Control characters, line and paragraph separators, and bidi embeddings, overrides and isolates. */
+const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g;
+
 function plain(text: string, max: number): string {
-  return text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").slice(0, max);
+  return text.replace(UNPRINTABLE, " ").slice(0, max);
 }
 
 function bunSpawn(argv: string[]): { exited: Promise<number> } {
@@ -29,12 +32,26 @@ function bunSpawn(argv: string[]): { exited: Promise<number> } {
 }
 
 /**
- * Shows each notice with macOS's osascript, and writes it to the log as well. The text goes to
- * osascript as arguments, so no shell and no AppleScript parser reads it. Off macOS, or with no
- * spawn, notices go only to the log. The first failure to show one is logged once.
+ * The service's notifier. It shows notices with osascript on macOS. Off macOS, or with
+ * T3MODAL_NOTICES=log, as tests that start the service as a process set, notices go only to the log.
  */
-export function macNotifier(opts: { log: (line: string) => void; spawn?: Spawn | null }): Notifier {
-  const spawn = opts.spawn === undefined ? (process.platform === "darwin" ? bunSpawn : null) : opts.spawn;
+export function serviceNotifier(opts: {
+  env: Record<string, string | undefined>;
+  log: (line: string) => void;
+  platform?: string;
+  spawn?: Spawn;
+}): Notifier {
+  const toLog = opts.env.T3MODAL_NOTICES === "log" || (opts.platform ?? process.platform) !== "darwin";
+  return macNotifier({ log: opts.log, spawn: toLog ? null : (opts.spawn ?? bunSpawn) });
+}
+
+/**
+ * Shows each notice with macOS's osascript, and writes it to the log as well. The text goes to
+ * osascript as arguments, so no shell and no AppleScript parser reads it. With no spawn, notices
+ * go only to the log. The first failure to show one is logged once.
+ */
+export function macNotifier(opts: { log: (line: string) => void; spawn: Spawn | null }): Notifier {
+  const spawn = opts.spawn;
   let failureLogged = false;
   const failed = () => {
     if (!failureLogged) {
@@ -123,10 +140,11 @@ export class Notices {
     this.record = this.load();
   }
 
-  /** Checks the machines from one controller poll. */
+  /** Checks the machines from one controller poll. It saves what it will show before it shows it. */
   observeMachines(machines: readonly ControllerMachine[]): void {
     const now = this.clock();
     let changed = false;
+    const pending: Array<[string, string]> = [];
     const present = new Set(machines.map((m) => m.id));
     for (const id of Object.keys(this.record.machines)) {
       if (!present.has(id)) {
@@ -147,15 +165,18 @@ export class Notices {
         seen.rolloverAt = rolloverAt;
         changed = true;
         const minutes = Math.ceil((rolloverAt - now) / MINUTE_MS);
-        this.notify("Machine rolls over soon", `${m.name} is kept awake and rolls over in ${minutes} minutes.`);
+        pending.push([
+          "Machine rolls over soon",
+          `${m.name} is kept awake and rolls over in ${minutes === 1 ? "1 minute" : `${minutes} minutes`}.`,
+        ]);
       }
       if (m.memoryFallbacks >= IN_A_ROW && seen.memoryFallbacks !== true) {
         seen.memoryFallbacks = true;
         changed = true;
-        this.notify(
+        pending.push([
           "Memory sleeps keep failing",
           `${m.name} fell back to a disk sleep or a fresh boot ${m.memoryFallbacks} times in a row, so its wakes are slower.`,
-        );
+        ]);
       } else if (m.memoryFallbacks < IN_A_ROW && seen.memoryFallbacks !== undefined) {
         delete seen.memoryFallbacks;
         changed = true;
@@ -163,14 +184,17 @@ export class Notices {
       if (m.restoredFromPrevious && m.sandboxId !== null && seen.restoredSandboxId !== m.sandboxId) {
         seen.restoredSandboxId = m.sandboxId;
         changed = true;
-        this.notify(
+        pending.push([
           "Machine woke from an older image",
           `${m.name} couldn't boot from its newest image, so it woke from the one before. Changes saved after that image aren't on the machine.`,
-        );
+        ]);
       }
     }
     if (changed) {
       this.save();
+    }
+    for (const [title, body] of pending) {
+      this.notify(title, body);
     }
   }
 
@@ -236,24 +260,53 @@ export class Notices {
     }
   }
 
+  /**
+   * Reads notices.json. A file that isn't JSON starts empty. A field of the wrong type is dropped,
+   * so a hand-edited or damaged file can't break a poll.
+   */
   private load(): NoticesFile {
     if (!existsSync(this.path)) {
       return { machines: {} };
     }
+    let doc: unknown;
     try {
-      const doc = JSON.parse(readFileSync(this.path, "utf8")) as Partial<NoticesFile>;
-      return { ...doc, machines: doc.machines ?? {} };
-    } catch (err) {
-      this.log(`reading ${this.path} failed, so earlier notices may repeat: ${err instanceof Error ? err.message : String(err)}`);
+      doc = JSON.parse(readFileSync(this.path, "utf8"));
+    } catch {
+      this.log(`reading ${this.path} failed, so earlier notices may repeat`);
       return { machines: {} };
     }
+    const file: NoticesFile = { machines: {} };
+    if (!isRecord(doc)) {
+      return file;
+    }
+    if (isRecord(doc.machines)) {
+      for (const [id, seen] of Object.entries(doc.machines)) {
+        if (isRecord(seen)) {
+          file.machines[id] = seen as MachineNotices;
+        }
+      }
+    }
+    if (typeof doc.budgetWarnedMonth === "string") {
+      file.budgetWarnedMonth = doc.budgetWarnedMonth;
+    }
+    if (Number.isFinite(doc.budgetBlockedAt)) {
+      file.budgetBlockedAt = doc.budgetBlockedAt as number;
+    }
+    if (isRecord(doc.github) && Number.isFinite(doc.github.expiresAt)) {
+      file.github = doc.github as NoticesFile["github"];
+    }
+    return file;
   }
 
   private save(): void {
     try {
       writeAtomic(this.path, `${JSON.stringify(this.record, null, 2)}\n`, 0o600);
-    } catch (err) {
-      this.log(`saving ${this.path} failed, so these notices may repeat after a restart: ${err instanceof Error ? err.message : String(err)}`);
+    } catch {
+      this.log(`saving ${this.path} failed, so these notices may repeat after a restart`);
     }
   }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

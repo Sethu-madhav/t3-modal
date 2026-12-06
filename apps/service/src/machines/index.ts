@@ -674,7 +674,12 @@ export class MachineRuntime {
         this.endpoints.delete(missingId);
         this.daemonStatuses.delete(missingId);
       }
-      this.onControllerPoll(result.machines);
+      try {
+        this.onControllerPoll(result.machines);
+      } catch {
+        // A notices bug must never break polling. The error could quote a notice, so it isn't logged.
+        this.log("checking the machines for notices failed");
+      }
       return this.list();
     })();
 

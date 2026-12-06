@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BudgetReport, ControllerMachine } from "@t3modal/shared";
@@ -35,11 +35,13 @@ describe("notices", () => {
   let dir: string;
   let now: number;
   let shown: Array<{ title: string; body: string }>;
+  let logLines: string[];
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "t3modal-notices-"));
     now = NOW;
     shown = [];
+    logLines = [];
   });
 
   afterEach(() => {
@@ -51,6 +53,7 @@ describe("notices", () => {
       path: join(dir, "notices.json"),
       clock: () => now,
       notify: (title, body) => shown.push({ title, body }),
+      log: (line) => logLines.push(line),
     });
   }
 
@@ -111,6 +114,11 @@ describe("notices", () => {
     later.observeMachines([machine({ memoryFallbacks: 0 })]);
     later.observeMachines([machine({ memoryFallbacks: 3 })]);
     expect(shown).toHaveLength(2);
+  });
+
+  test("a rollover less than 1 minute away says 1 minute", () => {
+    notices().observeMachines([machine({ keepAwakeUntil: NOW + 3600_000, rolloverAt: NOW + 30_000 })]);
+    expect(shown[0]!.body).toContain("rolls over in 1 minute.");
   });
 
   test("a wake that fell back to the previous image notifies once for that sandbox", () => {
@@ -222,5 +230,88 @@ describe("notices", () => {
     n.observeGithubExpiry(NOW + DAY_MS);
     n.observeGithubExpiry(NOW + 2 * DAY_MS);
     expect(shown.map((s) => s.title)).toEqual(["GitHub token expired", "GitHub token expires soon", "GitHub token expires soon"]);
+  });
+
+  test("one budget report at 80% with a blocked wake shows both notices", () => {
+    notices().observeBudget({ monthlyUsd: 20, spentUsd: 20, blockedAt: NOW });
+    expect(shown.map((s) => s.title)).toEqual(["Budget 80% spent", "Budget blocked a wake"]);
+  });
+
+  test("notices.json is written with mode 0600", () => {
+    notices().observeMachines([machine({ restoredFromPrevious: true })]);
+    expect(statSync(join(dir, "notices.json")).mode & 0o777).toBe(0o600);
+  });
+
+  test("a machine notice is saved before it shows", () => {
+    const saved: unknown[] = [];
+    new Notices({
+      path: join(dir, "notices.json"),
+      clock: () => now,
+      notify: () => saved.push(JSON.parse(readFileSync(join(dir, "notices.json"), "utf8")).machines["m-1"].restoredSandboxId),
+    }).observeMachines([machine({ restoredFromPrevious: true })]);
+    expect(saved).toEqual(["sb-1"]);
+  });
+
+  test("a notices file with the wrong shape keeps only the records that fit", () => {
+    const path = join(dir, "notices.json");
+    writeFileSync(path, JSON.stringify({ machines: 5, budgetWarnedMonth: 7, budgetBlockedAt: "x", github: "y" }));
+    const n = notices();
+    n.observeMachines([machine({ restoredFromPrevious: true })]);
+    n.observeBudget({ monthlyUsd: 20, spentUsd: 17, blockedAt: NOW });
+    n.observeGithubExpiry(NOW + DAY_MS);
+    expect(shown).toHaveLength(4);
+
+    shown = [];
+    writeFileSync(
+      path,
+      JSON.stringify({
+        machines: { "m-1": "x", "m-2": [1], "m-3": { restoredSandboxId: "sb-3" } },
+        budgetWarnedMonth: "2027-01",
+        github: { expiresAt: "soon" },
+      }),
+    );
+    const m = notices();
+    m.observeMachines([
+      machine({ restoredFromPrevious: true }),
+      machine({ id: "m-2", restoredFromPrevious: true, sandboxId: "sb-2" }),
+      machine({ id: "m-3", restoredFromPrevious: true, sandboxId: "sb-3" }),
+    ]);
+    m.observeBudget({ monthlyUsd: 20, spentUsd: 17, blockedAt: null });
+    m.observeGithubExpiry(NOW + DAY_MS);
+    expect(shown.map((s) => s.title)).toEqual(["Machine woke from an older image", "Machine woke from an older image", "GitHub token expires soon"]);
+  });
+
+  test("a notices file that isn't JSON starts empty and logs a fixed line", () => {
+    const path = join(dir, "notices.json");
+    writeFileSync(path, "{ not json sk-ant-secret");
+    notices().observeMachines([machine({ restoredFromPrevious: true })]);
+    expect(shown).toHaveLength(1);
+    expect(logLines).toEqual([`reading ${path} failed, so earlier notices may repeat`]);
+  });
+
+  test("a notices file that can't be saved logs a fixed line and still notifies", () => {
+    const path = join(dir, "notices.json");
+    mkdirSync(path);
+    notices().observeMachines([machine({ restoredFromPrevious: true })]);
+    expect(shown).toHaveLength(1);
+    expect(logLines).toEqual([
+      `reading ${path} failed, so earlier notices may repeat`,
+      `saving ${path} failed, so these notices may repeat after a restart`,
+    ]);
+  });
+
+  test("a damaged notices file is cleaned at the next save, and null never breaks a poll", () => {
+    const path = join(dir, "notices.json");
+    for (const damaged of ["null", JSON.stringify({ machines: null })]) {
+      writeFileSync(path, damaged);
+      expect(() => notices().observeMachines([machine({})])).not.toThrow();
+    }
+
+    writeFileSync(
+      path,
+      JSON.stringify({ machines: { "m-1": [1] }, budgetWarnedMonth: 7, budgetBlockedAt: "x", github: { expiresAt: "soon" } }),
+    );
+    notices().observeMachines([machine({ restoredFromPrevious: true })]);
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ machines: { "m-1": { restoredSandboxId: "sb-1" } } });
   });
 });

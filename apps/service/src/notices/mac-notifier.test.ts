@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { macNotifier } from "./index.ts";
+import { macNotifier, serviceNotifier, type Spawn } from "./index.ts";
 
 describe("macOS notifier", () => {
   test("title and body reach osascript as arguments, never as script text", async () => {
@@ -36,6 +36,9 @@ describe("macOS notifier", () => {
 
     notify("t".repeat(121), "b".repeat(401));
     expect(calls[1]!.slice(-2)).toEqual(["t".repeat(120), "b".repeat(400)]);
+
+    notify("a\u2028b\u2029c", "x\u202ay\u202ez\u2066w\u2069v\u200fu");
+    expect(calls[2]!.slice(-2)).toEqual(["a b c", "x y z w v\u200fu"]);
   });
 
   test("a failed osascript falls back to the log", async () => {
@@ -62,5 +65,24 @@ describe("macOS notifier", () => {
     macNotifier({ log: (line) => logLines.push(line), spawn: null })("Budget 80% spent", "x");
     await Bun.sleep(0);
     expect(logLines).toEqual(["notice: Budget 80% spent: x"]);
+  });
+
+  test("the service sends notices to osascript only on macOS, and only to the log with T3MODAL_NOTICES=log", async () => {
+    const shownWith = (env: Record<string, string | undefined>, platform: string): number => {
+      let spawned = 0;
+      const spawn: Spawn = () => {
+        spawned += 1;
+        return { exited: Promise.resolve(0) };
+      };
+      const logLines: string[] = [];
+      serviceNotifier({ env, log: (line) => logLines.push(line), platform, spawn })("Budget 80% spent", "x");
+      expect(logLines).toEqual(["notice: Budget 80% spent: x"]);
+      return spawned;
+    };
+
+    expect(shownWith({}, "darwin")).toBe(1);
+    expect(shownWith({ T3MODAL_NOTICES: "macos" }, "darwin")).toBe(1);
+    expect(shownWith({ T3MODAL_NOTICES: "log" }, "darwin")).toBe(0);
+    expect(shownWith({}, "linux")).toBe(0);
   });
 });

@@ -13,7 +13,7 @@ import { Projects } from "./projects/index.ts";
 import type { GitHubClient } from "./github/index.ts";
 import { BunKeychain, DEFAULT_KEYCHAIN_SERVICE, secretKeys, type SecretStore } from "./keychain/index.ts";
 import { MachineRuntime } from "./machines/index.ts";
-import { macNotifier, Notices, type Notifier } from "./notices/index.ts";
+import { Notices, serviceNotifier, type Notifier } from "./notices/index.ts";
 import {
   DEFAULT_API_PORT,
   ensureApiToken,
@@ -104,7 +104,7 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
 
   const notices = new Notices({
     path: join(stateDir, "notices.json"),
-    notify: opts.notify ?? macNotifier({ log }),
+    notify: opts.notify ?? serviceNotifier({ env, log }),
     log,
   });
   const timers = opts.timers ?? defaultTimers;
@@ -135,17 +135,22 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
   }
   runtime.startPolling();
   const stopExpiryChecks = accounts.startExpiryChecks(timers);
+  let stopped = false;
   const budgetCloud = cloud;
   const checkBudget = () => {
-    budgetCloud.budget().then(
-      (report) => notices.observeBudget(report),
-      (err) => log(`budget check failed: ${err instanceof Error ? err.message : String(err)}`),
-    );
+    budgetCloud
+      .budget()
+      .then((report) => {
+        if (!stopped) {
+          notices.observeBudget(report);
+        }
+      })
+      // A fixed line, since the controller's error text could hold a URL or a token.
+      .catch(() => log("budget check failed, so budget notices wait for the next check"));
   };
   checkBudget();
   const budgetTimer = timers.setInterval(checkBudget, BUDGET_CHECK_MS);
 
-  let stopped = false;
   return {
     port: server.port,
     stateDir,
