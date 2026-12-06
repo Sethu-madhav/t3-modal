@@ -642,6 +642,7 @@ class Controller:
             # The machine stays asleep, and the first tick after the budget is raised wakes it.
             print(f"the due wake of machine {machine_id} was refused: {e}", flush=True)
             return
+        # Defensive. A due wake under the lease raises NotDue for a machine that isn't stopped, so it never joins today.
         if begun is None or not begun[1]:
             return
         op_id, logged_at = begun[0].start_op_id, begun[0].wake_log[0]

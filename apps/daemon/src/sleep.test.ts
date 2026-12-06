@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
@@ -14,7 +15,6 @@ import {
   DEFAULT_DRAIN_TIMEOUT_MS,
   DEFAULT_RECORD_TIMEOUT_MS,
   DEFAULT_IDLE_BEFORE_STANDBY_MS,
-  DEFAULT_POST_RETRY_DELAYS_MS,
   DEFAULT_STANDBY_MS,
   ROLLOVER_FORCED_MS,
   type SleepOptions,
@@ -634,13 +634,29 @@ test("POST /sleep retries transiently on 503 and recovers to active if it keeps 
   assert.equal(existsSync(s2.sup!.holdPath), false);
 });
 
-/** A controller URL whose port nothing listens on, as when the controller can't be reached. */
-async function unreachableController(): Promise<string> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return url;
+/** Port 1 on the loopback address, where nothing listens, as when the controller can't be reached. */
+const UNREACHABLE_CONTROLLER = "http://127.0.0.1:1";
+
+/**
+ * Records each wait the sleeper makes through node:timers/promises and ends it at once. sleep.ts
+ * imports that setTimeout, and syncBuiltinESMExports passes the wrapper to its import.
+ */
+function recordWaits(): { waits: number[]; restore: () => void } {
+  const timers = createRequire(import.meta.url)("node:timers/promises") as typeof import("node:timers/promises");
+  const real = timers.setTimeout;
+  const waits: number[] = [];
+  timers.setTimeout = ((ms: number, value: unknown, options: unknown) => {
+    waits.push(ms);
+    return real(0, value, options as Parameters<typeof real>[2]);
+  }) as typeof real;
+  syncBuiltinESMExports();
+  return {
+    waits,
+    restore() {
+      timers.setTimeout = real;
+      syncBuiltinESMExports();
+    },
+  };
 }
 
 const failedSleepRequests = (logs: string[]) => logs.filter((l) => l.startsWith("controller sleep request failed")).length;
@@ -648,7 +664,7 @@ const failedSleepRequests = (logs: string[]) => logs.filter((l) => l.startsWith(
 // §6.6: The controller is unreachable during a sleep
 test("a controller that can't be reached gets the sleep request 3 times, then the daemon returns to active and tries again after the next idle period", async () => {
   const s = await setup({
-    controllerUrl: await unreachableController(),
+    controllerUrl: UNREACHABLE_CONTROLLER,
     withSupervisor: true,
     memorySleep: false,
     timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
@@ -667,8 +683,48 @@ test("a controller that can't be reached gets the sleep request 3 times, then th
 });
 
 // §6.6: The controller is unreachable during a sleep
-test("the sleep request is tried again 2 s and then 4 s after a failure", () => {
-  assert.deepEqual(DEFAULT_POST_RETRY_DELAYS_MS, [2_000, 4_000]);
+test("by default a sleep request the controller can't take is tried again 2 s and then 4 s after each failure", async (t) => {
+  const recorded = recordWaits();
+  t.after(recorded.restore);
+  const s = await setup({
+    controllerUrl: UNREACHABLE_CONTROLLER,
+    memorySleep: false,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+    postRetryDelaysMs: undefined,
+  });
+
+  await s.advance(5_000);
+  await waitUntil(() => s.releaseCalls === 1 && s.sleeper.status().phase === "active");
+
+  assert.equal(failedSleepRequests(s.logs), 3);
+  // Sleepers that earlier tests left running poll every 10 to 20 ms through the same setTimeout, and
+  // no other test uses the default retry delays, so the waits of 1 s or more are this sleep's.
+  assert.deepEqual(recorded.waits.filter((ms) => ms >= 1_000), [2_000, 4_000]);
+});
+
+// §6.6: The controller is unreachable during a sleep
+test("a memory sleep the controller can't take returns to active without restarting T3 and clears the database backup", async () => {
+  let backedUp = 0;
+  const s: Awaited<ReturnType<typeof setup>> = await setup({
+    controllerUrl: UNREACHABLE_CONTROLLER,
+    withSupervisor: true,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+    backupDb: async () => {
+      writeFileSync(s.backupPath, "backup");
+      writeFileSync(s.markerPath, `${DB_BACKUP_NAME}\n`);
+      backedUp++;
+    },
+  });
+
+  await s.advance(5_000);
+  await waitUntil(() => s.sleeper.status().phase === "active" && failedSleepRequests(s.logs) === 3);
+
+  assert.equal(backedUp, 1);
+  assert.equal(existsSync(s.markerPath), false);
+  assert.equal(existsSync(s.backupPath), false);
+  assert.equal(s.stopHoldCalls, 0);
+  assert.equal(s.releaseCalls, 0);
+  assert.equal(s.tr.idle.idleMs(), 0);
 });
 
 // §6.6: Ending the sandbox fails after the snapshot and state write
@@ -1418,7 +1474,6 @@ test("a forced rollover's backup that fails after the sleeper closed doesn't fal
   assert.equal(s.releaseCalls, 0);
 });
 
-// §6.6: The controller is unreachable during a sleep
 test("a forced rollover the controller refuses returns to active and starts again at the next tick", async () => {
   const ctrl = await fakeController({ sleepStatuses: [409] });
   const s = await setup({ controller: ctrl, startedAt: T0 - FORCED, timers: { drainTimeoutMs: 20 } });
@@ -1434,7 +1489,7 @@ test("a forced rollover the controller refuses returns to active and starts agai
 
 // §6.6: The controller is unreachable during a sleep
 test("a forced rollover whose controller can't be reached returns to active and starts again at the next tick", async () => {
-  const s = await setup({ controllerUrl: await unreachableController(), startedAt: T0 - FORCED, timers: { drainTimeoutMs: 20 } });
+  const s = await setup({ controllerUrl: UNREACHABLE_CONTROLLER, startedAt: T0 - FORCED, timers: { drainTimeoutMs: 20 } });
   s.tr.t3.threads = [runningThread("t1")];
   await s.advance(5_000);
   await waitUntil(() => failedSleepRequests(s.logs) === 3 && s.sleeper.status().phase === "active");

@@ -11,45 +11,112 @@ import re
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
-TAG = re.compile(r"^\s*(?:#|//) §6\.6: (.+?)\s*$")
+TAG = re.compile(r"^\s*(?:#|//) §6\.6: (\S.*?)\s*$")
+TAG_LIKE = re.compile(r"^\s*(?:#|//)\s*§\s*6\.6")
+TEST_START = ("def test_", "async def test_", "test(", "it(", "test.each")
+CELL_EDGE = re.compile(r"(?<!\\)\|")
 
 
-def failure_rows() -> list[str]:
-    """The Failure column of the table under '### 6.6 Failure handling', read from implementation.md."""
-    lines = (REPO / "implementation.md").read_text().splitlines()
+def failure_rows(text: str) -> list[str]:
+    """The Failure column of the table under '### 6.6 Failure handling' in the given Markdown."""
+    lines = text.splitlines()
     start = lines.index("### 6.6 Failure handling")
     rows: list[str] = []
     for line in lines[start + 1 :]:
         if line.startswith("#"):
             break
         if line.startswith("|") and not line.startswith("|---"):
-            rows.append(line.split("|")[1].strip())
+            rows.append(CELL_EDGE.split(line)[1].strip().replace("\\|", "|"))
     assert rows and rows[0] == "Failure", "the §6.6 table has no Failure column"
     return rows[1:]
 
 
-def tagged_rows() -> dict[str, list[str]]:
-    """Each row named by a tag in the controller's and the apps' test files, with where it was named."""
-    files = [*(REPO / "modal/controller/tests").rglob("test_*.py"), *(REPO / "apps").glob("*/src/**/*.test.ts")]
+def files_with_tests(root: Path = REPO) -> list[Path]:
+    """The controller's tests, and the TypeScript tests in apps and packages, outside node_modules."""
+    ts = [p for top in ("apps", "packages") for pattern in ("*.test.ts", "*.test.tsx") for p in (root / top).rglob(pattern)]
+    return [*(root / "modal/controller/tests").rglob("test_*.py"), *(p for p in ts if "node_modules" not in p.parts)]
+
+
+def scan_tags(files: list[Path], *, root: Path) -> tuple[dict[str, list[str]], list[str]]:
+    """Each row a tag names, with where, and each problem: a tag with no test under it, past any
+    decorators and comments, or a comment that starts like a tag but doesn't parse."""
     found: dict[str, list[str]] = {}
+    problems: list[str] = []
     for path in files:
-        if "node_modules" in path.parts:
-            continue
-        for n, line in enumerate(path.read_text().splitlines(), 1):
-            if m := TAG.match(line):
-                found.setdefault(m.group(1), []).append(f"{path.relative_to(REPO)}:{n}")
-    return found
+        lines = path.read_text().splitlines()
+        for n, line in enumerate(lines, 1):
+            if not TAG_LIKE.match(line):
+                continue
+            where = f"{path.relative_to(root)}:{n}"
+            m = TAG.match(line)
+            if m is None:
+                marker = "#" if path.suffix == ".py" else "//"
+                problems.append(f"{where} starts like a §6.6 tag but isn't '{marker} §6.6: <row>'")
+                continue
+            found.setdefault(m.group(1), []).append(where)
+            below = (rest.strip() for rest in lines[n:])
+            first = next((rest for rest in below if not rest.startswith(("@", "#", "//"))), "")
+            if not first.startswith(TEST_START):
+                problems.append(f"{where} is a §6.6 tag with no test under it")
+    return found, problems
 
 
 def test_every_row_of_the_failure_table_has_a_test_and_every_tag_names_a_row():
-    rows, tags = failure_rows(), tagged_rows()
+    rows = failure_rows((REPO / "implementation.md").read_text())
+    tags, problems = scan_tags(files_with_tests(), root=REPO)
 
     assert len(rows) == 18
+    assert not problems, "; ".join(problems)
     missing = [row for row in rows if row not in tags]
     unknown = {tag: where for tag, where in tags.items() if tag not in rows}
     assert not missing, "§6.6 rows with no test: " + "; ".join(missing)
     assert not unknown, "tags that name no §6.6 row: " + "; ".join(f"{t} ({', '.join(w)})" for t, w in unknown.items())
 
+
+
+def test_a_pipe_with_a_backslash_before_it_stays_in_its_row():
+    text = "### 6.6 Failure handling\n\n| Failure | What happens |\n|---|---|\n| A \\| B fails | it stops |\n\n### 6.7 Next\n"
+
+    assert failure_rows(text) == ["A | B fails"]
+
+
+def test_a_tag_must_sit_above_a_test_past_any_decorators_and_comments(tmp_path):
+    good = tmp_path / "test_good.py"
+    good.write_text("# §6.6: Row\n@pytest.mark.parametrize('a', [1])\n# why\ndef test_x(a):\n    pass\n")
+    ts = tmp_path / "good.test.ts"
+    ts.write_text('  // §6.6: Row\n  test("x", () => {});\n// §6.6: Row\nit("y", () => {});\n// §6.6: Row\ntest.each([1])("z", () => {});\n')
+    bad = tmp_path / "test_bad.py"
+    bad.write_text("# §6.6: Row\nCONSTANT = 1\n")
+
+    found, problems = scan_tags([good, ts, bad], root=tmp_path)
+
+    assert found == {"Row": ["test_good.py:1", "good.test.ts:1", "good.test.ts:3", "good.test.ts:5", "test_bad.py:1"]}
+    assert problems == ["test_bad.py:1 is a §6.6 tag with no test under it"]
+
+
+
+def test_the_check_reads_the_controllers_tests_and_the_typescript_tests_in_apps_and_packages(tmp_path):
+    wanted = ["modal/controller/tests/test_a.py", "apps/daemon/src/b.test.ts", "apps/web/src/c.test.tsx", "packages/shared/test/d.test.ts"]
+    skipped = ["apps/daemon/node_modules/x/e.test.ts", "apps/daemon/src/helpers.ts", "modal/controller/t3modal_controller/f.py"]
+    for rel in wanted + skipped:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("")
+
+    found = sorted(str(p.relative_to(tmp_path)) for p in files_with_tests(tmp_path))
+
+    assert found == sorted(wanted)
+
+def test_a_comment_that_starts_like_a_tag_but_is_not_one_is_reported(tmp_path):
+    path = tmp_path / "test_typo.py"
+    path.write_text("# §6.6 Row\ndef test_a():\n    pass\n#§6.6: Row\ndef test_b():\n    pass\n# See §6.6 for why.\n")
+
+    found, problems = scan_tags([path], root=tmp_path)
+
+    assert found == {}
+    assert problems == [
+        "test_typo.py:1 starts like a §6.6 tag but isn't '# §6.6: <row>'",
+        "test_typo.py:4 starts like a §6.6 tag but isn't '# §6.6: <row>'",
+    ]
 
 # The rows' new tests. Each runs the controller's API, and the timer where the row needs it, on a
 # fake Cloud.
@@ -70,7 +137,14 @@ from test_api import (  # noqa: E402, F401 (client and cloud are fixtures)
     create,
 )
 from test_memory import memory_sleep  # noqa: E402
-from test_power import a_cloud_whose_sandboxes_will_not_end, a_machine_with_two_sleep_images, machine, sleep, wake  # noqa: E402
+from test_power import (  # noqa: E402
+    StoreThatFailsOneWrite,
+    a_cloud_whose_sandboxes_will_not_end,
+    a_machine_with_two_sleep_images,
+    machine,
+    sleep,
+    wake,
+)
 from test_timer import MINUTE, Controllers  # noqa: E402
 
 
@@ -79,14 +153,17 @@ def op_of(client, r):
 
 
 # §6.6: Writing the state file fails after a snapshot
-def test_a_sleep_whose_state_write_fails_logs_the_image_and_the_machine(tmp_path, capsys):
-    # The create writes twice and the start of the sleep once, so the write after the snapshot fails.
-    client = TestClient(api_with(store=StoreThatFailsAfter(tmp_path, writes_allowed=3), cloud=FakeCloud()))
+def test_a_sleep_whose_state_write_fails_logs_the_image_the_machine_and_the_error(tmp_path, capsys):
+    # The create writes twice and the start of the sleep once, so only the write after the snapshot
+    # fails, and the write that returns the machine to running works.
+    client = TestClient(api_with(store=StoreThatFailsOneWrite(tmp_path, failing_write=4), cloud=FakeCloud()))
     machine_id, secret, sandbox_id, _ = a_running_machine(client)
 
     sleep(client, machine_id, secret, sandbox_id)
 
-    assert f"image im-1 is not in machine {machine_id}'s state" in capsys.readouterr().out
+    out, err = capsys.readouterr()
+    assert f"image im-1 is not in machine {machine_id}'s state" in out
+    assert "OSError: Volume commit failed" in err
 
 
 class CloudWhoseImagesFailToCreate(FakeCloud):
