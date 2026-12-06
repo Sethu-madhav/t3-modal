@@ -321,7 +321,7 @@ def test_creating_a_machine_returns_its_secret_once(client):
     assert all(secret not in later_r.text for later_r in later)
 
 
-def test_the_sandbox_env_carries_the_machine_id_secret_controller_url_and_start(client, cloud):
+def test_the_sandbox_env_carries_the_machine_id_secret_controller_url_start_and_rerun_setting(client, cloud):
     r = create(client)
 
     [req] = cloud.created
@@ -330,6 +330,7 @@ def test_the_sandbox_env_carries_the_machine_id_secret_controller_url_and_start(
         "T3MODAL_MACHINE_SECRET": r.json()["machineSecret"],
         "T3MODAL_CONTROLLER_URL": CONTROLLER_URL,
         "T3MODAL_STARTED_AT": str(NOW_MS),
+        "T3MODAL_RERUN_COMMANDS": "1",
     }
 
 

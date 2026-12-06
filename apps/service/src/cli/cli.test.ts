@@ -198,6 +198,13 @@ describe("CLI commands against a live loopback local API", () => {
         return budgetReport;
       },
       async putCredential() {},
+      async setSettings(machineId: string, settings: { rerunCommands: boolean }) {
+        const m = machines.get(machineId);
+        if (!m) throw new NotFoundError("not found");
+        const updated: ControllerMachine = { ...m, rerunCommands: settings.rerunCommands };
+        machines.set(machineId, updated);
+        return updated;
+      },
     };
 
     const daemon: DaemonClient = {
@@ -801,6 +808,98 @@ describe("CLI commands against a live loopback local API", () => {
     const slept = captureIo();
     expect(await runCli(["sleep", "dev"], { env: cliEnv(), io: slept.io, clock: () => now })).toBe(0);
     expect(slept.stdout()).toContain("Power: stopped");
+  });
+
+  test("settings shows that a machine reruns its terminal commands, which a machine from before the setting does too", async () => {
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    machines.set("m_1", { ...machines.get("m_1")!, rerunCommands: true });
+    const c = captureIo();
+    expect(await runCli(["settings", "dev"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+    expect(c.stdout()).toBe("Rerun terminal commands after a fresh boot: on\n");
+    // A controller from before the setting answers with no rerunCommands key.
+    const { rerunCommands: _, ...older } = machines.get("m_1")!;
+    machines.set("m_1", older);
+    expect("rerunCommands" in machines.get("m_1")!).toBe(false);
+    const again = captureIo();
+    expect(await runCli(["settings", "dev"], { env: cliEnv(), io: again.io, clock: () => now })).toBe(0);
+    expect(again.stdout()).toBe("Rerun terminal commands after a fresh boot: on\n");
+  });
+
+  test("a change while the machine starts says the boot under way keeps the old setting", async () => {
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    machines.set("m_1", { ...machines.get("m_1")!, power: "starting" });
+    const c = captureIo();
+    expect(await runCli(["settings", "dev", "--rerun-commands", "off"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+    expect(c.stdout()).toBe(
+      "Rerun terminal commands after a fresh boot: off\nThis applies from the machine's next fresh boot. The boot under way keeps the old setting.\n",
+    );
+    const shown = captureIo();
+    expect(await runCli(["settings", "dev"], { env: cliEnv(), io: shown.io, clock: () => now })).toBe(0);
+    expect(shown.stdout()).toBe("Rerun terminal commands after a fresh boot: off\n");
+  });
+
+  test("settings --rerun-commands off turns the reruns off from the next fresh boot, and on turns them back on", async () => {
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    const off = captureIo();
+    expect(await runCli(["settings", "dev", "--rerun-commands", "off"], { env: cliEnv(), io: off.io, clock: () => now })).toBe(0);
+    expect(off.stdout()).toBe("Rerun terminal commands after a fresh boot: off\nThis applies from the machine's next fresh boot.\n");
+    expect(machines.get("m_1")!.rerunCommands).toBe(false);
+    const shown = captureIo();
+    expect(await runCli(["settings", "dev"], { env: cliEnv(), io: shown.io, clock: () => now })).toBe(0);
+    expect(shown.stdout()).toBe("Rerun terminal commands after a fresh boot: off\n");
+    expect(await runCli(["settings", "dev", "--rerun-commands", "on"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    expect(machines.get("m_1")!.rerunCommands).toBe(true);
+  });
+
+  test("settings for an unknown machine fails with not found", async () => {
+    const c = captureIo();
+    expect(await runCli(["settings", "ghost"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(1);
+    expect(c.stderr()).toContain("ghost");
+  });
+
+  test("settings refuses a value other than on or off, an unknown option and a missing name before reading api-token", async () => {
+    const noTokenEnv = { T3MODAL_STATE_DIR: mkdtempSync(join(tmpdir(), "t3modal-cli-notoken-")) };
+    const cases: [string[], string][] = [
+      [["settings", "dev", "--rerun-commands", "yes"], 'The value for --rerun-commands must be on or off, not "yes"\n'],
+      [["settings", "dev", "--rerun-commands"], "--rerun-commands needs on or off\n"],
+      [["settings", "dev", "--other"], 'Unknown option "--other" for settings\n'],
+      [["settings", "dev", "extra"], 'Unexpected argument "extra" for settings\n'],
+      [["settings"], "settings requires a machine name: t3modal settings <name> [--rerun-commands on|off]\n"],
+    ];
+    for (const [args, message] of cases) {
+      const c = captureIo();
+      expect(await runCli(args, { env: noTokenEnv, io: c.io })).toBe(1);
+      expect(c.stderr()).toBe(message);
+    }
+    rmSync(noTokenEnv.T3MODAL_STATE_DIR, { recursive: true, force: true });
+  });
+
+  test("the local API refuses settings with a key other than rerunCommands, as the controller does", async () => {
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    for (const body of [{ rerunCommands: false, extra: 1 }, { extra: 1 }]) {
+      const res = await fetch(`http://127.0.0.1:${server!.port}/machines/dev/settings`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "bad_request", message: "settings take only rerunCommands" });
+    }
+    expect(machines.get("m_1")!.rerunCommands).toBeUndefined();
+  });
+
+  test("the local API refuses settings whose rerunCommands isn't a boolean", async () => {
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    for (const body of [{ rerunCommands: "off" }, {}, { rerunCommands: null }]) {
+      const res = await fetch(`http://127.0.0.1:${server!.port}/machines/dev/settings`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "bad_request", message: "rerunCommands must be a boolean" });
+    }
+    expect(machines.get("m_1")!.rerunCommands).toBeUndefined();
   });
 
   test("resize applies immediately on idle machine, queues pendingSize on working and stopped machines, shows it in list and status, and prints wakeSkipped notice", async () => {

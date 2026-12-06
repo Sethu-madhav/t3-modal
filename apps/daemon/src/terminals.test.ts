@@ -70,7 +70,7 @@ function terminal(threadId: string, terminalId: string, pid: number | null, extr
 }
 
 /** A daemon's terminal commands on a fixture /proc, with a dev server run for 10 minutes in term-1. */
-function setup(opts: { bootId?: string; config?: Record<string, unknown>; t3WaitMs?: number; t3RetryMs?: number } = {}) {
+function setup(opts: { bootId?: string; config?: Record<string, unknown>; t3WaitMs?: number; t3RetryMs?: number; envSetting?: string } = {}) {
   const dir = tempDir();
   const recordPath = join(dir, "terminals.json");
   const configPath = join(dir, "config.json");
@@ -89,6 +89,7 @@ function setup(opts: { bootId?: string; config?: Record<string, unknown>; t3Wait
     t3: fake.t3,
     clock: () => NOW,
     t3WaitMs: opts.t3WaitMs ?? 1_000,
+    rerunCommandsEnv: opts.envSetting,
     t3RetryMs: opts.t3RetryMs ?? 5,
     log: (line) => logs.push(line),
   });
@@ -144,20 +145,26 @@ test("writes the record with mode 0600 and the current boot id", async () => {
   assert.equal(s.record()!.bootId, "boot-b");
 });
 
-test("records nothing and removes the record when rerunCommands is false", async () => {
-  const s = setup({ config: { t3Token: "tok", rerunCommands: false } });
-  writeFileSync(s.recordPath, JSON.stringify({ bootId: "boot-old", recordedAt: AN_HOUR_AGO, terminals: [] }));
-  await s.commands.record(new AbortController().signal);
-  assert.equal(existsSync(s.recordPath), false);
-  assert.equal(s.fake.listCalls, 0);
+test("records whatever rerunCommands says, since the setting only decides at a fresh boot", async () => {
+  for (const opts of [{ config: { t3Token: "tok", rerunCommands: false } }, { envSetting: "0" }]) {
+    const s = setup(opts);
+    await s.commands.record(new AbortController().signal);
+    assert.equal(s.record()!.terminals.length, 1, JSON.stringify(opts));
+    assert.equal(s.fake.listCalls, 1);
+  }
 });
 
+/** Whether a fresh boot with these options reruns an earlier boot's record. */
+async function reruns(opts: Parameters<typeof setup>[0]): Promise<boolean> {
+  const s = setup(opts);
+  s.fake.terminals = [];
+  earlierRecord(s.recordPath);
+  await s.commands.rerunAfterBoot();
+  return s.fake.written.length > 0;
+}
+
 test("a rerunCommands that isn't a boolean leaves the reruns on", async () => {
-  for (const value of ["no", 0, null]) {
-    const s = setup({ config: { rerunCommands: value } });
-    await s.commands.record(new AbortController().signal);
-    assert.equal(s.record()!.terminals.length, 1, String(value));
-  }
+  for (const value of ["no", 0, null]) assert.equal(await reruns({ config: { rerunCommands: value } }), true, String(value));
 });
 
 test("a failed recording logs one line, removes this boot's record and keeps an earlier boot's", async () => {
@@ -612,22 +619,6 @@ test("a drain while the rerun's first list is in flight stops the rerun before i
   assert.deepEqual(s.fake.written, []);
 });
 
-test("a drain with rerunCommands turned off while the rerun waits for T3 removes the record and stops the rerun", async () => {
-  const s = setup({ t3WaitMs: 5_000 });
-  s.fake.unreachable = Infinity;
-  earlierRecord(s.recordPath);
-  const rerun = s.commands.rerunAfterBoot();
-  await new Promise((r) => setTimeout(r, 30));
-  writeFileSync(s.configPath, JSON.stringify({ rerunCommands: false }));
-  const started = Date.now();
-  await s.commands.record(new AbortController().signal);
-  s.fake.unreachable = 0;
-  await rerun;
-  assert.ok(Date.now() - started < 1_000);
-  assert.equal(existsSync(s.recordPath), false);
-  assert.deepEqual(s.fake.written, []);
-});
-
 test("a drain after the rerun began records as usual", async () => {
   const s = setup();
   s.fake.terminals = [];
@@ -663,4 +654,33 @@ test("shellQuote refuses control characters, newlines and text that isn't valid 
   for (const arg of ["a\nb", "a\rb", "\u0000", "\t", "\u001b[A", "\u007f", "\u0085", "\u009b", "\ud800", "x\udc00"]) {
     assert.throws(() => shellQuote(arg), /characters a terminal can't take/, JSON.stringify(arg));
   }
+});
+
+test("a daemon booted with T3MODAL_RERUN_COMMANDS=0 still records, so a later boot with 1 reruns", async () => {
+  const off = setup({ envSetting: "0" });
+  await off.commands.record(new AbortController().signal);
+  assert.equal(off.record()!.terminals.length, 1);
+  // The next fresh boot, after the setting went back on.
+  off.fake.terminals = [];
+  const on = createTerminalCommands({ recordPath: off.recordPath, configPath: off.configPath, rerunCommandsEnv: "1", bootId: "boot-c", procRoot: off.proc.root, t3: off.fake.t3, clock: () => NOW, t3RetryMs: 5, log: () => {} });
+  await on.rerunAfterBoot();
+  assert.deepEqual(off.fake.written.map((w) => w.data), ["cd -- /home/t3/projects/app && npm run dev\r"]);
+});
+
+test("a fresh boot with T3MODAL_RERUN_COMMANDS=0 drops the record without running it", async () => {
+  const s = setup({ envSetting: "0" });
+  earlierRecord(s.recordPath);
+  await s.commands.rerunAfterBoot();
+  assert.equal(s.fake.operateCalls, 0);
+  assert.equal(existsSync(s.recordPath), false);
+  assert.ok(s.logs.includes("rerunCommands is off, so 2 recorded terminal commands don't run again"));
+});
+
+test("T3MODAL_RERUN_COMMANDS of 1, or any other value, leaves the reruns on", async () => {
+  for (const value of ["1", "", "off", undefined]) assert.equal(await reruns({ envSetting: value }), true, String(value));
+});
+
+test("rerunCommands in config.json overrides T3MODAL_RERUN_COMMANDS either way", async () => {
+  assert.equal(await reruns({ envSetting: "0", config: { rerunCommands: true } }), true);
+  assert.equal(await reruns({ envSetting: "1", config: { rerunCommands: false } }), false);
 });

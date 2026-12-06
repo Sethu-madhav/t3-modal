@@ -52,7 +52,12 @@ export type ControllerMachine = {
   pendingSize?: Size | null;
   lastSleepOpId?: string | null;
   t3Version?: string;
+  /** Whether a fresh boot reruns the recorded terminal commands (§4.4). Absent from older controllers. */
+  rerunCommands?: boolean;
 };
+
+/** A machine's settings, as PUT /machines/{id}/settings takes them (§6.3). */
+export type MachineSettings = { rerunCommands: boolean };
 
 /** Status of a long-running controller operation from GET /ops/{opId} (§6.3). */
 export type ControllerOp = {

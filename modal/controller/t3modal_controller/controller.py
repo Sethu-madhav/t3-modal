@@ -283,13 +283,15 @@ class Controller:
     def machine_secret(self, machine_id: str) -> str:
         return machine_secret(self.hmac_key, machine_id)
 
-    def sandbox_env(self, machine_id: str, *, started_at: int, db_backup_stale: bool = False) -> dict[str, str]:
+    def sandbox_env(self, machine_id: str, *, started_at: int, db_backup_stale: bool = False, rerun_commands: bool = True) -> dict[str, str]:
         env = {
             "T3MODAL_MACHINE_ID": machine_id,
             "T3MODAL_MACHINE_SECRET": self.machine_secret(machine_id),
             "T3MODAL_CONTROLLER_URL": self.controller_url,
             # The daemon's rollover counts from it, so a daemon restart can't make the machine look younger (§9.6).
             "T3MODAL_STARTED_AT": str(started_at),
+            # Whether the daemon reruns the commands recorded in T3's terminals at this boot (§4.4).
+            "T3MODAL_RERUN_COMMANDS": "1" if rerun_commands else "0",
         }
         if db_backup_stale:
             env["T3MODAL_DB_BACKUP_STALE"] = "1"  # init.sh keeps the live database (§9.6)
@@ -1083,7 +1085,9 @@ class Controller:
                     t3_version=m.t3_version,
                     image_id=None if image is None else image.id,
                     args=sandbox_args(m, res),
-                    env=self.sandbox_env(m.id, started_at=started_at, db_backup_stale=image is not None and image.db_backup_stale),
+                    env=self.sandbox_env(
+                        m.id, started_at=started_at, db_backup_stale=image is not None and image.db_backup_stale, rerun_commands=m.rerun_commands
+                    ),
                     credentials=credentials,
                 )
 
@@ -1431,6 +1435,12 @@ class Controller:
         resources(size)
         now_ms = self.clock_ms()
         return self.store.update(machine_id, lambda m: resized(without_dead_marks(m, now_ms=now_ms), size=size))
+
+    def set_settings(self, machine_id: str, *, rerun_commands: bool) -> Machine | None:
+        """Saves the machine's settings. A fresh boot reads them, so they apply from the next one (§4.4).
+        None if the machine doesn't exist."""
+        now_ms = self.clock_ms()
+        return self.store.update(machine_id, lambda m: replace(without_dead_marks(m, now_ms=now_ms), rerun_commands=rerun_commands))
 
     def heartbeat(self, machine_id: str, *, sandbox_id: str, next_due_at: int | None, keep_awake_until: int) -> bool:
         """Records a daemon's heartbeat. False if the machine doesn't exist. Raises StaleSandbox."""

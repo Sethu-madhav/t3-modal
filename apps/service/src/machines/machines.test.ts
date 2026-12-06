@@ -302,6 +302,13 @@ class FakeCloud implements Cloud {
     return this.budgetInfo;
   }
   async putCredential(): Promise<void> {}
+  async setSettings(machineId: string, settings: { rerunCommands: boolean }): Promise<ControllerMachine> {
+    const m = this.machines.get(machineId);
+    if (!m) throw new NotFoundError("not found");
+    const updated: ControllerMachine = { ...m, rerunCommands: settings.rerunCommands };
+    this.machines.set(machineId, updated);
+    return updated;
+  }
 }
 
 class FakeDaemon implements DaemonClient {
