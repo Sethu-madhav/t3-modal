@@ -460,7 +460,13 @@ export class MachineRuntime {
     if (upstreamToken === null) {
       throw new Error(`the upstream T3 token for ${record.name} is missing from the Keychain`);
     }
-    return { endpoint: ep.t3, upstreamToken };
+    return {
+      endpoint: ep.t3,
+      upstreamToken,
+      refresh: async () => {
+        await this.refreshT3Endpoint(record.id);
+      },
+    };
   }
 
   /** Asks the daemon to drain now and waits until the controller reports stopped (§9.3). */
@@ -1252,15 +1258,18 @@ export class MachineRuntime {
     }
     return {
       endpoint: ep.t3,
-      onTokenExpired: async (): Promise<Endpoint> => {
-        const refreshed = await this.cloud.endpoints(machineId);
-        this.applyControllerMachine(refreshed);
-        if (refreshed.endpoints === null) {
-          throw new SandboxEndedError("machine has no connect endpoints after refresh");
-        }
-        return refreshed.endpoints.t3;
-      },
+      onTokenExpired: () => this.refreshT3Endpoint(machineId),
     };
+  }
+
+  /** Asks the controller for new connect tokens after Modal refused one, and returns T3's. */
+  private async refreshT3Endpoint(machineId: string): Promise<Endpoint> {
+    const refreshed = await this.cloud.endpoints(machineId);
+    this.applyControllerMachine(refreshed);
+    if (refreshed.endpoints === null) {
+      throw new SandboxEndedError("machine has no connect endpoints after refresh");
+    }
+    return refreshed.endpoints.t3;
   }
 
   private async getControllerRevision(): Promise<string | null> {

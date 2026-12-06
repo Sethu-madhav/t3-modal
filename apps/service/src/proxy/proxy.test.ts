@@ -20,6 +20,8 @@ type Harness = {
   setAwake(awake: boolean): void;
   /** Makes t3Upstream throw this error. */
   failUpstream(err: Error): void;
+  /** How many times the proxy asked for a new connect token. */
+  refreshes(): number;
 };
 
 const running: Array<() => void> = [];
@@ -49,7 +51,9 @@ afterEach(() => {
   while (running.length > 0) running.pop()!();
 });
 
-function setup(opts: { clock?: () => number; connectToken?: string } = {}): Harness {
+function setup(
+  opts: { clock?: () => number; connectToken?: string; upstreamToken?: string; refreshError?: Error } = {},
+): Harness {
   const t3 = startFakeT3({
     connectToken: CONNECT_TOKEN,
     upstreamToken: UPSTREAM_TOKEN,
@@ -60,6 +64,7 @@ function setup(opts: { clock?: () => number; connectToken?: string } = {}): Harn
   const logs: string[] = [];
   let awake = true;
   let upstreamError: Error | null = null;
+  let refreshes = 0;
   const proxy = startMachineProxy({
     machine: { id: "m_1", name: "box", port: 0 },
     machines: {
@@ -67,7 +72,14 @@ function setup(opts: { clock?: () => number; connectToken?: string } = {}): Harn
         expect(machineId).toBe("m_1");
         if (upstreamError !== null) throw upstreamError;
         if (!awake) throw new MachineAsleepError("box");
-        return { endpoint: { url: t3.url, token: opts.connectToken ?? CONNECT_TOKEN }, upstreamToken: UPSTREAM_TOKEN };
+        return {
+          endpoint: { url: t3.url, token: opts.connectToken ?? CONNECT_TOKEN },
+          upstreamToken: opts.upstreamToken ?? UPSTREAM_TOKEN,
+          async refresh() {
+            refreshes += 1;
+            if (opts.refreshError !== undefined) throw opts.refreshError;
+          },
+        };
       },
     },
     tokens,
@@ -92,6 +104,7 @@ function setup(opts: { clock?: () => number; connectToken?: string } = {}): Harn
     failUpstream(err) {
       upstreamError = err;
     },
+    refreshes: () => refreshes,
   };
 }
 
@@ -117,6 +130,72 @@ describe("machine proxy over HTTP", () => {
       expect(h.t3.requests).toHaveLength(0);
     },
   );
+
+  test.each([["t3code://app"], ["t3code-dev://app"]])(
+    "answers a preflight from %s with 204 and T3's CORS headers, without a token or the machine",
+    async (origin) => {
+      const h = setup();
+      h.setAwake(false);
+
+      const res = await fetch(`${h.base}/api/projects`, {
+        method: "OPTIONS",
+        headers: {
+          Origin: origin,
+          "Access-Control-Request-Method": "POST",
+          "Access-Control-Request-Headers": "authorization,content-type",
+        },
+      });
+
+      expect(res.status).toBe(204);
+      expect(res.headers.get("access-control-allow-origin")).toBe(origin);
+      expect(res.headers.get("access-control-allow-methods")).toBe("GET, POST, OPTIONS");
+      expect(res.headers.get("access-control-allow-headers")).toBe(
+        "authorization,b3,traceparent,content-type,dpop,x-t3-orchestration-protocol",
+      );
+      expect(res.headers.get("access-control-max-age")).toBe("600");
+      expect(res.headers.get("vary")).toBe("Origin");
+      expect(h.t3.requests).toHaveLength(0);
+    },
+  );
+
+  test("refuses a preflight from another origin with 403 and no CORS headers", async () => {
+    const h = setup();
+
+    const res = await fetch(`${h.base}/api/projects`, {
+      method: "OPTIONS",
+      headers: { Origin: "http://evil.example", "Access-Control-Request-Method": "POST" },
+    });
+
+    expect(res.status).toBe(403);
+    expect(res.headers.get("access-control-allow-origin")).toBeNull();
+    expect(h.t3.requests).toHaveLength(0);
+  });
+
+  test("every answer to T3 Code's origin carries its CORS headers once", async () => {
+    const h = setup();
+    const origin = "t3code://app";
+    const res = await exchange(h, exchangeForm(h.tokens.newPairingCode("m_1").code));
+    const token = ((await res.json()) as { access_token: string }).access_token;
+    const forwarded = await fetch(`${h.base}/api/projects`, { headers: { Origin: origin, Authorization: `Bearer ${token}` } });
+    h.setAwake(false);
+    const asleep = await fetch(`${h.base}/api/projects`, { headers: { Origin: origin, Authorization: `Bearer ${token}` } });
+    const unpaired = await fetch(`${h.base}/api/projects`, { headers: { Origin: origin } });
+
+    for (const [answer, status] of [[res, 200], [forwarded, 200], [asleep, 503], [unpaired, 401]] as const) {
+      expect(answer.status).toBe(status);
+      expect(answer.headers.get("access-control-allow-origin")).toBe(origin);
+      expect(answer.headers.get("vary")).toBe("Origin");
+    }
+  });
+
+  test("an answer to a request without an Origin carries no CORS headers", async () => {
+    const h = setup();
+
+    const res = await fetch(`${h.base}/.well-known/t3/environment`);
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("access-control-allow-origin")).toBeNull();
+  });
 
   test("accepts the Host localhost:<port>", async () => {
     const h = setup();
@@ -246,6 +325,40 @@ describe("machine proxy over HTTP", () => {
     },
   );
 
+  test("issuing a ticket drops the tickets that expired, and keeps one at its last moment", async () => {
+    let now = 1_000_000;
+    const h = setup({ clock: () => now });
+    const token = await h.pair();
+    const issue = () =>
+      fetch(`${h.base}/api/auth/websocket-ticket/rpc`, { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+
+    await issue();
+    await issue();
+    now += 30_000;
+    await issue();
+    expect(h.proxy.openTickets).toBe(3);
+
+    now += 30_000;
+    await issue();
+    expect(h.proxy.openTickets).toBe(4);
+
+    now += 1;
+    await issue();
+    expect(h.proxy.openTickets).toBe(3);
+  });
+
+  test.each([["bearer"], ["BEARER"], ["BeArEr"]])("accepts the scheme written as %s", async (scheme) => {
+    const h = setup();
+    const token = await h.pair();
+
+    const res = await fetch(`${h.base}/api/auth/websocket-ticket/rpc`, {
+      method: "POST",
+      headers: { Authorization: `${scheme} ${token}` },
+    });
+
+    expect(res.status).toBe(200);
+  });
+
   test.each([
     ["no Authorization", undefined, "missing_credential"],
     ["a token that was never issued", "Bearer not-a-token", "invalid_credential"],
@@ -340,6 +453,18 @@ describe("machine proxy over HTTP", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ authenticated: true, sessionMethod: "bearer-access-token" });
     expect(h.t3.requests.map((r) => r.path)).toEqual(["/api/auth/session"]);
+  });
+
+  test.each([["bearer"], ["BEARER"], ["BeArEr"]])("accepts the scheme written as %s", async (scheme) => {
+    const h = setup();
+    const token = await h.pair();
+
+    const res = await fetch(`${h.base}/api/auth/websocket-ticket/rpc`, {
+      method: "POST",
+      headers: { Authorization: `${scheme} ${token}` },
+    });
+
+    expect(res.status).toBe(200);
   });
 
   test.each([
@@ -446,13 +571,70 @@ describe("machine proxy over HTTP", () => {
     expect(h.logs.some((line) => line.includes("box") && line.includes("Error"))).toBe(true);
   });
 
-  test("a descriptor that Modal refuses reaches T3 Code as Modal's answer", async () => {
+  const UPSTREAM_UNAVAILABLE = {
+    error: "upstream_unavailable",
+    message: "Modal refused the connection to box. Try again in a moment.",
+  };
+
+  test("a request Modal refuses answers 502 and fetches a new connect token", async () => {
+    const h = setup({ connectToken: "stale-connect-token" });
+    const token = await h.pair();
+
+    const res = await fetch(`${h.base}/api/projects`, { headers: { Authorization: `Bearer ${token}` } });
+
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual(UPSTREAM_UNAVAILABLE);
+    expect(h.refreshes()).toBe(1);
+    expect(h.logs.join("\n")).not.toContain("stale-connect-token");
+    expect(h.logs.some((line) => line.includes("Modal refused") && line.includes("box"))).toBe(true);
+  });
+
+  test("a descriptor that Modal refuses answers 502 too", async () => {
     const h = setup({ connectToken: "stale-connect-token" });
 
     const res = await fetch(`${h.base}/.well-known/t3/environment`);
 
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual(UPSTREAM_UNAVAILABLE);
+    expect(h.refreshes()).toBe(1);
+  });
+
+  test("a refresh that fails still answers 502 and logs only the error's name", async () => {
+    const h = setup({ connectToken: "stale-connect-token", refreshError: new TypeError(`no ${CONNECT_TOKEN}`) });
+    const token = await h.pair();
+
+    const res = await fetch(`${h.base}/api/projects`, { headers: { Authorization: `Bearer ${token}` } });
+
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual(UPSTREAM_UNAVAILABLE);
+    expect(h.logs.join("\n")).not.toContain(CONNECT_TOKEN);
+    expect(h.logs.some((line) => line.includes("box") && line.includes("TypeError"))).toBe(true);
+  });
+
+  test.each([["Unauthorized"], ['{"error":"unauthorized"}'], ['{"_tag":"OtherError"}'], ["not json {"]])(
+    "a 401 with the body %s is Modal's, so it answers 502",
+    async (body) => {
+      const h = setup();
+      const token = await h.pair();
+      const query = new URLSearchParams({ status: "401", body });
+
+      const res = await fetch(`${h.base}/fake/reply?${query}`, { headers: { Authorization: `Bearer ${token}` } });
+
+      expect(res.status).toBe(502);
+      expect(await res.json()).toEqual(UPSTREAM_UNAVAILABLE);
+      expect(h.refreshes()).toBe(1);
+    },
+  );
+
+  test("T3's own 401 reaches T3 Code unchanged, with no refresh", async () => {
+    const h = setup({ upstreamToken: "wrong-upstream-token" });
+    const token = await h.pair();
+
+    const res = await fetch(`${h.base}/api/projects`, { headers: { Authorization: `Bearer ${token}` } });
+
     expect(res.status).toBe(401);
-    expect(await res.text()).toBe("Unauthorized");
+    expect(await res.json()).toMatchObject({ _tag: "EnvironmentAuthInvalidError", code: "auth_invalid" });
+    expect(h.refreshes()).toBe(0);
   });
 
   test.each([
@@ -466,7 +648,41 @@ describe("machine proxy over HTTP", () => {
     const res = await fetch(`${h.base}${path}`, { method, headers: { Authorization: `Bearer ${token}` } });
 
     expect(h.t3.requests.map((r) => r.path)).toEqual([path]);
-    expect(res.status).not.toBe(503);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ echo: { method, path } });
+  });
+
+  test("a request body streams to T3 before T3 Code finishes sending it", async () => {
+    const h = setup();
+    const token = await h.pair();
+    let sentAll = false;
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const body = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(new TextEncoder().encode("first-chunk"));
+        // The rest comes only after the answer, or after 2 s so a buffering proxy fails instead of hanging.
+        await Promise.race([finished, Bun.sleep(2_000)]);
+        controller.enqueue(new TextEncoder().encode("rest"));
+        sentAll = true;
+        controller.close();
+      },
+    });
+
+    const res = await fetch(`${h.base}/fake/first-chunk`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      body,
+      duplex: "half",
+    } as RequestInit);
+    const sentAllBeforeAnswer = sentAll;
+    finish();
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ first: "first-chunk" });
+    expect(sentAllBeforeAnswer).toBe(false);
   });
 
   test("an answer T3 compressed reaches T3 Code readable", async () => {
@@ -478,5 +694,28 @@ describe("machine proxy over HTTP", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-encoding")).toBeNull();
     expect(await res.json()).toMatchObject({ echo: { path: "/api/big" } });
+  });
+
+  test.each([
+    ["an absolute URL on the machine's host", "UPSTREAM/next?_modal_connect_token=CT&a=1", "/next?a=1"],
+    ["a relative URL", "/rel?_modal_connect_token=CT", "/rel"],
+    ["a URL with a fragment", "/frag?_modal_connect_token=CT#top", "/frag#top"],
+    ["a URL on another host", "https://example.com/x?b=2&_modal_connect_token=CT", "https://example.com/x?b=2"],
+    ["a URL without the token", "https://example.com/y?c=3", "https://example.com/y?c=3"],
+    ["a URL without the token that URL parsing would change", "HTTPS://Example.com", "HTTPS://Example.com"],
+  ])("a redirect to %s reaches T3 Code without the connect token", async (_label, target, expected) => {
+    const h = setup();
+    const token = await h.pair();
+    const to = target.replace("UPSTREAM", h.t3.url).replace("CT", CONNECT_TOKEN);
+    const query = new URLSearchParams({ to, cl: to });
+
+    const res = await fetch(`${h.base}/fake/redirect?${query}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      redirect: "manual",
+    });
+
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe(expected);
+    expect(res.headers.get("content-location")).toBe(expected);
   });
 });

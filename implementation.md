@@ -940,7 +940,7 @@ If an agent is working, `t3modal delete` refuses unless given `--anyway`. Then i
 t3boat's `docs/t3-protocol.md` describes how T3 Code talks to a T3 server. We use it as a reference. For types, we use T3's own `contracts` package, so a T3 update that changes a call shows up as a type error. The package, `@t3tools/contracts`, is private and not on npm. So `packages/t3-contracts` holds a copy of its sources from T3's tag `v0.1.10`, without T3's tests. Its `VERSION` file names the tag and commit.
 - `packages/t3-contracts/scripts/sync.sh <tag> [commit]` copies the sources again for a new T3 version. It clones the tag shallowly, runs nothing from it, checks the commit when given one, and swaps the copy in only after its file count matches.
 - `bun run typecheck` checks the copy with T3's own compiler options, `exactOptionalPropertyTypes` among them.
-- The service imports its types only. `effect` 4.1.3, the version in T3's catalog at that tag, is a dev dependency, so nothing from it reaches the `t3modal` binary. `bun run check:contracts` fails on any value import of the package outside test files. `bun run check:binary` compiles the binary and bundles the proxy, and fails if either holds Effect or the contracts' sources. Both run in `bun run test`.
+- The service imports its types only. `effect` 4.1.3, the version in T3's catalog at that tag, is a dev dependency, so nothing from it reaches the `t3modal` binary. `bun run check:contracts` fails on any value import of the package outside test files. `bun run check:binary` compiles the binary and bundles the proxy, and fails if either holds Effect or the contracts' sources. It looks for the module path comments Bun leaves in an unminified build, and for Effect's `~effect/` keys, which a minified build keeps too. Both checks run in `bun run test`.
 - The proxy's tests run against a fake T3 server, `apps/service/src/proxy/fake-t3.ts`, whose answers have these types.
 
 ### 10.2 Pairing and auth
@@ -951,6 +951,10 @@ t3boat's `docs/t3-protocol.md` describes how T3 Code talks to a T3 server. We us
 - The proxy adds Modal's connect token to every upstream request as the `_modal_connect_token` query parameter. It can't use the `Authorization` header, because T3 uses that header for its own bearer token, and Phase 0 showed T3 then sees no session.
 - Modal answers a request that has the token in its query with a `_modal_connect_token` cookie. The proxy removes that `Set-Cookie` header, so T3 Code never holds Modal's token. A Phase 4 test checks this.
 - The proxy passes T3 Code's own query parameters through unchanged. T3's `/ws` answers 426 without `orchestrationProtocol=2`.
+- The proxy removes `_modal_connect_token` from any `Location` or `Content-Location` header. A URL on the machine's own host becomes relative, so T3 Code follows it to the proxy.
+- A 401 from the connect URL whose body isn't T3's `EnvironmentAuthInvalidError` is Modal refusing its token. The proxy then fetches new connect tokens from the controller and answers 502 `upstream_unavailable`. T3's own 401 reaches T3 Code unchanged. #28 adds the retry.
+- T3 Code's renderer calls the proxy across origins, so the proxy answers CORS as T3 v0.1.10 does. A preflight gets 204 with T3's allowed methods and headers, without a token or a trip to the machine. Every answer to `t3code://app` or `t3code-dev://app` carries that origin in `Access-Control-Allow-Origin`, plus `Vary: Origin`.
+- Request bodies stream through the proxy. They never sit whole in the service's memory.
 - The proxy removes `directEndpoints` from the server's answers, so T3 Code never bypasses it for an address that changes at every wake.
 
 ### 10.3 While the machine is awake

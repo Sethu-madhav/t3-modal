@@ -862,6 +862,20 @@ describe("MachineRuntime", () => {
     await expect(runtime.t3Upstream(created.id)).rejects.toThrow(MachineAsleepError);
   });
 
+  test("t3Upstream's refresh fetches a new connect token that the next t3Upstream gives", async () => {
+    const runtime = makeRuntime();
+    const created = await runtime.create({ name: "dev" });
+    const before = await runtime.t3Upstream(created.id);
+    cloud.endpointsCalls = [];
+
+    await before.refresh();
+
+    expect(cloud.endpointsCalls).toEqual([created.id]);
+    const after = await runtime.t3Upstream(created.id);
+    expect(after.endpoint.token).not.toBe(before.endpoint.token);
+    expect(after.endpoint).toEqual(cloud.machines.get(created.id)!.endpoints!.t3);
+  });
+
   test("t3Upstream refuses a running machine whose upstream token is missing", async () => {
     const runtime = makeRuntime();
     const created = await runtime.create({ name: "dev" });

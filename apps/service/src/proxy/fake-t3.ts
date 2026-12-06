@@ -74,7 +74,8 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
     ...(opts.extraCookies ?? []).map((cookie): [string, string] => ["Set-Cookie", cookie]),
   ];
   const json = (status: number, body: unknown): Response => {
-    const headers = new Headers([["Content-Type", "application/json"], ...cookies()]);
+    // Packaged T3 lists no origins, so its CORS middleware answers every origin with "*".
+    const headers = new Headers([["Content-Type", "application/json"], ["Access-Control-Allow-Origin", "*"], ...cookies()]);
     return new Response(JSON.stringify(body), { status, headers });
   };
   const authorized = (req: Request): boolean => req.headers.get("authorization") === `Bearer ${opts.upstreamToken}`;
@@ -84,6 +85,12 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
     port: 0,
     async fetch(req, self) {
       const url = new URL(req.url);
+      if (url.pathname === "/fake/first-chunk" && req.body !== null) {
+        // Answers with the body's first chunk without waiting for the rest, to show the body streams.
+        const first = await req.body.getReader().read();
+        const text = first.value === undefined ? "" : new TextDecoder().decode(first.value);
+        return json(200, { first: text });
+      }
       const body = req.method === "GET" || req.method === "HEAD" ? "" : await req.text();
       requests.push({ method: req.method, path: url.pathname, query: url.searchParams, headers: req.headers, body });
 
@@ -127,7 +134,13 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
       }
 
       if (!authorized(req)) {
-        return json(401, { error: "unauthorized" });
+        // T3's own answer to a bad bearer token, as v0.1.10 writes it.
+        return json(401, {
+          _tag: "EnvironmentAuthInvalidError",
+          code: "auth_invalid",
+          reason: "invalid_credential",
+          traceId: "fake-trace",
+        });
       }
 
       const ticketMatch = /^\/api\/auth\/websocket-ticket(?:\/(rpc|media))?$/.exec(url.pathname);
@@ -158,6 +171,17 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
         return json(200, session);
       }
 
+      if (url.pathname === "/fake/reply") {
+        // Answers the `status` query with `body` as it is, for answers T3 itself never gives.
+        return new Response(url.searchParams.get("body"), { status: Number(url.searchParams.get("status")) });
+      }
+      if (url.pathname === "/fake/redirect") {
+        // Answers 302 to the `to` query, with `cl` as Content-Location, as a redirect in T3 or Modal might.
+        const headers = new Headers([["Location", url.searchParams.get("to") ?? "/"], ...cookies()]);
+        const contentLocation = url.searchParams.get("cl");
+        if (contentLocation !== null) headers.set("Content-Location", contentLocation);
+        return new Response(null, { status: 302, headers });
+      }
       const echo = { echo: { method: req.method, path: url.pathname, query: url.search, body } };
       if (url.searchParams.get("fake_gzip") === "1") {
         // T3 compresses large answers, so the proxy must not pass on an encoding fetch already undid.

@@ -23,6 +23,8 @@ export type T3Upstream = {
   endpoint: Endpoint;
   /** The upstream T3 token from provisioning. */
   upstreamToken: string;
+  /** Asks the controller for a new connect token, after Modal refused this one. */
+  refresh(): Promise<void>;
 };
 
 /**
@@ -43,6 +45,8 @@ export type MachineProxyOptions = {
 
 export type MachineProxy = {
   readonly port: number;
+  /** Tickets issued and not yet expired or spent. */
+  readonly openTickets: number;
   stop(): void;
 };
 
@@ -98,7 +102,7 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
   /** null when the request carries one of the machine's proxy tokens, else T3's own 401 answer. */
   const refuseUnpaired = async (req: Request): Promise<Response | null> => {
     const header = req.headers.get("authorization") ?? "";
-    const match = /^Bearer (.+)$/.exec(header);
+    const match = /^Bearer (.+)$/i.exec(header);
     if (match === null) {
       return authInvalid("missing_credential");
     }
@@ -106,8 +110,13 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
   };
 
   const issueTicket = (use: TicketUse): Response => {
+    const now = clock();
+    // Tickets T3 Code never spent would otherwise stay in memory for the proxy's whole life.
+    for (const [old, entry] of tickets) {
+      if (now > entry.expiresAt) tickets.delete(old);
+    }
     const ticket = randomBytes(32).toString("base64url");
-    const expiresAt = clock() + PROXY_TICKET_TTL_MS;
+    const expiresAt = now + PROXY_TICKET_TTL_MS;
     tickets.set(ticket, { use, expiresAt });
     return jsonResponse(200, { ticket, expiresAt: new Date(expiresAt).toISOString() });
   };
@@ -154,12 +163,16 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
       }
     }
     headers.set("Authorization", `Bearer ${upstream.upstreamToken}`);
-    const init: RequestInit = { method: req.method, headers, redirect: "manual" };
-    if (req.method !== "GET" && req.method !== "HEAD") {
-      init.body = await req.arrayBuffer();
+    const init: RequestInit & { duplex?: "half" } = { method: req.method, headers, redirect: "manual" };
+    if (req.body !== null && req.method !== "GET" && req.method !== "HEAD") {
+      // The body streams through, so a large upload never sits whole in the service's memory.
+      init.body = req.body;
+      init.duplex = "half";
     }
     let res: Response;
     try {
+      // The query goes on as T3 Code sent it. A proxy ticket in it is useless to T3, T3 Code never
+      // puts the proxy token in a query, and buildConnectUrl overwrites any _modal_connect_token.
       res = await fetch(buildConnectUrl(upstream.endpoint, `${url.pathname}${url.search}`), init);
     } catch {
       // A fixed message, since the error's text can hold the connect URL and its token.
@@ -169,7 +182,25 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
         message: `${opts.machine.name} didn't answer. Try again in a moment.`,
       });
     }
-    return passBack(res);
+    if (res.status === 401) {
+      // T3 answers a bad bearer token with its own JSON error. Any other 401 is Modal refusing the
+      // connect token, which T3 Code can't fix, so the proxy asks for a new one. #28 adds the retry.
+      const text = await res.text();
+      if (isT3AuthError(text)) {
+        return passBack(new Response(text, { status: res.status, headers: res.headers }), new URL(upstream.endpoint.url).origin);
+      }
+      log(`Modal refused the connection to ${opts.machine.name} for ${req.method} ${url.pathname}`);
+      try {
+        await upstream.refresh();
+      } catch (err) {
+        log(`fetching a new connect token for ${opts.machine.name} failed: ${errorName(err)}`);
+      }
+      return jsonResponse(502, {
+        error: "upstream_unavailable",
+        message: `Modal refused the connection to ${opts.machine.name}. Try again in a moment.`,
+      });
+    }
+    return passBack(res, new URL(upstream.endpoint.url).origin);
   };
 
   /** T3 Code shows the descriptor's label as the environment's name, so it becomes the machine's name. */
@@ -191,6 +222,10 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     const host = req.headers.get("host");
     if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) {
       return jsonResponse(403, { error: "forbidden_host" });
+    }
+    if (req.method === "OPTIONS") {
+      // A preflight carries no token, and T3 answers every one the same way, so it never goes upstream.
+      return new Response(null, { status: 204, headers: PREFLIGHT_HEADERS });
     }
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === DESCRIPTOR_PATH) {
@@ -225,8 +260,7 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
         message: `The saved pairings for ${name} are corrupt. Run "t3modal pair ${name} --revoke", then pair again.`,
       });
     }
-    // Only the error's kind is logged. Its message can hold a URL or a token.
-    log(`the proxy for ${name} failed with ${err instanceof Error ? err.name : typeof err}`);
+    log(`the proxy for ${name} failed with ${errorName(err)}`);
     return jsonResponse(500, { error: "internal_error", message: `The t3modal proxy for ${name} failed. See the service log.` });
   };
 
@@ -234,16 +268,21 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     hostname: "127.0.0.1",
     port: opts.machine.port,
     async fetch(req, self): Promise<Response> {
+      let res: Response;
       try {
-        return await handle(req, self.port);
+        res = await handle(req, self.port);
       } catch (err) {
-        return answerFailure(err);
+        res = answerFailure(err);
       }
+      return withCors(res, req.headers.get("origin"));
     },
   });
 
   return {
     port: server.port ?? opts.machine.port,
+    get openTickets(): number {
+      return tickets.size;
+    },
     stop(): void {
       server.stop(true);
     },
@@ -287,11 +326,72 @@ const DROPPED_RESPONSE_HEADERS = new Set([
 /** Modal's cookie, set on answers to requests that carry its token in the query. T3 Code must never hold it. */
 const MODAL_COOKIE = /^\s*_modal_connect_token=/i;
 
-/** T3's answer as T3 Code should see it, without Modal's cookie. */
-function passBack(res: Response): Response {
+/** An error's kind for the log. Its message can hold a URL or a token, so it never goes there. */
+function errorName(err: unknown): string {
+  return err instanceof Error ? err.name : typeof err;
+}
+
+/** T3's preflight answer at v0.1.10, from apps/server/src/httpCors.ts and http.ts. */
+const PREFLIGHT_HEADERS = {
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "authorization,b3,traceparent,content-type,dpop,x-t3-orchestration-protocol",
+  "Access-Control-Max-Age": "600",
+};
+
+/**
+ * The answer with CORS headers for T3 Code's origin. T3's own `*` is replaced, so the renderer sees
+ * one allowed origin. A request without an Origin, or a refused one, gets none.
+ */
+function withCors(res: Response, origin: string | null): Response {
+  if (origin === null || !ALLOWED_ORIGINS.has(origin)) {
+    return res;
+  }
+  const headers = new Headers(res.headers);
+  headers.set("Access-Control-Allow-Origin", origin);
+  headers.set("Vary", "Origin");
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
+/** Whether a 401's body is T3's own auth error, as opposed to Modal's refusal. */
+function isT3AuthError(text: string): boolean {
+  try {
+    const body = JSON.parse(text) as unknown;
+    return typeof body === "object" && body !== null && (body as { _tag?: unknown })._tag === "EnvironmentAuthInvalidError";
+  } catch {
+    return false;
+  }
+}
+
+/** Answer headers that can hold a URL, so they can carry the connect URL and its token. */
+const URL_RESPONSE_HEADERS = new Set(["location", "content-location"]);
+
+/**
+ * A URL from an answer header, without Modal's token. A URL on the machine's own origin becomes
+ * relative, so T3 Code follows it to the proxy. Any other URL keeps its host and loses only the token.
+ */
+export function withoutConnectToken(value: string, upstreamOrigin: string): string {
+  let url: URL;
+  try {
+    url = new URL(value, upstreamOrigin);
+  } catch {
+    return value;
+  }
+  const hadToken = url.searchParams.has("_modal_connect_token");
+  url.searchParams.delete("_modal_connect_token");
+  if (url.origin === upstreamOrigin) {
+    return `${url.pathname}${url.search}${url.hash}`;
+  }
+  return hadToken ? url.toString() : value;
+}
+
+/** T3's answer as T3 Code should see it, without Modal's cookie or token. */
+function passBack(res: Response, upstreamOrigin: string): Response {
   const headers = new Headers();
   for (const [name, value] of res.headers) {
-    if (!DROPPED_RESPONSE_HEADERS.has(name.toLowerCase())) {
+    const lower = name.toLowerCase();
+    if (URL_RESPONSE_HEADERS.has(lower)) {
+      headers.append(name, withoutConnectToken(value, upstreamOrigin));
+    } else if (!DROPPED_RESPONSE_HEADERS.has(lower)) {
       headers.append(name, value);
     }
   }
