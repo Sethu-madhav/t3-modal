@@ -644,6 +644,26 @@ describe("CLI commands against a live loopback local API", () => {
     } finally {
       rawSrv.stop(true);
     }
+
+    // Only sleep adds the run-again hint to a busy answer, with a period between.
+    const busySrv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return Response.json({ error: "busy", message: "machine dev is starting" }, { status: 409 });
+      },
+    });
+    try {
+      const env = { T3MODAL_STATE_DIR: dir, T3MODAL_API_PORT: String(busySrv.port) };
+      const sleepIo = captureIo();
+      expect(await runCli(["sleep", "dev"], { env, io: sleepIo.io })).toBe(1);
+      expect(sleepIo.stderr()).toBe('machine dev is starting. Run "t3modal sleep dev" again in a minute.\n');
+      const resizeIo = captureIo();
+      expect(await runCli(["resize", "dev", "large"], { env, io: resizeIo.io })).toBe(1);
+      expect(resizeIo.stderr()).toBe("machine dev is starting\n");
+    } finally {
+      busySrv.stop(true);
+    }
   });
 
   test("service install and uninstall write and remove the isolated launchd plist", async () => {
@@ -775,8 +795,7 @@ describe("CLI commands against a live loopback local API", () => {
     workingThreads = 1;
     const busy = captureIo();
     expect(await runCli(["sleep", "dev"], { env: cliEnv(), io: busy.io, clock: () => now })).toBe(1);
-    expect(busy.stderr()).toContain("busy");
-    expect(busy.stderr()).not.toContain("--anyway");
+    expect(busy.stderr()).toBe('dev was working, for example right after the last action or because an agent or a process was busy. The sleep was not done, and nothing was lost. Run "t3modal sleep dev" again in a minute.\n');
 
     workingThreads = 0;
     const slept = captureIo();

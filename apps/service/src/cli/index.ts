@@ -18,7 +18,7 @@ import { MAX_ENV_BYTES, envProblem, envSecrets } from "../projects/env.ts";
 import type { AddProjectResult } from "../projects/index.ts";
 import { resolveCliApiPort, resolveStateDir, runServiceUntilSignal } from "../service.ts";
 import { readApiToken } from "../state/index.ts";
-import { budgetReachedSentence, formatUsd } from "../messages.ts";
+import { budgetReachedSentence, formatUsd, withSentence } from "../messages.ts";
 
 const SANDBOX_LIMIT_MS = 24 * 3600_000;
 
@@ -1077,6 +1077,9 @@ function formatCliError(err: unknown, command: ParsedApiCommand | null): string 
     }
     if (err.code === "budget_exceeded" && !err.message.includes("--force")) {
       return `${err.message}. Pass --force to override the monthly budget for one ${forced?.verb ?? "wake"}.`;
+    }
+    if (command?.kind === "sleep" && (err.code === "busy" || err.code === "sleep_cancelled")) {
+      return withSentence(err.message, `Run "t3modal sleep ${command.name}" again in a minute.`);
     }
     if (err.code === "agent_working" && !err.message.includes("--anyway")) {
       return `${err.message}. Pass --anyway to delete anyway.`;

@@ -4,7 +4,7 @@
  * one JSON answer, with no SSE stream and no session. Every tool calls the local API.
  */
 import { BodyTooLargeError, readBodyText } from "../api/body.ts";
-import { budgetReachedSentence } from "../messages.ts";
+import { budgetReachedSentence, withSentence } from "../messages.ts";
 import { TOOLS, toolList, type ToolSpec } from "./tools.ts";
 
 /** Protocol versions this server speaks, newest first. */
@@ -281,6 +281,9 @@ function errorText(tool: string, args: Record<string, unknown>, body: Record<str
     const name = tool === "create_machine" ? args.name : args.machine;
     const sentence = budgetReachedSentence(Number(body.monthlyUsd), Number(body.spentUsd));
     return `${sentence} Call ${tool} with force true to ${verb} ${name} anyway.`;
+  }
+  if (tool === "sleep_machine" && (body.error === "busy" || body.error === "sleep_cancelled")) {
+    return withSentence(String(body.message), "Call sleep_machine again in a minute.");
   }
   if (body.error === "agent_working") {
     return (

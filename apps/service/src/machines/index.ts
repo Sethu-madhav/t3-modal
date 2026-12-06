@@ -32,6 +32,7 @@ import {
   type DaemonTarget,
 } from "../daemon/index.ts";
 import { secretKeys, type SecretStore } from "../keychain/index.ts";
+import { sleepRefusedSentence } from "../messages.ts";
 import { DEFAULT_T3_VERSION, type LocalMachineRecord, type StateStore } from "../state/index.ts";
 
 export const SETTLED_POLL_MS = 60_000;
@@ -476,11 +477,11 @@ export class MachineRuntime {
               await this.waitForSleepToFinish(record, machineSecret);
               return this.get(record.id);
             }
-            throw new ConflictError("busy", `machine ${record.name} is busy and cannot sleep right now`);
+            throw new ConflictError("busy", sleepRefusedSentence(record.name));
           }
           this.daemonStatuses.set(record.id, st);
           if (st.phase !== "quiescing" && st.phase !== "stopping") {
-            throw new ConflictError("busy", `machine ${record.name} is busy and cannot sleep right now`);
+            throw new ConflictError("busy", sleepRefusedSentence(record.name));
           }
         } else if (err instanceof SandboxEndedError) {
           this.endpoints.delete(record.id);
@@ -820,10 +821,7 @@ export class MachineRuntime {
           }
           this.daemonStatuses.set(record.id, st);
           if (st.phase === "active" || st.phase === "standby") {
-            throw new ConflictError(
-              "sleep_cancelled",
-              `sleep for machine ${record.name} was cancelled and the machine returned to ${st.phase}`,
-            );
+            throw new ConflictError("sleep_cancelled", sleepRefusedSentence(record.name));
           }
         } catch (err) {
           if (err instanceof SandboxEndedError) {

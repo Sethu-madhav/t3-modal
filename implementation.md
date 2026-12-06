@@ -708,6 +708,7 @@ Each tool checks its arguments against its input schema, then calls the local AP
 A refusal is a tool result with `isError` set and a plain message:
 - A budget refusal starts with the same sentence the CLI prints, from `apps/service/src/messages.ts`. It ends by telling the agent to call the same tool with `force` true.
 - A resize whose wake was skipped says why, and when to call `wake_machine`.
+- A sleep the daemon refused or cancelled because the machine was working gives the CLI's sentence from `messages.ts` (§9.3). It ends by telling the agent to call `sleep_machine` again in a minute.
 - `delete_machine` carries MCP's `destructiveHint`, and its description tells the agent to ask the user first. It takes no confirming argument, since an agent could fill one in as easily as it calls the tool. While an agent works on the machine, it refuses and says to pass `discard` true, t3boat's name for the CLI's `--anyway`.
 
 ### 8.4 Notifications
@@ -776,7 +777,7 @@ Rules carried over from t3boat:
 - Any use during `standby` or `draining` cancels the sleep.
 - Use during `quiescing` restarts T3 and cancels the sleep.
 - Use during `stopping` is too late. The proxy waits for `stopped`, then wakes the machine.
-- `t3modal sleep` calls the daemon's `POST /drain` and waits until the controller reports `stopped`. It returns 200 idempotently on an already stopped machine, joins an in-progress sleep when already `stopping` or `quiescing`, and returns 409 if the machine is busy or new activity cancels the drain.
+- `t3modal sleep` calls the daemon's `POST /drain` and waits until the controller reports `stopped`. It returns 200 idempotently on an already stopped machine, joins an in-progress sleep when already `stopping` or `quiescing`, and returns 409 if the machine is busy or new activity cancels the drain. A busy machine gets `busy`, and a cancelled drain gets `sleep_cancelled`. Both carry the same message from `messages.ts`. It says the machine was working, for example right after the last action or because an agent or a process was busy, and that the sleep was not done and nothing was lost. The CLI adds `Run "t3modal sleep <name>" again in a minute.` and `sleep_machine` adds `Call sleep_machine again in a minute.` The daemon backs off on purpose, to protect running work. A sleep right after `add_project` can meet it. The MCP IT met it in 2 of 6 runs.
 
 ### 9.4 Detecting a sleeping machine in the proxy
 

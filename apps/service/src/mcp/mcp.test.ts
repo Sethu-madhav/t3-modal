@@ -291,6 +291,16 @@ describe("MCP server", () => {
     expect(missing.text).toContain("nope");
   });
 
+  test("sleep_machine on a working machine says nothing was lost and to call again in a minute", async () => {
+    await deps.runtime.create({ name: "dev", size: "small" });
+    deps.setWorkingThreads(1);
+    expect(await call("sleep_machine", { machine: "dev" })).toEqual({
+      isError: true,
+      text: "dev was working, for example right after the last action or because an agent or a process was busy. The sleep was not done, and nothing was lost. Call sleep_machine again in a minute.",
+    });
+    expect(deps.runtime.get("dev").power).toBe("running");
+  });
+
   test("resize_machine reports a skipped wake", async () => {
     await deps.runtime.create({ name: "dev", size: "small" });
     const port = deps.runtime.get("dev").port;
@@ -520,5 +530,23 @@ describe("McpServer on its own", () => {
     expect(res.status).toBe(500);
     expect(await res.json()).toEqual({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "internal error" } });
     expect(logs).toEqual(["mcp: internal error (TypeError)"]);
+  });
+
+  test("only sleep_machine adds the call-again hint to a busy answer, with a period between", async () => {
+    const mcp = new McpServer({
+      callApi: async () => ({ status: 409, body: { error: "busy", message: "machine dev is starting" } }),
+    });
+    const text = async (name: string, args: Record<string, unknown>) => {
+      const res = await mcp.handle(
+        new Request("http://127.0.0.1/mcp", {
+          method: "POST",
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+        }),
+      );
+      const answer = (await res.json()) as { result: { content: { text: string }[] } };
+      return answer.result.content[0]!.text;
+    };
+    expect(await text("sleep_machine", { machine: "dev" })).toBe("machine dev is starting. Call sleep_machine again in a minute.");
+    expect(await text("resize_machine", { machine: "dev", size: "large" })).toBe("machine dev is starting");
   });
 });
