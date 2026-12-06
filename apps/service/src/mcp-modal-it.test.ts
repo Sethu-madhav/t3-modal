@@ -193,6 +193,7 @@ describe("real-Modal MCP tools", () => {
 
         await keychain.set(secretKeys.adminToken(), adminToken);
         runningService = await startService({
+          notify: () => {}, // An IT run must never show a macOS notification
           env: {
             T3MODAL_STATE_DIR: stateDir,
             T3MODAL_CONTROLLER_URL: deployed.url,

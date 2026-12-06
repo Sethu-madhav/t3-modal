@@ -46,7 +46,7 @@ describe("service startup, shutdown and single compiled binary", () => {
       T3MODAL_KEYCHAIN_SERVICE: keychainService,
     };
 
-    running = await startService({ env, log: () => {} });
+    running = await startService({ env, log: () => {}, notify: () => {} });
     expect(running.port).toBeGreaterThan(0);
     expect(existsSync(join(dir, "api-port"))).toBe(true);
     expect(resolveCliApiPort(dir, {})).toBe(running.port);
@@ -86,6 +86,7 @@ describe("service startup, shutdown and single compiled binary", () => {
         T3MODAL_KEYCHAIN_SERVICE: keychainService,
       },
       log: () => {},
+      notify: () => {},
     });
     const apiToken = readFileSync(join(dir, "api-token"), "utf8").trim();
 
@@ -101,8 +102,16 @@ describe("service startup, shutdown and single compiled binary", () => {
     ]);
   });
 
-  async function startWithFakeController(env: Record<string, string> = {}, logLines: string[] = []) {
+  type FakeControllerOptions = {
+    machines?: unknown[];
+    budget?: unknown;
+    notify?: (title: string, body: string) => void;
+    timers?: { setInterval: (fn: () => void, ms: number) => unknown; clearInterval: (handle: unknown) => void };
+  };
+
+  async function startWithFakeController(env: Record<string, string> = {}, logLines: string[] = [], fake: FakeControllerOptions = {}) {
     const seen: Array<{ method: string; path: string; body: unknown }> = [];
+    let budgetReads = 0;
     fakeController = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -112,7 +121,11 @@ describe("service startup, shutdown and single compiled binary", () => {
           seen.push({ method: req.method, path, body: await req.json() });
           return Response.json({});
         }
-        return Response.json({ machines: [] });
+        if (path === "/budget") {
+          budgetReads += 1;
+          return Response.json(fake.budget ?? { monthlyUsd: 20, spentUsd: 0, blockedAt: null });
+        }
+        return Response.json({ machines: fake.machines ?? [] });
       },
     });
     await new BunKeychain(keychainService).set(secretKeys.adminToken(), "svc-admin-tok");
@@ -125,17 +138,84 @@ describe("service startup, shutdown and single compiled binary", () => {
         ...env,
       },
       log: (line) => logLines.push(line),
+      notify: fake.notify ?? (() => {}),
+      ...(fake.timers ? { timers: fake.timers } : {}),
     });
-    return { seen, apiToken: readFileSync(join(dir, "api-token"), "utf8").trim() };
+    return { seen, budgetReads: () => budgetReads, apiToken: readFileSync(join(dir, "api-token"), "utf8").trim() };
   }
 
-  test("the started service checks the GitHub token's expiry at start and logs the notice", async () => {
+  test("the service's GitHub expiry check notifies instead of logging", async () => {
     new StateStore(dir).save({ machines: [], retiredPorts: [], githubTokenExpiresAt: Date.now() + 2 * 24 * 3600_000 });
     const logLines: string[] = [];
+    const shown: string[] = [];
 
-    await startWithFakeController({}, logLines);
+    await startWithFakeController({}, logLines, { notify: (title) => shown.push(title) });
 
-    expect(logLines.filter((l) => l.startsWith("notice: GitHub token expires soon"))).toHaveLength(1);
+    expect(shown).toEqual(["GitHub token expires soon"]);
+    expect(logLines.filter((l) => l.includes("GitHub token"))).toEqual([]);
+  });
+
+  test("a controller poll that shows a fallback wake makes a notification", async () => {
+    const shown: string[] = [];
+    const fallback = {
+      id: "m-1",
+      name: "dev",
+      size: "default",
+      power: "running",
+      sandboxId: "sb-1",
+      endpoints: null,
+      images: [],
+      failedImages: [],
+      restoredFromPrevious: true,
+      stoppedAt: 0,
+      error: null,
+      lastHeartbeatAt: 0,
+      nextDueAt: null,
+      keepAwakeUntil: 0,
+      memoryFallbacks: 0,
+      rolloverAt: null,
+    };
+
+    await startWithFakeController({}, [], { machines: [fallback], notify: (title) => shown.push(title) });
+    await running!.runtime.pollControllerOnce();
+
+    expect(shown).toEqual(["Machine woke from an older image"]);
+    expect(JSON.parse(readFileSync(join(dir, "notices.json"), "utf8")).machines["m-1"].restoredSandboxId).toBe("sb-1");
+  });
+
+  test("the service polls the budget at start and every 15 minutes, and notifies at 80%", async () => {
+    const shown: string[] = [];
+    const intervals: Array<{ fn: () => void; ms: number }> = [];
+    let cleared = 0;
+    const timers = {
+      setInterval: (fn: () => void, ms: number) => intervals.push({ fn, ms }),
+      clearInterval: () => {
+        cleared += 1;
+      },
+    };
+
+    const { budgetReads } = await startWithFakeController({}, [], {
+      budget: { monthlyUsd: 20, spentUsd: 17, blockedAt: null },
+      notify: (title) => shown.push(title),
+      timers,
+    });
+    for (let i = 0; i < 100 && shown.length === 0; i++) {
+      await Bun.sleep(5);
+    }
+
+    expect(shown).toEqual(["Budget 80% spent"]);
+    expect(budgetReads()).toBe(1);
+    expect(intervals.map((t) => t.ms).sort((a, b) => a - b)).toEqual([15 * 60_000, 24 * 3600_000]);
+    const budgetTimer = intervals.find((t) => t.ms === 15 * 60_000);
+    expect(budgetTimer).toBeDefined();
+    budgetTimer!.fn();
+    for (let i = 0; i < 100 && budgetReads() < 2; i++) {
+      await Bun.sleep(5);
+    }
+    expect(budgetReads()).toBe(2);
+    running!.stop();
+    running = null;
+    expect(cleared).toBe(intervals.length);
   });
 
   test("no environment variable moves the GitHub API away from api.github.com", async () => {
