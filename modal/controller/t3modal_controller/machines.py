@@ -308,9 +308,18 @@ def heartbeat(m: Machine, *, sandbox_id: str, next_due_at: int | None, keep_awak
 
 def without_dead_marks(m: Machine, *, now_ms: int) -> Machine:
     """A machine whose sleep's or checkpoint's worker died is running again, since its sandbox may
-    still be. Cleanup ends the sandbox if it isn't."""
+    still be. Cleanup ends the sandbox if it isn't. A dead sleep that saved no disk counts as a failed
+    sleep. Clearing the mark in the same step keeps a later call from counting it again."""
     if m.power == "stopping" and m.stopping_since is not None and now_ms - m.stopping_since > DEAD_MARK_MS:
-        m = replace(m, power="running", stopping_since=None, disk_saved=False, sleep_op_id=None, sleep_sequence=None)
+        m = replace(
+            m,
+            power="running",
+            stopping_since=None,
+            disk_saved=False,
+            sleep_op_id=None,
+            sleep_sequence=None,
+            sleep_failures=m.sleep_failures if m.disk_saved else m.sleep_failures + 1,
+        )
     if m.checkpointing_since is not None and now_ms - m.checkpointing_since > DEAD_MARK_MS:
         m = replace(m, checkpointing_since=None)
     return m

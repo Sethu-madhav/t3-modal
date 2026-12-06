@@ -544,6 +544,18 @@ def test_a_checkpoint_of_a_stopped_machine_is_refused(client, cloud):
     assert machine(client, machine_id)["power"] == "stopped"
 
 
+def test_a_checkpoint_leaves_sleep_failures_as_it_was(client, cloud):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    cloud.snapshot_error = RuntimeError("snapshot timed out")
+    sleep(client, machine_id, secret, sandbox_id)
+    cloud.snapshot_error = None
+
+    r = checkpoint(client, machine_id)
+
+    assert client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()["status"] == "done"
+    assert machine(client, machine_id)["sleepFailures"] == 1
+
+
 def test_a_failed_checkpoint_snapshot_fails_the_operation_and_frees_the_machine(client, cloud):
     machine_id, _, sandbox_id, _ = a_running_machine(client)
     cloud.snapshot_error = RuntimeError("snapshot timed out")
@@ -754,6 +766,41 @@ def test_a_heartbeat_is_accepted_once_a_dead_sleeps_mark_expires(tmp_path, cloud
     assert machine(client, machine_id)["lastHeartbeatAt"] == hold.now_ms
 
 
+def test_a_sleep_whose_worker_died_counts_once_as_a_failed_sleep(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    hold.on = True
+    sleep(client, machine_id, secret, sandbox_id)
+    path = f"/machines/{machine_id}/heartbeat"
+    body = heartbeat_body(sandbox_id)
+
+    for minutes in (21, 22):
+        hold.now_ms = NOW_MS + minutes * 60_000
+        headers = signed_headers(machine_id, secret, "POST", path, body, timestamp=hold.now_ms // 1000)
+        assert client.post(path, content=body, headers=headers).status_code == 200
+        m = machine(client, machine_id)
+        assert (m["power"], m["sleepFailures"]) == ("running", 1), minutes
+
+
+def test_a_refused_sleep_leaves_sleep_failures_as_it_was(tmp_path, cloud):
+    hold = Hold(tmp_path, cloud)
+    client = hold.client
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    cloud.snapshot_error = RuntimeError("snapshot timed out")
+    sleep(client, machine_id, secret, sandbox_id)
+    cloud.snapshot_error = None
+
+    stale = sleep(client, machine_id, secret, "sb-old")
+    assert (stale.status_code, stale.json()["error"]) == (409, "stale_sandbox")
+    hold.on = True
+    sleep(client, machine_id, secret, sandbox_id)
+    busy = sleep(client, machine_id, secret, sandbox_id, sequence=99)
+    assert (busy.status_code, busy.json()["error"]) == (409, "busy")
+
+    assert machine(client, machine_id)["sleepFailures"] == 1
+
+
 def test_running_a_finished_create_again_after_a_sleep_keeps_it_done(tmp_path, cloud):
     hold = Hold(tmp_path, cloud)
     client = hold.client
@@ -838,7 +885,7 @@ def test_a_sleep_whose_state_write_fails_once_returns_the_machine_to_running(tmp
     op = client.get(f"/ops/{r.json()['opId']}", headers=AUTH).json()
     assert (op["status"], op["imageId"]) == ("failed", "im-1")
     m = machine(client, machine_id)
-    assert (m["power"], m["sandboxId"]) == ("running", sandbox_id)
+    assert (m["power"], m["sandboxId"], m["sleepFailures"]) == ("running", sandbox_id, 1)
     assert cloud.terminated == []
     assert sleep(client, machine_id, secret, sandbox_id).status_code == 202
 

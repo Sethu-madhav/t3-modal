@@ -366,7 +366,7 @@ One file per machine, `/state/machines/<machineId>.json`:
   "memorySnapshotId": null, "memoryChainStartedAt": null, // the memory sleep a wake can restore, and its chain's first snapshot (§4.4)
   "bootCredentials": {"claude": 0}, // each credential Secret's set time at the last fresh boot. A restore needs the same
   "memoryFallbacks": 0,            // memory snapshots and restores that failed in a row. The laptop notifies at 3
-  "sleepFailures": 0,              // sleeps that saved nothing in a row, takeovers included. A saved disk sets it to 0. The laptop notifies at 3
+  "sleepFailures": 0,              // sleeps that saved nothing in a row, takeovers included. A sleep that saves the disk sets it to 0. The laptop notifies at 3
   "baseImage": "t3-<t3Version>-<revision>",
   "sandboxId": null, "startedAt": 0, "stoppedAt": 0, // startedAt is when the start's operation began. The sandbox gets it as T3MODAL_STARTED_AT
   "endpoints": {"t3": {"url": "https://…", "token": "…"}, "daemon": {"url": "https://…", "token": "…"}}, // connect URLs and tokens, made at each wake (ADR 0003)
@@ -488,7 +488,7 @@ The test deploy, `t3modal-controller-it`, has no schedule. A schedule there woul
 | Every image fails to boot | The wake fails and the machine stays `stopped` with the error and its images unchanged, so a later wake tries them again. The controller never falls back to the base image, which would hide that the files are missing |
 | A checkpoint's database backup fails | The checkpoint takes no snapshot and fails. The sandbox keeps running, and the timer tries again 15 minutes later (§9.7) |
 | A checkpoint's controller dies after the backup | The daemon holds off sleeps for 10 minutes, then drops the hold by itself (§9.7) |
-| A sleep's or checkpoint's worker dies | The machine keeps its `stopping` or checkpointing mark for 20 minutes, then the next operation treats it as `running` (§6.2). Cleanup ends any sandbox left behind |
+| A sleep's or checkpoint's worker dies | The machine keeps its `stopping` or checkpointing mark for 20 minutes, then the next operation treats it as `running` (§6.2). A dead sleep that saved no disk adds 1 to `sleepFailures`. Cleanup ends any sandbox left behind |
 | A wake finds a sandbox with the same name running | The controller adopts it, makes fresh connect tokens and returns its URLs and tokens |
 | A create's worker is lost after `Sandbox.create`, and Modal runs the create again | The sandbox name is taken, so the create adopts the running sandbox. The operation ends done with one sandbox |
 | A laptop wake and a timer wake race | The lease makes the first wake's `starting` mark one step. The second wake finds the machine `starting` and joins its operation, or finds it running and gets its URLs |
@@ -781,7 +781,7 @@ Where each notice comes from:
 
 Each event notifies once. `~/.t3modal/notices.json`, mode 0600 and written atomically, records what was shown, so a restart doesn't repeat it:
 - The rollover notice keeps the `rolloverAt` it named, so the next sandbox's rollover notifies again.
-- The memory fallback notice keeps a mark while the count stays at 3 or more. A count below 3 clears the mark, so a new run of 3 notifies again. Failed sleeps work the same way.
+- The memory fallback notice keeps a mark while the count stays at 3 or more. A count below 3 clears the mark, so a new run of 3 notifies again. Failed sleeps work the same way. A run that ends and reaches 3 again between 2 polls, as while the laptop sleeps, shows no second notice.
 - The fallback wake notice keeps the sandbox id, since `restoredFromPrevious` stays true until the next sleep.
 - The 80% notice keeps the UTC month, so it shows once a month. The month comes from the laptop's clock, because `GET /budget` doesn't say which month it summed, so a laptop clock that is wrong at the turn of a month can put the notice in the wrong month.
 - The blocked notice keeps `blockedAt`. `PUT /budget` clears it, and the next refused wake sets a new one.

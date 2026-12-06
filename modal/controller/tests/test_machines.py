@@ -1,5 +1,7 @@
 """How a machine's state file changes as the controller creates and starts it (implementation.md §6.2, §9.1, §9.2)."""
 
+from dataclasses import replace
+
 import pytest
 
 from t3modal_controller.machines import (
@@ -232,3 +234,18 @@ def test_a_sleep_that_saves_the_disk_resets_sleep_failures_and_older_files_defau
     assert Machine.from_json(doc) == m
     del doc["sleepFailures"]
     assert Machine.from_json(doc).sleep_failures == 0
+
+
+def test_a_dead_sleeps_mark_counts_as_a_failed_sleep_once_unless_the_disk_was_saved():
+    from t3modal_controller.machines import DEAD_MARK_MS, stopping, without_dead_marks
+
+    m = stopping(a_running_machine(), sandbox_id="sb-1", now_ms=6_000, op_id="op_sleep", sequence=1)
+    later = 6_000 + DEAD_MARK_MS + 1
+    assert without_dead_marks(m, now_ms=6_000 + DEAD_MARK_MS).sleep_failures == 0
+
+    cleared = without_dead_marks(m, now_ms=later)
+    assert (cleared.power, cleared.sleep_failures) == ("running", 1)
+    assert without_dead_marks(cleared, now_ms=later + DEAD_MARK_MS).sleep_failures == 1
+
+    saved = replace(m, disk_saved=True)
+    assert without_dead_marks(saved, now_ms=later).sleep_failures == 0
