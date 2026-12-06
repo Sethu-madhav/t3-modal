@@ -1528,6 +1528,17 @@ test("a recording that hangs doesn't hold the sleep past its limit, and its reco
   cmds.release();
 });
 
+test("a recording that ends in time keeps its record, even when the drain outlasts the recording's limit", async () => {
+  const order: string[] = [];
+  const cmds = fakeTerminalCommands(order);
+  const s = await setup({ terminals: cmds.terminals, recordTimeoutMs: 50, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 200 } });
+  await s.advance(5_000);
+  await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
+  assert.deepEqual(order, ["record"]);
+  assert.equal(cmds.signals[0]!.aborted, false);
+  assert.ok(!s.logs.some((l) => l.startsWith("recording terminal commands took over")));
+});
+
 test("the recording runs while the drain waits for the laptop, so a quick one adds no wait", async () => {
   const order: string[] = [];
   const cmds = fakeTerminalCommands(order);

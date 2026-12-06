@@ -1674,6 +1674,7 @@ function createSleeper(opts) {
         ac.abort();
       }, recordTimeoutMs)
     };
+    r.done.then(() => clearTimeout(r.timer));
     recording = r;
   }
   async function finishRecording() {

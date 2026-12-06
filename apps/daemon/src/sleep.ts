@@ -183,6 +183,8 @@ export function createSleeper(opts: SleepOptions) {
         ac.abort();
       }, recordTimeoutMs),
     };
+    // A recording that ends in time keeps its record, however long the drain waits after it.
+    void r.done.then(() => clearTimeout(r.timer));
     recording = r;
   }
 
