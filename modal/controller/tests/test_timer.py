@@ -306,6 +306,7 @@ def test_a_sandbox_whose_machine_has_no_state_file_is_ended(tmp_path):
     assert c.cloud.terminated == [orphan]
 
 
+# §6.6: Ending the sandbox fails after the snapshot and state write
 def test_a_sandbox_left_running_by_a_sleep_whose_end_failed_is_ended(tmp_path):
     c = Controllers(tmp_path)
     machine_id, secret, sandbox_id, _ = a_running_machine(c.client)
@@ -437,6 +438,7 @@ def test_a_create_whose_worker_died_fails_after_20_minutes_and_its_sandbox_is_en
     assert c.cloud.terminated == [booting]
 
 
+# §6.6: A sleep's or checkpoint's worker dies
 def test_a_sleep_whose_worker_died_fails_after_20_minutes_and_its_machine_runs_on(tmp_path):
     c = Controllers(tmp_path)
     machine_id, secret, sandbox_id, _ = a_running_machine(c.client)

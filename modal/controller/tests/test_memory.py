@@ -235,6 +235,7 @@ def test_a_wake_after_a_credential_secret_changed_since_the_last_fresh_boot_is_a
     assert c.machine(machine_id)["sandboxId"] == "sb-3"
 
 
+# §6.6: A memory snapshot or restore fails
 def test_a_failed_memory_snapshot_still_ends_the_sandbox_and_the_next_wake_is_a_fresh_boot_from_the_saved_disk(tmp_path):
     c = Controllers(tmp_path)
     machine_id = a_running_machine(c)
@@ -263,6 +264,7 @@ def daemon_never_answers_restored(c):
     c.cloud.silent_images.add("sn-1")  # the fake's tell_restored fails for a sandbox restored from sn-1
 
 
+# §6.6: A memory snapshot or restore fails
 @pytest.mark.parametrize(("fault", "ended"), [(restore_raises, []), (daemon_never_answers_restored, ["sb-2"])])
 def test_a_failed_restore_ends_its_sandbox_and_boots_the_newest_image_without_setting_it_aside(tmp_path, fault, ended):
     c = Controllers(tmp_path)
@@ -432,6 +434,7 @@ def test_a_restore_of_an_existing_sandbox_whose_tag_repair_failed_ends_it_and_fa
     assert c.machine(machine_id)["memoryFallbacks"] == 1
 
 
+# §6.6: A memory snapshot or restore fails
 def test_each_memory_fallback_counts_so_the_laptop_sees_3_in_a_row(tmp_path):
     c = Controllers(tmp_path)
     machine_id = a_running_machine(c)
@@ -612,6 +615,7 @@ def test_a_memory_sleep_stops_the_machines_cost_estimate_until_the_next_wake(tmp
     assert machine_usage(usage(c, since_ms=NOV_20), machine_id)["estimatedUsd"] == pytest.approx(0.2)  # 2 awake hours at $0.10
 
 
+# §6.6: Writing the state fails after a memory snapshot
 def test_a_memory_sleep_that_cannot_record_its_snapshot_fails_with_the_snapshot_id_in_its_result(tmp_path):
     # The sandbox has ended, so the machine keeps its stopping mark until it expires (§6.6).
     from test_api import StoreThatFailsAfter

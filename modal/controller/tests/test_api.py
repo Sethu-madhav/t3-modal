@@ -358,6 +358,7 @@ def test_the_sandbox_is_a_mode_b_vm_named_and_tagged_for_its_machine(client, clo
     assert "encrypted_ports" not in req and "unencrypted_ports" not in req
 
 
+# §6.6: A VM sandbox can't start
 def test_a_failed_start_fails_the_operation_and_leaves_the_machine_stopped(tmp_path):
     cloud = FakeCloud(fail_with="VM sandbox could not start")
     client = TestClient(api_with(store=StateStore(tmp_path, FakeVolume()), cloud=cloud))
@@ -631,6 +632,7 @@ class CloudThatLosesTheFirstWorker(FakeCloud):
         return super().connect(sandbox_id, port)
 
 
+# §6.6: A create's worker is lost after `Sandbox.create`, and Modal runs the create again
 def test_a_retried_create_adopts_the_sandbox_its_lost_worker_started(tmp_path):
     ops, cloud = {}, CloudThatLosesTheFirstWorker()
     store = StateStore(tmp_path, FakeVolume())

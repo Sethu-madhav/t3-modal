@@ -236,6 +236,7 @@ def test_a_sleep_that_saves_the_disk_resets_sleep_failures_and_older_files_defau
     assert Machine.from_json(doc).sleep_failures == 0
 
 
+# §6.6: A sleep's or checkpoint's worker dies
 def test_a_dead_sleeps_mark_counts_as_a_failed_sleep_once_unless_the_disk_was_saved():
     from t3modal_controller.machines import DEAD_MARK_MS, stopping, without_dead_marks
 

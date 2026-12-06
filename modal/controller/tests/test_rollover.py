@@ -165,6 +165,7 @@ def test_a_daemon_that_answers_busy_before_23_hours_50_minutes_is_asked_again_a_
     assert c.machine(machine_id)["sandboxId"] == sandbox_id
 
 
+# §6.6: The daemon doesn't answer the timer's `/rollover` call
 @pytest.mark.parametrize("answer", ["failed", "too_old", "busy", "unreachable"])
 def test_from_23_hours_50_minutes_the_controller_takes_over_when_the_daemon_doesnt_roll_over(tmp_path, capsys, answer):
     c = Controllers(tmp_path)
@@ -184,6 +185,7 @@ def test_from_23_hours_50_minutes_the_controller_takes_over_when_the_daemon_does
     assert (m["power"], m["sandboxId"]) == ("running", "sb-2")
     assert c.cloud.booted["sb-2"] == "im-1"
     assert c.cloud.cleared_backups == [sandbox_id]
+    assert c.cloud.backups == []  # the takeover's snapshot has no database backup
     out = capsys.readouterr().out
     assert f"machine {machine_id}: the controller rolls it over" in out
     assert "token=" not in out and ".example" not in out
@@ -277,6 +279,7 @@ def test_the_timer_checkpoints_no_machine_from_23_hours(tmp_path):
     assert d.cloud.snapshots == []
 
 
+# §6.6: The daemon doesn't answer the timer's `/rollover` call
 def test_a_takeover_whose_snapshot_fails_leaves_the_sandbox_running_and_tries_again_a_minute_later(tmp_path):
     c = Controllers(tmp_path)
     machine_id, _, sandbox_id, _ = a_running_machine(c.client)
@@ -296,6 +299,7 @@ def test_a_takeover_whose_snapshot_fails_leaves_the_sandbox_running_and_tries_ag
     assert c.machine(machine_id)["sandboxId"] == "sb-2"
 
 
+# §6.6: The daemon doesn't answer the timer's `/rollover` call
 def test_a_failed_takeover_counts_as_a_failed_sleep(tmp_path):
     c = Controllers(tmp_path)
     machine_id, _, _, _ = a_running_machine(c.client)
@@ -391,6 +395,7 @@ def test_a_takeover_whose_worker_fails_to_start_returns_the_machine_to_running(t
     assert (m["power"], m["sandboxId"]) == ("running", sandbox_id)
 
 
+# §6.6: The daemon doesn't answer the timer's `/rollover` call
 def test_a_takeover_retries_a_failed_marker_removal_once(tmp_path):
     c = Controllers(tmp_path)
     machine_id, _, sandbox_id, _ = a_running_machine(c.client)
@@ -405,6 +410,7 @@ def test_a_takeover_retries_a_failed_marker_removal_once(tmp_path):
     assert "T3MODAL_DB_BACKUP_STALE" not in c.cloud.created[-1]["env"]
 
 
+# §6.6: The daemon doesn't answer the timer's `/rollover` call
 def test_a_takeover_whose_marker_stays_marks_its_image_so_the_next_boot_ignores_the_backup(tmp_path, capsys):
     c = Controllers(tmp_path)
     machine_id, _, sandbox_id, _ = a_running_machine(c.client)

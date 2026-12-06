@@ -514,6 +514,7 @@ def test_restore_db_backup_replaces_database_removes_sidecars_and_passes_integri
         con.close()
 
 
+# §6.6: The daemon doesn't answer the timer's `/rollover` call
 @pytest.mark.parametrize("flag", ["1", "0", ""])
 def test_restore_db_backup_keeps_the_live_database_when_the_controller_marked_the_backup_stale(tmp_path, flag):
     # A controller takeover that couldn't remove the marker took its snapshot anyway (§9.6). The

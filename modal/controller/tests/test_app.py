@@ -25,6 +25,7 @@ def test_no_image_build_command_pipes_a_download_into_a_shell():
     assert [c for c in commands if re.search(r"\bcurl\b[^;&]*\|\s*(\S+=\S+\s+)*(ba)?sh\b", c)] == []
 
 
+# §6.6: A create's worker is lost after `Sandbox.create`, and Modal runs the create again
 def test_a_create_whose_sandbox_name_is_taken_returns_the_running_sandbox(monkeypatch):
     # Modal lets one running sandbox hold a name, and the name is the machine's, so a retried create
     # finds the sandbox its lost worker started.
@@ -220,6 +221,7 @@ def test_the_boot_check_stops_when_the_sandbox_exits(monkeypatch):
     assert seen == []
 
 
+# §6.6: A wake fails from `images[0]`
 def test_the_boot_check_gives_up_after_60_seconds(monkeypatch):
     import app
 

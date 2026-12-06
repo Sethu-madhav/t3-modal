@@ -97,6 +97,7 @@ describe("notices", () => {
     expect(shown).toHaveLength(2);
   });
 
+  // §6.6: A memory snapshot or restore fails
   test("3 memory fallbacks in a row notify once, and a new run of 3 after the count resets notifies again", () => {
     const n = notices();
     n.observeMachines([machine({ memoryFallbacks: 2 })]);
@@ -121,6 +122,7 @@ describe("notices", () => {
     expect(shown[0]!.body).toContain("rolls over in 1 minute.");
   });
 
+  // §6.6: The disk snapshot fails
   test("3 failed sleeps in a row notify once, and a new run notifies again", () => {
     const n = notices();
     n.observeMachines([machine({ sleepFailures: 2 })]);
@@ -141,6 +143,7 @@ describe("notices", () => {
     expect(shown).toHaveLength(2);
   });
 
+  // §6.6: A wake fails from `images[0]`
   test("a wake that fell back to the previous image notifies once for that sandbox", () => {
     const n = notices();
     n.observeMachines([machine({ restoredFromPrevious: true, sandboxId: null, power: "starting" })]);

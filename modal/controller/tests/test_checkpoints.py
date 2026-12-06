@@ -209,6 +209,7 @@ def test_a_daemon_too_old_to_back_up_fails_the_checkpoint_and_the_timer_waits_15
     assert len(c.cloud.backups) == 2
 
 
+# §6.6: A checkpoint's database backup fails
 def test_a_checkpoint_whose_backup_fails_saves_nothing_frees_the_machine_and_releases_any_hold(tmp_path):
     c = Controllers(tmp_path)
     machine_id, _, sandbox_id, _ = a_running_machine(c.client)
@@ -229,6 +230,7 @@ def test_a_checkpoint_whose_backup_fails_saves_nothing_frees_the_machine_and_rel
     assert c.ops[checkpoint(c.client, machine_id).json()["opId"]]["status"] == "done"
 
 
+# §6.6: A checkpoint's database backup fails
 def test_a_failed_timer_checkpoint_is_tried_again_15_minutes_later_and_not_every_minute(tmp_path):
     c = Controllers(tmp_path)
     machine_id, _, sandbox_id, _ = a_running_machine(c.client)
