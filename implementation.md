@@ -182,7 +182,7 @@ The controller creates every sandbox inside its own deployed app. That allows na
 
 The laptop service talks to Modal only through the controller. It needs Modal's Python CLI only during setup, to sign in and deploy (§14).
 
-The service's machine code depends on a `Cloud` interface with the methods `create`, `wake`, `sleep`, `checkpoint`, `terminate`, `status`, `list` and `usage`. The real version calls the controller. Tests use a fake one.
+The service's machine code depends on a `Cloud` interface in `apps/service/src/cloud`. Its methods are `version`, `create`, `wake`, `checkpoint`, `endpoints`, `resize`, `terminate`, `delete`, `status`, `list`, `op`, `waitOp`, `usage`, `budget`, `setBudget`, `putCredential` and `setSettings`. It has no `sleep`, because the laptop sleeps a machine through its daemon (§9.3). The real version, `ControllerCloud`, calls the controller. Tests use a fake one.
 
 ### 4.4 Getting close to pause and resume
 
@@ -228,7 +228,7 @@ The sleep operation's result has `mode`, `"memory"` or `"disk"`, so the daemon a
 
 If step 5 fails, the controller marks the machine `stopped` and ends the sandbox anyway, because step 3 already saved the disk. The operation ends done with `mode: "disk"`, and the next wake is a fresh boot. If the state write after step 5 fails, the sandbox has already ended. The operation fails with `memorySnapshotId` in its result, and the machine keeps its `stopping` mark until it expires (§6.6).
 
-The memory snapshot calls are alpha. The controller pins the Modal SDK version, and only a t3modal release upgrades it. Any error from a memory snapshot or restore falls back to a disk sleep or a fresh boot. Each fallback adds 1 to the machine's `memoryFallbacks`, and a memory snapshot or restore that succeeds sets it to 0. `GET /machines` reports it, and the laptop shows a notification when it reaches 3.
+The memory snapshot calls are alpha. The controller pins the Modal SDK version, and only a t3modal release upgrades it. Any error from a memory snapshot or restore falls back to a disk sleep or a fresh boot. Each fallback adds 1 to the machine's `memoryFallbacks`, and a memory snapshot or restore that succeeds sets it to 0. `GET /machines/{id}` reports it, and the laptop shows a notification when it reaches 3.
 
 Wake order:
 1. If `memorySnapshotId` exists, its chain is under 6 days old, no resize is pending, and no credential or credential mode changed since the machine's last fresh boot, do a memory restore. A restore keeps the process environment from that boot and attaches no Secrets, so a credential changed after it would never reach the machine. Each fresh boot stores `bootCredentials`, the time each credential Secret was set, and a restore needs the same Secrets with the same times. Credential mode comes with per-machine sign-in (§11.3).
@@ -305,6 +305,8 @@ The behaviour is a per-machine setting, on by default. `t3modal settings <name> 
 
 ## 5. Architecture
 
+The proxy, its capture and `~/.t3modal/venv` aren't built yet (#25, #27 to #30). The README lists what works today.
+
 ```
                   User's Mac                                        User's Modal workspace
 ┌─────────────────────────────────────────────┐        ┌──────────────────────────────────────────────────┐
@@ -333,7 +335,7 @@ The behaviour is a per-machine setting, on by default. `t3modal settings <name> 
 
 ### 6.1 Deployment
 
-- `t3modal setup` runs `modal deploy modal/controller/app.py --name t3modal-controller` from the managed Python environment. It runs it again whenever the bundled `CONTROLLER_REVISION` differs from `GET /version`. The revision goes up by 1 with every change to what the deploy carries. That includes the daemon bundle, `init.sh` and the machine image's build, because the image copies `modal/sandbox` in at deploy.
+- `t3modal setup` isn't built yet (#25). Until then, the README's install steps run `modal deploy app.py` by hand. `t3modal setup` runs `modal deploy modal/controller/app.py --name t3modal-controller` from the managed Python environment. It runs it again whenever the bundled `CONTROLLER_REVISION` differs from `GET /version`. The revision goes up by 1 with every change to what the deploy carries. That includes the daemon bundle, `init.sh` and the machine image's build, because the image copies `modal/sandbox` in at deploy.
 - The controller source ships inside the `t3modal` binary. Deploying never downloads controller code.
 - Setup creates these resources, only if absent:
   - The Secret `t3modal-admin`, holding `ADMIN_TOKEN`, 32 random bytes. The laptop keeps a copy in the Keychain.
@@ -398,7 +400,7 @@ Rules:
 - If the Dict fails while a writer releases the lease, the write has already committed, so the controller logs the error and the lease expires.
 - Operations are ordered by the power marks below, not by the lease. The lease makes each mark's check and write one step across containers. If leasing fails, sandbox names still prevent two copies of a machine.
 - A machine is `stopping` while a sleep's snapshot runs, and stays `running` with `checkpointingSince` set while a checkpoint's snapshot runs. Terminate and delete mark the machine `stopping` before they end the sandbox. A sleep, wake, checkpoint, terminate or delete on a machine that is `starting`, `stopping` or checkpointing gets 409 `busy`. There are 2 exceptions. A wake during a checkpoint answers 200 with the connect URLs and tokens, because a checkpoint doesn't change them. A wake of a `starting` machine answers 202 with its `startOpId`, so both callers poll the same operation. If that operation has already ended without writing the machine, the wake starts a new one in its place. A `stoppingSince` or `checkpointingSince` older than 20 minutes means its worker died, and the next operation treats the machine as `running`. A delete that ended the sandbox but can't remove the state marks the machine `stopped`. If its sandbox took more than 20 minutes to end and another operation marked the machine `stopping` meanwhile, the delete leaves that mark alone.
-- The laptop keeps a copy of each machine's image records. If a state file is lost, `POST /machines/{id}/import` rebuilds it.
+- The laptop keeps a copy of each machine's image records in `state.json`. If a state file is lost, `POST /machines/{id}/import` rebuilds it. That route isn't built yet, and no issue covers it.
 - Once an hour, the timer prunes `costByDay` days, ended `runs` and deleted-machine records from before the start of the UTC month two months back. In November it keeps September and October whole. A record goes only once none of its days remain.
 
 ### 6.3 API
@@ -417,14 +419,14 @@ Authentication:
 | `POST /machines/{id}/checkpoint` | laptop, timer | Asks the daemon for a database backup, then takes a disk snapshot without ending the sandbox (§9.7). Without the backup it takes no snapshot, and the operation fails. Answers 202 `{opId}`. A machine that isn't running gets 409 `not_running` |
 | `POST /machines/{id}/sleep` `{sandboxId, sequence, acked, mode, wakeAfter}` | daemon | Snapshots and ends the sandbox (§9.3). `mode` is `"disk"` or `"memory"`, and any other gets 400 `invalid_mode`. A non-positive or non-integer `sequence` gets 400 `invalid_sequence`. Records `lastSleep` with `sequence` and `acked`, or clears it when `sequence` is omitted. Retrying with the same `sandboxId` and `sequence` while that sleep operation still runs joins it and answers 202 with its `opId`. When `wakeAfter` is true and the sandbox ended, starts a wake through `begin_wake` subject to the monthly budget and the 10-minute per-machine limit, recording `wakeOpId` or `wakeSkipped` on the sleep operation. The operation's result names the sleep that happened in `mode`, since a memory sleep can turn into a disk sleep (§4.4). Answers 202 `{opId}`. A `sandboxId` that isn't the machine's current one gets 409 `stale_sandbox` |
 | `POST /machines/{id}/heartbeat` `{sandboxId, nextDueAt, keepAwakeUntil}` | daemon, every 60 s | Liveness for cleanup and schedule data for the timer |
-| `GET /machines` | laptop | Every machine's power state, sandbox id, connect URLs and tokens, `stoppedAt`, `lastSleep`, `lastSleepOpId`, `pendingSize`, image count, `memoryFallbacks`, `sleepFailures` and `rolloverAt`, which is `startedAt` plus 23 hours 40 minutes while running and null otherwise (§9.6) |
-| `GET /machines/{id}` | laptop | The same for one machine |
+| `GET /machines/{id}` | laptop | One machine's name, size, `pendingSize`, power state, sandbox id, connect URLs and tokens, images and failed images, `restoredFromPrevious`, `stoppedAt`, `error`, `lastHeartbeatAt`, `nextDueAt`, `keepAwakeUntil`, `memoryFallbacks`, `sleepFailures`, `lastSleep`, `lastSleepOpId`, `rerunCommands` and `rolloverAt`. `rolloverAt` is `startedAt` plus 23 hours 40 minutes while running, and null otherwise (§9.6). An unknown machine gets 404 `not_found` |
+| `GET /machines` | laptop | Not built yet. It would answer every machine's view, as `GET /machines/{id}` gives it. Until it exists, FastAPI answers it 405, because `POST /machines` exists, and the laptop falls back to `GET /machines/{id}` for each machine it knows after a 404 or 405 (§9.9) |
 | `POST /machines/{id}/endpoints` | laptop | Makes fresh connect tokens for the running sandbox, stores them and answers 200 with the machine. The old tokens keep working. The laptop calls it after a 401 from Modal. A stopped machine gets 409 `not_running`. A `starting` or `stopping` machine gets 409 `busy`, and so does one that moved to another sandbox while the tokens were made. If Modal won't make a token for the sandbox the machine still runs in, answers 502 `connect_failed` and keeps the old tokens |
 | `POST /machines/{id}/resize` `{size}` | laptop | Sets `pendingSize` and answers 200 with the machine. Clears `pendingSize` when `size` matches the current size, except while starting with an earlier `pendingSize` in flight. An unknown size gets 400 `unknown_size` and an unknown machine gets 404 `not_found`. On wake, a fresh boot uses `pendingSize` when set, updates `size` and clears `pendingSize` if unchanged since boot began |
 | `PUT /machines/{id}/settings` `{rerunCommands}` | laptop | Saves the machine's settings and answers 200 with the machine. The body must be an object whose only key is `rerunCommands`, a boolean, or it gets 400 `invalid_settings`. An unknown machine gets 404 `not_found`. The next fresh boot gets the setting as `T3MODAL_RERUN_COMMANDS` (§4.4) |
 | `POST /machines/{id}/terminate` | laptop | Ends the sandbox without a snapshot, for "delete anyway" or a stuck sandbox. Keeps the images. Marks the machine `stopping`, ends the sandbox, then marks it `stopped`. Answers 200 when done, and 200 with nothing changed for a stopped machine. If the sandbox won't end, returns the machine to `running` and answers 502 `terminate_failed` |
 | `DELETE /machines/{id}` | laptop | Marks the machine `stopping`, ends the sandbox, and deletes its images, failed images and state. Modal SDK 1.6.4 can't delete a memory snapshot, so it expires 7 days after its chain began (§4.4). Answers 200 when done. The machine stays `stopping` until its state is deleted, so a wake meanwhile gets 409 `busy`. It deletes the state before the images. If the sandbox won't end, returns the machine to `running`. If the state won't go, marks the machine `stopped`. If the sandbox won't end or the state won't go, answers 502 `delete_failed` and deletes no image. If another operation took the machine after its `stopping` mark expired, answers 409 `busy` and keeps the state. An image that fails to delete is logged and skipped, so an image that is already gone can't block a delete |
-| `POST /machines/{id}/import` `{images}` | laptop | Rebuilds a lost state file from the laptop's copy of the image records |
+| `POST /machines/{id}/import` `{images}` | laptop | Not built yet. It would rebuild a lost state file from the laptop's copy of the image records |
 | `GET /usage?since=<unix>` | laptop | Dollars per machine from `costByDay` for the UTC days from `since`, by default the start of the UTC month, plus an estimate for awake time the stats don't cover yet (§6.5). Answers `{statsUntil, machines, totalUsd, controllerUsd}`. `controllerUsd` is the controller's own cost, which §6.5 describes. Each machine has `id`, `name`, `deleted`, `costByDay`, `reportedUsd` and `estimatedUsd`. Includes machines deleted since `since`, and a machine deleted earlier that cost something on a day from `since`. A `since` before 0 or after the year 9999 gets 400 `invalid_since` |
 | `GET /budget`, `PUT /budget` `{monthlyUsd}` | laptop | Reads or sets the monthly budget. Both answer `{monthlyUsd, spentUsd, blockedAt}`, where `spentUsd` is the UTC month's spending and `blockedAt` is null unless the budget refused a wake this month. A `monthlyUsd` that isn't a number from 0 to 100,000 gets 400 `invalid_budget`. A `PUT` clears `blockedAt` |
 | `PUT /credentials/{kind}` `{values}` | laptop | Creates or replaces the Secret `t3modal-<kind>`, where kind is `github` or `claude`. `values` must hold exactly the kind's keys. For `claude` that is `CLAUDE_CODE_OAUTH_TOKEN`, which must be printable ASCII with no spaces. A token copied from a wrapped terminal line holds spaces, and Anthropic refuses it. For `github` it is `GH_TOKEN`, under the same rule, with the commit name and email in `GIT_USER_NAME` and `GIT_USER_EMAIL` (§12.2). Values travel in the HTTPS body, never on a command line. An unknown kind gets 404 and a bad body gets 400, and neither answer repeats the body |
@@ -666,7 +668,7 @@ Provisioning installs only the daemon that `/opt/t3modal` holds. A machine that 
 ### 8.1 Parts
 
 One Bun process, started at login by a launchd agent, `~/Library/LaunchAgents/dev.t3modal.service.plist`. It holds:
-- The **proxy**, with one localhost port per machine (§10).
+- The **proxy**, with one localhost port per machine (§10). It isn't built yet (#27 to #30). The service already gives each machine a port, but nothing listens on it.
 - The **machine runtime**: power states, wake, sleep, resize, polling (§9).
 - The **local API** on `127.0.0.1`, used by the CLI and the MCP server, and later by the tray.
 - The **MCP server**.
@@ -679,12 +681,12 @@ State that isn't secret lives in `~/.t3modal/state.json`, written atomically.
 
 The local API listens on `127.0.0.1` only, defaulting to port `3775` and writing its bound port to `~/.t3modal/api-port` while running. Every request needs a token from `~/.t3modal/api-token`, mode 0600. Requests with a browser `Origin` header get 403 `forbidden_origin`, so web pages can't call it. A `Host` other than `127.0.0.1:<port>` or `localhost:<port>` gets 403 `forbidden_host`, which stops a page that points its own DNS name at `127.0.0.1`.
 
-The `t3modal` binary is both the service and the CLI. A machine name is one word, because commands take it as an argument. It has 1 to 40 lowercase letters, digits and hyphens, and doesn't start with a hyphen. The controller refuses any other name with 400 `invalid_name`. Commands:
+The `t3modal` binary is both the service and the CLI. `t3modal --help` lists the commands built so far. `setup`, `pair` and `logs` below aren't built yet. A machine name is one word, because commands take it as an argument. It has 1 to 40 lowercase letters, digits and hyphens, and doesn't start with a hyphen. The controller refuses any other name with 400 `invalid_name`. Commands:
 
 | Command | What it does |
 |---|---|
-| `t3modal setup` | Setup and upgrades (§14) |
-| `t3modal create <name> [--size]` | Creates a machine and pairs it with T3 Code |
+| `t3modal setup` | Setup and upgrades (§14). Not built yet, #25 |
+| `t3modal create <name> [--size small\|default\|large] [--t3-version <ver>] [--force]` | Creates a machine. `--t3-version` overrides the T3 version from `state.json`, 0.1.10 by default. `--force` overrides the budget block. Pairing it with T3 Code waits on the proxy, #27 |
 | `t3modal list` | Power state, size, URLs, "restarts in X h" |
 | `t3modal status [name]` | What `list` shows, plus each machine's cost this month from `GET /usage`. That cost is the reported stats plus the estimate. Without a name, it ends with the controller's total for the month. That total counts deleted machines, and `status` names their share and the share of machines this laptop doesn't list. A last line gives the controller's own cost as an estimate outside the budget, or says it is unavailable. If the controller can't report usage, it still shows the machines and says the cost is unavailable |
 | `t3modal wake <name> [--force]` | Wakes a machine. `--force` overrides the budget block. A refused wake names the budget, the spend this month and the `--force` command. A refused create does the same |
@@ -692,11 +694,11 @@ The `t3modal` binary is both the service and the CLI. A machine name is one word
 | `t3modal resize <name> <size>` | §9.5 |
 | `t3modal settings <name> [--rerun-commands on\|off]` | Shows the machine's settings, or changes them, through the local API's `GET` and `PUT /machines/:name/settings`. A change calls the controller's `PUT /machines/{id}/settings` and applies from the machine's next fresh boot (§4.4). A value other than `on` or `off` exits 1 before any call |
 | `t3modal delete <name> [--anyway]` | §9.8 |
-| `t3modal pair <name>` | Prints a new pairing link, valid for 15 minutes, and copies it to the clipboard |
+| `t3modal pair <name>` | Prints a new pairing link, valid for 15 minutes, and copies it to the clipboard. Not built yet, #27 |
 | `t3modal project add <name> <repo> [--env <file>]` | Clones a repo through T3 and writes its `.env` |
 | `t3modal accounts github\|claude` | §11, §12 |
 | `t3modal budget [usd]` | Shows or sets the monthly budget, with the spend this month and its share of the budget. It shows the UTC day of the month's first refused wake, if any. `usd` must be digits with an optional decimal part, such as `5` or `7.50`. The CLI refuses anything else, including `$5`, before it calls the service. The shell turns `$5` into an empty word |
-| `t3modal logs [name]` | Service logs, or a machine's daemon log |
+| `t3modal logs [name]` | Service logs, or a machine's daemon log. Not built yet, and no issue covers it. The service logs to `~/.t3modal/logs/service.log` |
 | `t3modal service [install\|uninstall]` | Runs the foreground laptop service, or installs and removes its launchd agent |
 | `t3modal mcp [headers]` | Prints how to add the MCP server to Claude Code and Codex. `headers` prints the local API token as an `Authorization` header, for those clients to run (§8.3) |
 
@@ -807,7 +809,7 @@ The Keychain holds the controller's admin token, each machine secret and each up
 
 ## 9. Machine lifecycle
 
-Power states: `unknown`, `starting`, `running`, `standby`, `stopping`, `stopped`, `missing`. Their sources are the controller's `GET /machines` and the daemon's status.
+Power states: `unknown`, `starting`, `running`, `standby`, `stopping`, `stopped`, `missing`. Their sources are the controller's `GET /machines/{id}` and the daemon's status.
 
 ### 9.1 Create
 
@@ -816,7 +818,7 @@ Power states: `unknown`, `starting`, `running`, `standby`, `stopping`, `stopped`
 3. `POST {daemonUrl}/provision {t3Version, mintUpstream: true}`, which returns `{environmentId, upstreamToken}` (§7.4).
 4. Apply per-machine sign-ins if the user chose "this machine" mode, such as a GitHub device code or a Claude Code code paste (§11.3, §12.2). Credentials for all machines and the git identity come from the attached Secrets at every boot (§7.2).
 5. `POST /machines/{id}/checkpoint`. Until the first sleep, this snapshot is the only saved copy of the machine's T3 environment id and tokens.
-6. Assign the next free localhost port and save the record. Print the proxy's pairing link and copy it to the clipboard. The link lasts 15 minutes, and `t3modal pair` makes a new one. The user pastes it into T3 Code under Settings, Environments, Add environment (§10.2). In Phase 0, the `t3code://pair?pairingUrl=` deep link did nothing in T3 Code 0.1.11, so v1 doesn't use it.
+6. Assign the next free localhost port and save the record. The service does this in step 1 today. The pairing link below waits on the proxy, #27. Print the proxy's pairing link and copy it to the clipboard. The link lasts 15 minutes, and `t3modal pair` makes a new one. The user pastes it into T3 Code under Settings, Environments, Add environment (§10.2). In Phase 0, the `t3code://pair?pairingUrl=` deep link did nothing in T3 Code 0.1.11, so v1 doesn't use it.
 
 ### 9.2 Wake
 
@@ -924,12 +926,14 @@ If an agent is working, `t3modal delete` refuses unless given `--anyway`. Then i
 
 ### 9.9 Polling
 
-- `GET /machines` every 60 seconds, and every 5 seconds while a machine is changing state. While the controller does not yet expose `GET /machines`, `ControllerCloud.list` falls back to per-id `GET /machines/{id}` for each machine in `state.json`.
+- `GET /machines` every 60 seconds, and every 5 seconds while a machine is changing state. That route isn't built yet (§6.3). Until it is, the controller answers it 405, and `ControllerCloud.list` falls back to `GET /machines/{id}` for each machine in `state.json` after a 404 or 405.
 - The daemon's `/status` every 5 seconds while a machine runs.
 
 ---
 
 ## 10. Proxy, pairing and capture
+
+None of this section is built yet. #27 builds pairing and forwarding, #28 Modal's answers and wakes, #29 the capture refresh, and #30 answering from the capture.
 
 ### 10.1 T3's protocol
 
@@ -1067,6 +1071,8 @@ The timer function sets no `scaledown_window`, so it keeps Modal's default of 60
 ---
 
 ## 14. Setup: `t3modal setup`
+
+`t3modal setup` isn't built yet (#25). The README lists the manual steps that stand in for it.
 
 Building: `bun build --compile` produces one `t3modal` binary with the controller source and sandbox scripts embedded. For a personal install, the user clones the repo, builds and runs `t3modal setup`. Upgrading means pulling, building and running `t3modal setup` again.
 
@@ -1281,7 +1287,7 @@ t3-modal/
 ├─ implementation.md            # this file
 ├─ GLOSSARY.md                  # project vocabulary
 ├─ CLAUDE.md                    # agent instructions
-├─ README.md, LICENSE           # MIT; README credits t3boat
+├─ README.md, LICENSE           # MIT; README credits t3boat. LICENSE is not added yet
 ├─ package.json, bun.lock       # Bun workspaces
 ├─ docs/
 │  ├─ adr/                      # architecture decisions
@@ -1289,7 +1295,8 @@ t3-modal/
 │  └─ architecture.md
 ├─ apps/
 │  ├─ service/                  # laptop service and CLI, compiled to the t3modal binary
-│  │  └─ src/                   # proxy/, capture/, machines/, cloud/, api/, cli/, mcp/, keychain/, notify/, setup/
+│  │  └─ src/                   # accounts/, api/, cli/, cloud/, daemon/, github/, keychain/, launchd/, machines/, mcp/, notices/, projects/, state/
+│  │                             # planned, not built yet: proxy/ and capture/ (#27 to #30), setup/ (#25)
 │  └─ daemon/                   # runs on each machine; bundled to daemon.mjs for Node 22
 ├─ packages/
 │  └─ shared/                   # controller and daemon API types, shared by service and daemon
