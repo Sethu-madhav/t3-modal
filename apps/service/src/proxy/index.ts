@@ -4,6 +4,7 @@
  * request to the machine's T3 through the connect URL with the upstream token.
  */
 import { randomBytes, randomUUID } from "node:crypto";
+import type { Server, ServerWebSocket } from "bun";
 import type {
   AuthAccessTokenResult,
   AuthGrantScope,
@@ -41,12 +42,16 @@ export type MachineProxyOptions = {
   tokens: ProxyTokens;
   log?: (line: string) => void;
   clock?: () => number;
+  /** How long to wait before trying an upstream socket that gave no answer once more. Defaults to 2 s (§9.4). */
+  socketRetryMs?: number;
 };
 
 export type MachineProxy = {
   readonly port: number;
   /** Tickets issued and not yet expired or spent. */
   readonly openTickets: number;
+  /** Closes every socket T3 Code has open on this proxy, and its upstream. */
+  closeSockets(code: number, reason: string): void;
   stop(): void;
 };
 
@@ -84,6 +89,24 @@ export const PROXY_TICKET_TTL_MS = 60_000;
 /** A ticket from the bare path works for either use, as T3's own bare-path tickets do. */
 type TicketUse = "rpc" | "media" | "any";
 
+/** T3's RPC socket. Every other socket path is a media socket, such as voice or the device hub. */
+const RPC_SOCKET_PATH = "/ws";
+
+/** One socket from T3 Code, and what the proxy knows about it. */
+type ClientSocketData = {
+  path: string;
+  query: URLSearchParams;
+  /** The proxy's own socket to the machine's T3, once it opens. */
+  upstream: WebSocket | null;
+  /** Frames T3 Code sent before the upstream opened, in order. */
+  pending: Array<string | Uint8Array>;
+  /** Set once T3 Code's socket closes, so a late upstream closes at once. */
+  closed: boolean;
+};
+
+/** Query parameters the proxy sets itself on the upstream socket, or leaves off. */
+const UPSTREAM_SOCKET_DROPPED_PARAMS = ["wsTicket", "frameParts", "_modal_connect_token"];
+
 const TICKET_PATH = /^\/api\/auth\/websocket-ticket(?:\/(rpc|media))?$/;
 
 /** The OAuth token-exchange form T3 Code sends to pair (T3's `AuthTokenExchangeRequest`). */
@@ -96,6 +119,9 @@ const EXCHANGE_FIELDS = {
 export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
   const log = opts.log ?? (() => {});
   const clock = opts.clock ?? (() => Date.now());
+  const socketRetryMs = opts.socketRetryMs ?? 2_000;
+  /** T3 Code's open sockets on this proxy. */
+  const clients = new Set<ServerWebSocket<ClientSocketData>>();
   /** Tickets issued to T3 Code for opening a socket to this proxy. In memory only. The WebSocket route spends them. */
   const tickets = new Map<string, { use: TicketUse; expiresAt: number }>();
 
@@ -119,6 +145,16 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     const expiresAt = now + PROXY_TICKET_TTL_MS;
     tickets.set(ticket, { use, expiresAt });
     return jsonResponse(200, { ticket, expiresAt: new Date(expiresAt).toISOString() });
+  };
+
+  /** After Modal refused the connect token, asks for new ones. A failure is logged by its kind only. */
+  const renewConnectToken = async (upstream: T3Upstream, what: string): Promise<void> => {
+    log(`Modal refused the connection to ${opts.machine.name} for ${what}`);
+    try {
+      await upstream.refresh();
+    } catch (err) {
+      log(`fetching a new connect token for ${opts.machine.name} failed: ${errorName(err)}`);
+    }
   };
 
   /** Pairs a T3 Code install: spends a pairing code and answers a new proxy token. */
@@ -189,12 +225,7 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
       if (isT3AuthError(text)) {
         return passBack(new Response(text, { status: res.status, headers: res.headers }), new URL(upstream.endpoint.url).origin);
       }
-      log(`Modal refused the connection to ${opts.machine.name} for ${req.method} ${url.pathname}`);
-      try {
-        await upstream.refresh();
-      } catch (err) {
-        log(`fetching a new connect token for ${opts.machine.name} failed: ${errorName(err)}`);
-      }
+      await renewConnectToken(upstream, `${req.method} ${url.pathname}`);
       return jsonResponse(502, {
         error: "upstream_unavailable",
         message: `Modal refused the connection to ${opts.machine.name}. Try again in a moment.`,
@@ -212,8 +243,105 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     return jsonResponse(res.status, { ...descriptor, label: opts.machine.name });
   };
 
-  /** Answers one request, checking in order: Origin, Host, then the open routes, then a proxy token. */
-  const handle = async (req: Request, port: number | undefined): Promise<Response> => {
+  /** Spends a proxy ticket for a socket on this path. A ticket works once, and only for its use. */
+  const spendTicket = (ticket: string | null, path: string): boolean => {
+    const entry = ticket === null ? undefined : tickets.get(ticket);
+    if (entry === undefined) {
+      return false;
+    }
+    tickets.delete(ticket!);
+    const use = path === RPC_SOCKET_PATH ? "rpc" : "media";
+    return clock() <= entry.expiresAt && (entry.use === "any" || entry.use === use);
+  };
+
+  /** A ticket for the machine's own T3, through the connect URL. A T3 older than ticket uses gets the bare path. */
+  const upstreamTicket = async (upstream: T3Upstream, use: "rpc" | "media"): Promise<string> => {
+    const ask = (path: string) =>
+      fetch(buildConnectUrl(upstream.endpoint, path), {
+        method: "POST",
+        headers: { Authorization: `Bearer ${upstream.upstreamToken}` },
+      });
+    let res: Response;
+    try {
+      res = await ask(`/api/auth/websocket-ticket/${use}`);
+      if (res.status === 404) {
+        res = await ask("/api/auth/websocket-ticket");
+      }
+    } catch {
+      throw new NoAnswerError("no answer to the upstream ticket request");
+    }
+    if (res.status === 401 && !isT3AuthError(await res.text())) {
+      // Modal refused the connect token, so the next socket gets a new one. #28 adds the retry.
+      await renewConnectToken(upstream, "a socket ticket");
+      throw new UpstreamSocketError("Modal refused the connect token");
+    }
+    if (!res.ok) {
+      throw new UpstreamSocketError(`T3 refused a ticket with ${res.status}`);
+    }
+    return ((await res.json()) as { ticket: string }).ticket;
+  };
+
+  /** Opens the proxy's own socket to the machine's T3 for one socket from T3 Code. */
+  const openUpstream = async (client: ServerWebSocket<ClientSocketData>): Promise<WebSocket> => {
+    const { path, query } = client.data;
+    const upstream = await opts.machines.t3Upstream(opts.machine.id);
+    const ticket = await upstreamTicket(upstream, path === RPC_SOCKET_PATH ? "rpc" : "media");
+    const params = new URLSearchParams(query);
+    for (const name of UPSTREAM_SOCKET_DROPPED_PARAMS) params.delete(name);
+    // Without frameParts, T3 sends each frame whole, so the proxy can read it.
+    params.set("wsTicket", ticket);
+    const url = new URL(buildConnectUrl(upstream.endpoint, `${path}?${params}`));
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    const socket = new WebSocket(url.toString());
+    socket.binaryType = "arraybuffer";
+    await new Promise<void>((resolve, reject) => {
+      socket.addEventListener("open", () => resolve(), { once: true });
+      socket.addEventListener("close", () => reject(new NoAnswerError("the upstream socket closed before it opened")), {
+        once: true,
+      });
+    });
+    return socket;
+  };
+
+  /** Joins T3 Code's socket to a new upstream socket, or closes it with 1012 so T3 Code reconnects. */
+  const connect = async (client: ServerWebSocket<ClientSocketData>): Promise<void> => {
+    let socket: WebSocket;
+    try {
+      try {
+        socket = await openUpstream(client);
+      } catch (err) {
+        // Phase 0 once saw a connect URL give no answer right after a socket closed, so try once more.
+        if (!(err instanceof NoAnswerError) || client.data.closed) {
+          throw err;
+        }
+        await Bun.sleep(socketRetryMs);
+        socket = await openUpstream(client);
+      }
+    } catch (err) {
+      log(`couldn't open a socket to ${opts.machine.name}: ${errorName(err)}`);
+      client.close(UPSTREAM_GONE, "the machine's T3 isn't reachable");
+      return;
+    }
+    if (client.data.closed) {
+      socket.close(1000);
+      return;
+    }
+    socket.addEventListener("message", (event) => {
+      client.send(typeof event.data === "string" ? withoutDirectEndpoints(event.data) : new Uint8Array(event.data as ArrayBuffer));
+    });
+    socket.addEventListener("close", () => {
+      client.close(UPSTREAM_GONE, "the machine's T3 closed the socket");
+    });
+    client.data.upstream = socket;
+    for (const frame of client.data.pending.splice(0)) socket.send(frame);
+  };
+
+  /** Answers one request, checking in order: Origin, Host, a socket's ticket, the open routes, then a proxy token. */
+  const handle = async (
+    req: Request,
+    server: Server<ClientSocketData>,
+  ): Promise<Response | undefined> => {
+    const port = server.port;
     const origin = req.headers.get("origin");
     if (origin !== null && !ALLOWED_ORIGINS.has(origin)) {
       return jsonResponse(403, { error: "forbidden_origin" });
@@ -228,6 +356,17 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
       return new Response(null, { status: 204, headers: PREFLIGHT_HEADERS });
     }
     const url = new URL(req.url);
+    if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+      // A socket can't send headers, so its ticket stands in for the proxy token.
+      if (!spendTicket(url.searchParams.get("wsTicket"), url.pathname)) {
+        return authInvalid("invalid_credential");
+      }
+      const data: ClientSocketData = { path: url.pathname, query: url.searchParams, upstream: null, pending: [], closed: false };
+      if (server.upgrade(req, { data })) {
+        return undefined;
+      }
+      return jsonResponse(400, { error: "upgrade_failed" });
+    }
     if (req.method === "GET" && url.pathname === DESCRIPTOR_PATH) {
       return describe(await forward(req));
     }
@@ -264,17 +403,40 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     return jsonResponse(500, { error: "internal_error", message: `The t3modal proxy for ${name} failed. See the service log.` });
   };
 
-  const server = Bun.serve({
+  const server = Bun.serve<ClientSocketData>({
     hostname: "127.0.0.1",
     port: opts.machine.port,
-    async fetch(req, self): Promise<Response> {
-      let res: Response;
+    async fetch(req, self): Promise<Response | undefined> {
+      let res: Response | undefined;
       try {
-        res = await handle(req, self.port);
+        res = await handle(req, self);
       } catch (err) {
         res = answerFailure(err);
       }
-      return withCors(res, req.headers.get("origin"));
+      // An upgraded socket has no answer to carry headers.
+      return res === undefined ? undefined : withCors(res, req.headers.get("origin"));
+    },
+    websocket: {
+      // T3 Code pings over RPC every 5 s, so protocol pings add nothing. A silent client goes after 120 s.
+      sendPings: false,
+      idleTimeout: 120,
+      open(client: ServerWebSocket<ClientSocketData>) {
+        clients.add(client);
+        void connect(client);
+      },
+      message(client, message) {
+        const frame = typeof message === "string" ? message : new Uint8Array(message);
+        if (client.data.upstream === null) {
+          client.data.pending.push(frame);
+        } else {
+          client.data.upstream.send(frame);
+        }
+      },
+      close(client) {
+        clients.delete(client);
+        client.data.closed = true;
+        client.data.upstream?.close(1000);
+      },
     },
   });
 
@@ -283,10 +445,69 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     get openTickets(): number {
       return tickets.size;
     },
+    closeSockets(code: number, reason: string): void {
+      for (const client of [...clients]) {
+        client.close(code, reason);
+      }
+    },
     stop(): void {
       server.stop(true);
     },
   };
+}
+
+/**
+ * The frame without any `directEndpoints` key, at any depth. T3 lists addresses there that T3 Code
+ * would use to bypass the proxy, and they change at every wake (§10.2). A frame with no such key
+ * passes byte for byte.
+ */
+export function withoutDirectEndpoints(frame: string): string {
+  if (!frame.includes('"directEndpoints"')) {
+    return frame;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(frame);
+  } catch {
+    return frame;
+  }
+  return removeDirectEndpoints(parsed) ? JSON.stringify(parsed) : frame;
+}
+
+/** Deletes every `directEndpoints` key in place. True when it deleted one. */
+function removeDirectEndpoints(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  let removed = false;
+  if (!Array.isArray(value) && Object.hasOwn(value, "directEndpoints")) {
+    delete (value as Record<string, unknown>).directEndpoints;
+    removed = true;
+  }
+  for (const child of Object.values(value)) {
+    if (removeDirectEndpoints(child)) {
+      removed = true;
+    }
+  }
+  return removed;
+}
+
+/** T3 Code reconnects after this close code, about 250 ms later, and subscribes again (§10.3). */
+const UPSTREAM_GONE = 1012;
+
+class UpstreamSocketError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UpstreamSocketError";
+  }
+}
+
+/** The machine's T3 gave no answer at all, which is worth one more try. */
+class NoAnswerError extends UpstreamSocketError {
+  constructor(message: string) {
+    super(message);
+    this.name = "NoAnswerError";
+  }
 }
 
 /**

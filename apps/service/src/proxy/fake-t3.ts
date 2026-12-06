@@ -21,6 +21,10 @@ export type FakeT3Options = {
   label?: string;
   /** Set-Cookie values T3 itself adds to every answer, beside Modal's. */
   extraCookies?: string[];
+  /** false acts as a T3 older than ticket uses, which answers 404 on /api/auth/websocket-ticket/<use>. */
+  ticketUses?: boolean;
+  /** Ticket answers wait for this, so a test can act while the proxy's socket is still opening. */
+  ticketGate?: Promise<void>;
 };
 
 export type RecordedRequest = {
@@ -144,7 +148,11 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
       }
 
       const ticketMatch = /^\/api\/auth\/websocket-ticket(?:\/(rpc|media))?$/.exec(url.pathname);
+      if (req.method === "POST" && ticketMatch !== null && ticketMatch[1] !== undefined && opts.ticketUses === false) {
+        return json(404, { error: "not_found" });
+      }
       if (req.method === "POST" && ticketMatch !== null) {
+        await opts.ticketGate;
         ticketSeq += 1;
         const ticket = `upstream-ticket-${ticketSeq}`;
         tickets.add(ticket);

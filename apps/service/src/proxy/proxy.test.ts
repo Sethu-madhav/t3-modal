@@ -22,6 +22,10 @@ type Harness = {
   failUpstream(err: Error): void;
   /** How many times the proxy asked for a new connect token. */
   refreshes(): number;
+  /** How many of the next t3Upstream calls give an endpoint where nothing answers. */
+  deadCalls: number;
+  /** How many times the proxy asked for the machine's upstream. */
+  upstreamCalls: number;
 };
 
 const running: Array<() => void> = [];
@@ -52,9 +56,18 @@ afterEach(() => {
 });
 
 function setup(
-  opts: { clock?: () => number; connectToken?: string; upstreamToken?: string; refreshError?: Error } = {},
+  opts: {
+    clock?: () => number;
+    connectToken?: string;
+    upstreamToken?: string;
+    refreshError?: Error;
+    ticketUses?: boolean;
+    ticketGate?: Promise<void>;
+  } = {},
 ): Harness {
   const t3 = startFakeT3({
+    ...(opts.ticketUses === undefined ? {} : { ticketUses: opts.ticketUses }),
+    ...(opts.ticketGate === undefined ? {} : { ticketGate: opts.ticketGate }),
     connectToken: CONNECT_TOKEN,
     upstreamToken: UPSTREAM_TOKEN,
     extraCookies: ["t3_session=abc; Path=/; HttpOnly"],
@@ -70,6 +83,15 @@ function setup(
     machines: {
       async t3Upstream(machineId) {
         expect(machineId).toBe("m_1");
+        harness.upstreamCalls += 1;
+        if (harness.deadCalls > 0) {
+          harness.deadCalls -= 1;
+          return {
+            endpoint: { url: "http://127.0.0.1:1", token: CONNECT_TOKEN },
+            upstreamToken: UPSTREAM_TOKEN,
+            async refresh() {},
+          };
+        }
         if (upstreamError !== null) throw upstreamError;
         if (!awake) throw new MachineAsleepError("box");
         return {
@@ -85,9 +107,10 @@ function setup(
     tokens,
     log: (line) => logs.push(line),
     ...(opts.clock ? { clock: opts.clock } : {}),
+    socketRetryMs: 10,
   });
   running.push(() => proxy.stop(), () => t3.stop());
-  return {
+  const harness: Harness = {
     t3,
     proxy,
     tokens,
@@ -105,7 +128,10 @@ function setup(
       upstreamError = err;
     },
     refreshes: () => refreshes,
+    deadCalls: 0,
+    upstreamCalls: 0,
   };
+  return harness;
 }
 
 describe("machine proxy over HTTP", () => {
@@ -717,5 +743,308 @@ describe("machine proxy over HTTP", () => {
     expect(res.status).toBe(302);
     expect(res.headers.get("location")).toBe(expected);
     expect(res.headers.get("content-location")).toBe(expected);
+  });
+});
+
+/** The query T3 Code v0.1.10 puts on its RPC socket, besides the ticket. */
+const T3_SOCKET_PARAMS = { connectionMethod: "direct", orchestrationProtocol: "2", frameParts: "1" };
+
+type ClientSocket = {
+  ws: WebSocket;
+  /** Resolves true when the socket opens, or false when it closes first. */
+  opened: Promise<boolean>;
+  received: Array<string | ArrayBuffer>;
+  closed: Promise<{ code: number; reason: string }>;
+};
+
+/** A ticket from the proxy, as T3 Code asks for one. */
+async function proxyTicket(h: Harness, token: string, path = "/api/auth/websocket-ticket/rpc"): Promise<string> {
+  const res = await fetch(`${h.base}${path}`, { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+  expect(res.status).toBe(200);
+  return ((await res.json()) as { ticket: string }).ticket;
+}
+
+function openClient(h: Harness, path: string, params: Record<string, string>): ClientSocket {
+  const url = new URL(`ws://127.0.0.1:${h.proxy.port}${path}`);
+  for (const [name, value] of Object.entries(params)) url.searchParams.set(name, value);
+  const ws = new WebSocket(url.toString(), { headers: { Origin: "t3code://app" } } as unknown as string[]);
+  ws.binaryType = "arraybuffer";
+  const received: Array<string | ArrayBuffer> = [];
+  ws.onmessage = (event) => received.push(event.data as string | ArrayBuffer);
+  let wasOpen = false;
+  const opened = new Promise<boolean>((resolve) => {
+    ws.addEventListener("open", () => {
+      wasOpen = true;
+      resolve(true);
+    });
+    ws.addEventListener("close", () => resolve(wasOpen));
+  });
+  const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+    ws.addEventListener("close", (event) => resolve({ code: event.code, reason: event.reason }));
+  });
+  running.push(() => ws.close());
+  return { ws, opened, received, closed };
+}
+
+/** Waits until check passes, for at most 2 s. */
+async function eventually(check: () => void): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    try {
+      check();
+      return;
+    } catch (err) {
+      if (Date.now() > deadline) throw err;
+      await Bun.sleep(5);
+    }
+  }
+}
+
+describe("machine proxy over WebSocket", () => {
+  test("a socket opens with a fresh proxy ticket, and the same ticket never opens a second one", async () => {
+    const h = setup();
+    const ticket = await proxyTicket(h, await h.pair());
+
+    const first = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: ticket });
+    expect(await first.opened).toBe(true);
+
+    const second = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: ticket });
+    expect(await second.opened).toBe(false);
+  });
+
+  test.each([
+    ["no ticket", null],
+    ["a ticket the proxy never issued", "not-a-ticket"],
+  ])("a socket with %s never opens", async (_label, ticket) => {
+    const h = setup();
+    const params: Record<string, string> = ticket === null ? { ...T3_SOCKET_PARAMS } : { ...T3_SOCKET_PARAMS, wsTicket: ticket };
+
+    expect(await openClient(h, "/ws", params).opened).toBe(false);
+    expect(h.t3.requests).toHaveLength(0);
+  });
+
+  test("a ticket one ms past its 60 s never opens a socket, and one at exactly 60 s does", async () => {
+    let now = 1_000_000;
+    const h = setup({ clock: () => now });
+    const token = await h.pair();
+    const late = await proxyTicket(h, token);
+    const onTime = await proxyTicket(h, token);
+
+    now += 60_000;
+    expect(await openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: onTime }).opened).toBe(true);
+    now += 1;
+    expect(await openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: late }).opened).toBe(false);
+  });
+
+  test("an rpc ticket opens only /ws, a media ticket only other paths, and a bare-path ticket either", async () => {
+    const h = setup();
+    const token = await h.pair();
+    const rpc = "/api/auth/websocket-ticket/rpc";
+    const media = "/api/auth/websocket-ticket/media";
+    const bare = "/api/auth/websocket-ticket";
+
+    expect(await openClient(h, "/ws", { wsTicket: await proxyTicket(h, token, media) }).opened).toBe(false);
+    expect(await openClient(h, "/speech", { wsTicket: await proxyTicket(h, token, rpc) }).opened).toBe(false);
+    expect(await openClient(h, "/ws", { wsTicket: await proxyTicket(h, token, rpc) }).opened).toBe(true);
+    expect(await openClient(h, "/speech", { wsTicket: await proxyTicket(h, token, media) }).opened).toBe(true);
+    expect(await openClient(h, "/ws", { wsTicket: await proxyTicket(h, token, bare) }).opened).toBe(true);
+    expect(await openClient(h, "/speech", { wsTicket: await proxyTicket(h, token, bare) }).opened).toBe(true);
+  });
+
+  test("the upstream socket gets its own ticket through the connect URL, T3 Code's parameters and no frameParts", async () => {
+    const h = setup();
+    const ticket = await proxyTicket(h, await h.pair());
+    const upstream = h.t3.nextSocket();
+
+    const client = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: ticket, clientLabel: "T3 Code" });
+    expect(await client.opened).toBe(true);
+    const socket = await upstream;
+
+    expect(socket.path).toBe("/ws");
+    expect(socket.query.get("wsTicket")).toBe("upstream-ticket-1");
+    expect(socket.query.getAll("_modal_connect_token")).toEqual([CONNECT_TOKEN]);
+    expect(socket.query.get("connectionMethod")).toBe("direct");
+    expect(socket.query.get("orchestrationProtocol")).toBe("2");
+    expect(socket.query.get("clientLabel")).toBe("T3 Code");
+    expect(socket.query.has("frameParts")).toBe(false);
+    expect(socket.query.toString()).not.toContain(ticket);
+    expect(h.t3.ticketUses).toEqual(["rpc"]);
+    const ticketRequest = h.t3.requests.find((r) => r.path === "/api/auth/websocket-ticket/rpc")!;
+    expect(ticketRequest.headers.get("authorization")).toBe(`Bearer ${UPSTREAM_TOKEN}`);
+    expect(ticketRequest.query.get("_modal_connect_token")).toBe(CONNECT_TOKEN);
+  });
+
+  test("a media socket gets a media ticket upstream, at its own path", async () => {
+    const h = setup();
+    const ticket = await proxyTicket(h, await h.pair(), "/api/auth/websocket-ticket/media");
+    const upstream = h.t3.nextSocket();
+
+    expect(await openClient(h, "/speech", { wsTicket: ticket }).opened).toBe(true);
+
+    expect((await upstream).path).toBe("/speech");
+    expect(h.t3.ticketUses).toEqual(["media"]);
+  });
+
+  test("a T3 without ticket uses gets asked at the bare path", async () => {
+    const h = setup({ ticketUses: false });
+    const ticket = await proxyTicket(h, await h.pair());
+    const upstream = h.t3.nextSocket();
+
+    expect(await openClient(h, "/ws", { wsTicket: ticket }).opened).toBe(true);
+
+    expect((await upstream).query.get("wsTicket")).toBe("upstream-ticket-1");
+    expect(h.t3.ticketUses).toEqual(["bare"]);
+  });
+
+  /** A paired client socket on /ws and the fake T3's end of the upstream. */
+  async function connected(h: Harness) {
+    const ticket = await proxyTicket(h, await h.pair());
+    const upstream = h.t3.nextSocket();
+    const client = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: ticket });
+    expect(await client.opened).toBe(true);
+    return { client, socket: await upstream };
+  }
+
+  test("frames from T3 Code reach T3 unchanged and in order, including ones sent before the upstream opens", async () => {
+    const h = setup();
+    const ticket = await proxyTicket(h, await h.pair());
+    const upstream = h.t3.nextSocket();
+    const client = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: ticket });
+    await client.opened;
+    const early = ['{"_tag":"Ping"}', '{ "_tag" : "Request", "id":"1", "directEndpoints": [] }'];
+    for (const frame of early) client.ws.send(frame);
+
+    const socket = await upstream;
+    client.ws.send(new Uint8Array([1, 2, 3]));
+    client.ws.send('{"_tag":"Request","id":"2"}');
+
+    await eventually(() => expect(socket.received).toHaveLength(4));
+    expect(socket.received).toEqual([...early, new Uint8Array([1, 2, 3]), '{"_tag":"Request","id":"2"}']);
+  });
+
+  test("directEndpoints is removed from frames from T3 at any depth, and other frames pass byte for byte", async () => {
+    const h = setup();
+    const { client, socket } = await connected(h);
+    const snapshot = {
+      _tag: "Chunk",
+      requestId: "3",
+      values: [{ version: 1, type: "snapshot", config: { cwd: "/home/t3", directEndpoints: [{ url: "http://10.0.0.5:3773" }] } }],
+    };
+    const untouched = [
+      '{ "_tag" : "Pong" }',
+      '{"name": "directEndpoints"}',
+      'not json "directEndpoints": [1]',
+      '{"note":"see \\"directEndpoints\\""}',
+    ];
+
+    socket.send(JSON.stringify({ directEndpoints: ["top"], keep: 1 }));
+    socket.send(JSON.stringify(snapshot));
+    for (const frame of untouched) socket.send(frame);
+    socket.send(new Uint8Array([9, 8, 7]));
+
+    await eventually(() => expect(client.received).toHaveLength(7));
+    expect(client.received[0]).toBe('{"keep":1}');
+    expect(JSON.parse(client.received[1] as string)).toEqual({
+      ...snapshot,
+      values: [{ version: 1, type: "snapshot", config: { cwd: "/home/t3" } }],
+    });
+    expect(client.received.slice(2, 6)).toEqual(untouched);
+    expect(new Uint8Array(client.received[6] as ArrayBuffer)).toEqual(new Uint8Array([9, 8, 7]));
+    for (const frame of client.received.slice(0, 2)) expect(frame).not.toContain("10.0.0.5");
+  });
+
+  test("when the upstream drops, T3 Code's socket closes with 1012", async () => {
+    const h = setup();
+    const { client, socket } = await connected(h);
+
+    socket.close(1001, "going away");
+
+    expect((await client.closed).code).toBe(1012);
+  });
+
+  test("when T3 Code closes, the upstream closes", async () => {
+    const h = setup();
+    const { client, socket } = await connected(h);
+
+    client.ws.close(1000);
+
+    expect((await socket.closed).code).toBe(1000);
+  });
+
+  test("when T3 Code closes before the upstream opens, the upstream closes as soon as it opens", async () => {
+    let release!: () => void;
+    const h = setup({ ticketGate: new Promise<void>((resolve) => (release = resolve)) });
+    const ticket = await proxyTicket(h, await h.pair());
+    const client = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: ticket });
+    expect(await client.opened).toBe(true);
+
+    client.ws.close();
+    await client.closed;
+    const upstream = h.t3.nextSocket();
+    release();
+
+    expect((await (await upstream).closed).code).toBe(1000);
+  });
+
+  test("an upstream that gives no answer is tried once more, and frames sent meanwhile still arrive", async () => {
+    const h = setup();
+    const ticket = await proxyTicket(h, await h.pair());
+    h.deadCalls = 1;
+    const upstream = h.t3.nextSocket();
+
+    const client = openClient(h, "/ws", { wsTicket: ticket });
+    await client.opened;
+    client.ws.send('{"_tag":"Ping"}');
+    const socket = await upstream;
+
+    await eventually(() => expect(socket.received).toEqual(['{"_tag":"Ping"}']));
+    expect(h.upstreamCalls).toBe(3);
+  });
+
+  test("an upstream that gives no answer twice closes T3 Code's socket with 1012 and logs no token", async () => {
+    const h = setup();
+    const ticket = await proxyTicket(h, await h.pair());
+    h.deadCalls = 2;
+
+    const client = openClient(h, "/ws", { wsTicket: ticket });
+
+    expect((await client.closed).code).toBe(1012);
+    expect(h.upstreamCalls).toBe(3);
+    expect(h.t3.sockets).toHaveLength(0);
+    expect(h.logs.some((line) => line.includes("box"))).toBe(true);
+    expect(h.logs.join("\n")).not.toContain(CONNECT_TOKEN);
+  });
+
+  test("an upstream that refuses is not tried again", async () => {
+    const h = setup();
+    const ticket = await proxyTicket(h, await h.pair());
+    h.failUpstream(new MachineAsleepError("box"));
+
+    const client = openClient(h, "/ws", { wsTicket: ticket });
+
+    expect((await client.closed).code).toBe(1012);
+    expect(h.upstreamCalls).toBe(2);
+  });
+
+  test("a ticket request Modal refuses fetches new connect tokens, then closes T3 Code's socket with 1012", async () => {
+    const h = setup({ connectToken: "stale-connect-token" });
+    const ticket = await proxyTicket(h, await h.pair());
+
+    const client = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: ticket });
+
+    expect((await client.closed).code).toBe(1012);
+    expect(h.refreshes()).toBe(1);
+    expect(h.t3.sockets).toHaveLength(0);
+    expect(h.logs.join("\n")).not.toContain("stale-connect-token");
+  });
+
+  test("a ticket request T3 itself refuses closes with 1012 and fetches no connect tokens", async () => {
+    const h = setup({ upstreamToken: "wrong-upstream-token" });
+    const ticket = await proxyTicket(h, await h.pair());
+
+    const client = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: ticket });
+
+    expect((await client.closed).code).toBe(1012);
+    expect(h.refreshes()).toBe(0);
   });
 });
