@@ -13,13 +13,25 @@ const SHA256_HEX = /^[0-9a-f]{64}$/i;
 export type ProxyTokensOptions = {
   secrets: SecretStore;
   clock?: () => number;
+  log?: (line: string) => void;
 };
+
+/** What a revoke did. `corrupt` says the entry couldn't be read and was cleared, so its count is unknown. */
+export type RevokeResult = { removed: number; corrupt: boolean };
+
+export class CorruptEntryError extends Error {
+  constructor(key: string) {
+    super(`Keychain entry ${key} is corrupt. Run "t3modal pair <name> --revoke" to clear it.`);
+    this.name = "CorruptEntryError";
+  }
+}
 
 export type PairingCode = { code: string; expiresAt: number };
 
 export class ProxyTokens {
   private readonly secrets: SecretStore;
   private readonly clock: () => number;
+  private readonly log: (line: string) => void;
   private readonly codes = new Map<string, { machineId: string; expiresAt: number }>();
   /** The last write to each machine's entry, so two writes never read the same list. */
   private readonly writes = new Map<string, Promise<unknown>>();
@@ -27,12 +39,20 @@ export class ProxyTokens {
   constructor(opts: ProxyTokensOptions) {
     this.secrets = opts.secrets;
     this.clock = opts.clock ?? (() => Date.now());
+    this.log = opts.log ?? (() => {});
   }
 
   /** A new pairing code for the machine, valid once for 15 minutes. */
   newPairingCode(machineId: string): PairingCode {
+    // Expired codes that were never used would otherwise stay in memory until a restart.
+    const now = this.clock();
+    for (const [stale, entry] of this.codes) {
+      if (now > entry.expiresAt) {
+        this.codes.delete(stale);
+      }
+    }
     const code = randomSecret();
-    const expiresAt = this.clock() + PAIRING_CODE_TTL_MS;
+    const expiresAt = now + PAIRING_CODE_TTL_MS;
     this.codes.set(code, { machineId, expiresAt });
     return { code, expiresAt };
   }
@@ -69,17 +89,31 @@ export class ProxyTokens {
     return found;
   }
 
-  /** Removes every proxy token of the machine and its unused pairing codes. Returns how many tokens it removed. */
-  async revoke(machineId: string): Promise<number> {
+  /**
+   * Removes every proxy token of the machine and its unused pairing codes. A corrupt entry is
+   * cleared too, since revoking is how the user resets it.
+   */
+  async revoke(machineId: string): Promise<RevokeResult> {
     for (const [code, entry] of this.codes) {
       if (entry.machineId === machineId) {
         this.codes.delete(code);
       }
     }
     return this.serialize(machineId, async () => {
-      const hashes = await this.load(machineId);
-      await this.secrets.delete(secretKeys.proxyTokens(machineId));
-      return hashes.length;
+      const key = secretKeys.proxyTokens(machineId);
+      let result: RevokeResult;
+      try {
+        result = { removed: (await this.load(machineId)).length, corrupt: false };
+      } catch (err) {
+        if (!(err instanceof CorruptEntryError)) {
+          throw err;
+        }
+        // A fixed line. The entry's contents never reach the log.
+        this.log(`cleared the corrupt Keychain entry ${key}`);
+        result = { removed: 0, corrupt: true };
+      }
+      await this.secrets.delete(key);
+      return result;
     });
   }
 
@@ -104,7 +138,7 @@ export class ProxyTokens {
     }
     // A corrupt entry is never rewritten, so a later fix can still recover the hashes it held.
     if (!Array.isArray(parsed) || !parsed.every((hash) => typeof hash === "string" && SHA256_HEX.test(hash))) {
-      throw new Error(`Keychain entry ${key} is corrupt. Run "t3modal pair <name> --revoke" to clear it.`);
+      throw new CorruptEntryError(key);
     }
     return parsed as string[];
   }

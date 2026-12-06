@@ -938,9 +938,9 @@ None of this section is built yet. #27 builds pairing and forwarding, #28 Modal'
 ### 10.1 T3's protocol
 
 t3boat's `docs/t3-protocol.md` describes how T3 Code talks to a T3 server. We use it as a reference. For types, we use T3's own `contracts` package, so a T3 update that changes a call shows up as a type error. The package, `@t3tools/contracts`, is private and not on npm. So `packages/t3-contracts` holds a copy of its sources from T3's tag `v0.1.10`, without T3's tests. Its `VERSION` file names the tag and commit.
-- `packages/t3-contracts/scripts/sync.sh <tag>` copies the sources again for a new T3 version. It clones the tag shallowly and runs nothing from it.
+- `packages/t3-contracts/scripts/sync.sh <tag> [commit]` copies the sources again for a new T3 version. It clones the tag shallowly, runs nothing from it, checks the commit when given one, and swaps the copy in only after its file count matches.
 - `bun run typecheck` checks the copy with T3's own compiler options, `exactOptionalPropertyTypes` among them.
-- The service imports its types only. `effect` 4.1.3, the version in T3's catalog at that tag, is a dev dependency, so nothing from it reaches the `t3modal` binary.
+- The service imports its types only. `effect` 4.1.3, the version in T3's catalog at that tag, is a dev dependency, so nothing from it reaches the `t3modal` binary. `bun run check:contracts` fails on any value import of the package outside test files.
 - The proxy's tests run against a fake T3 server, `apps/service/src/proxy/fake-t3.ts`, whose answers have these types.
 
 ### 10.2 Pairing and auth

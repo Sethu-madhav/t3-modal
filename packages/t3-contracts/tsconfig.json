@@ -1,11 +1,14 @@
 {
   // T3's own compiler options from its tsconfig.base.json at the copied tag, so its sources check as T3 checks them.
+  // T3's base also extends tsconfig.effect.json, which only adds the Effect language-service plugin and its lint
+  // rules. tsc doesn't run language-service plugins, so that file is left out.
   "compilerOptions": {
     "target": "ESNext",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "noEmit": true,
     "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true,
     "strict": true,
@@ -15,6 +18,8 @@
     "useDefineForClassFields": true,
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,
+    "allowSyntheticDefaultImports": true,
+    "esModuleInterop": true,
     "resolveJsonModule": true
   },
   "include": ["src"]

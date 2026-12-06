@@ -7,9 +7,9 @@
     "packages/*"
   ],
   "scripts": {
-    "test": "bun run typecheck && bun run test:bun && bun run test:daemon && bun run test:controller && bun run check:lock && bun run check:daemon",
-    "typecheck": "tsc -p packages/shared && tsc -p packages/shared/test && tsc -p packages/t3-contracts && tsc -p apps/daemon && tsc -p apps/service",
-    "test:bun": "bun test apps/service packages/shared",
+    "test": "bun run typecheck && bun run test:bun && bun run test:daemon && bun run test:controller && bun run check:lock && bun run check:daemon && bun run check:contracts",
+    "typecheck": "tsc -p packages/shared && tsc -p packages/shared/test && tsc -p packages/t3-contracts && tsc -p packages/t3-contracts/scripts && tsc -p apps/daemon && tsc -p apps/service",
+    "test:bun": "bun test apps/service packages/shared packages/t3-contracts/scripts",
     "test:daemon": "apps/daemon/scripts/test.sh",
     "build:daemon": "bun build apps/daemon/src/main.ts --target=node --format=esm --outfile modal/sandbox/daemon.mjs",
     "build:service": "bun build apps/service/src/main.ts --compile --outfile dist/t3modal",
@@ -17,7 +17,8 @@
     "test:controller": "uv run --directory modal/controller --locked pytest",
     "lock:controller": "cd modal/controller && uv lock && uv export --locked --no-dev --no-emit-project --no-header --format requirements-txt --output-file requirements.lock",
     "check:lock": "cd modal/controller && out=$(uv export --locked --no-dev --no-emit-project --no-header --format requirements-txt && printf x) && [ \"$out\" = \"$(cat requirements.lock && printf x)\" ] || { echo 'requirements.lock does not match uv.lock, or uv export failed. Run: bun run lock:controller' >&2; exit 1; }",
-    "test:it": "T3MODAL_IT=1 uv run --directory modal/controller --locked pytest tests/it -s"
+    "test:it": "T3MODAL_IT=1 uv run --directory modal/controller --locked pytest tests/it -s",
+    "check:contracts": "bun packages/t3-contracts/scripts/check-imports.ts"
   },
   "devDependencies": {
     "@types/bun": "1.4.4",
