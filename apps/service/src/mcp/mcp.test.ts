@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeFakeDeps } from "../api/fake-deps.ts";
 import { startLocalApi, type LocalApiServer } from "../api/index.ts";
+import { McpServer } from "./index.ts";
 
 const TOKEN = "mcp-test-api-token-0123456789";
 
@@ -88,6 +90,13 @@ describe("MCP server", () => {
       expect(typeof tool.description).toBe("string");
     }
     expect(byName.list_machines.inputSchema.properties).toEqual({});
+    expect(byName.sleep_machine.inputSchema.properties.machine).toEqual({
+      type: "string",
+      description: "Machine name or id, from list_machines",
+      pattern: "^(?:m_[0-9a-z]{1,32}|[0-9a-z][0-9a-z-]{0,39})$",
+    });
+    expect(byName.create_machine.inputSchema.properties.name.pattern).toBe("^[0-9a-z][0-9a-z-]{0,39}$");
+    expect(JSON.stringify(tools)).not.toContain("patternProblem");
     expect(byName.list_machines.annotations.readOnlyHint).toBe(true);
     expect(byName.create_machine.inputSchema.required).toEqual(["name"]);
     expect(byName.create_machine.inputSchema.properties.size.enum).toEqual(["small", "default", "large"]);
@@ -157,7 +166,7 @@ describe("MCP server", () => {
     expect(malformed.status).toBe(400);
     expect(malformed.body).toEqual({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
 
-    for (const bad of [[{ jsonrpc: "2.0", id: 1, method: "ping" }], "null", { id: 1, method: "ping" }, { jsonrpc: "2.0", id: 1, method: 5 }]) {
+    for (const bad of ["null", "5", { id: 1, method: "ping" }, { jsonrpc: "2.0", id: 1, method: 5 }]) {
       const res = await post(bad);
       expect(res.status).toBe(400);
       expect(res.body!.error.code).toBe(-32600);
@@ -277,9 +286,9 @@ describe("MCP server", () => {
     expect(firstLine(slept.text)).toBe(`Put dev to sleep. It is asleep at size small. T3 Code reaches it at http://127.0.0.1:${port}.`);
     expect(deps.runtime.get("dev").power).toBe("stopped");
 
-    const missing = await call("sleep_machine", { machine: "no/pe" });
+    const missing = await call("sleep_machine", { machine: "nope" });
     expect(missing.isError).toBe(true);
-    expect(missing.text).toContain("no/pe");
+    expect(missing.text).toContain("nope");
   });
 
   test("resize_machine reports a skipped wake", async () => {
@@ -352,5 +361,164 @@ describe("MCP server", () => {
       expect({ name, result: answer.result }).toEqual({ name, result: { content: [{ type: "text", text }], isError: true } });
     }
     expect(deps.runtime.list()).toEqual([]);
+  });
+
+  test("an empty, dot or other malformed machine name is refused without reaching the local API", async () => {
+    await deps.runtime.create({ name: "dev", size: "small" });
+    for (const machine of ["", ".", "..", "a/b", "Dev", "-dev", "x".repeat(41), "dev?x=1"]) {
+      const answer = await call("delete_machine", { machine });
+      expect({ machine, answer }).toEqual({
+        machine,
+        answer: { isError: true, text: "machine must be a machine name or id from list_machines" },
+      });
+    }
+    for (const name of ["", ".", "..", "Dev", "a b"]) {
+      const answer = await call("create_machine", { name });
+      expect({ name, answer }).toEqual({
+        name,
+        answer: { isError: true, text: "name must be 1 to 40 lowercase letters, digits and hyphens, not starting with a hyphen" },
+      });
+    }
+    expect(deps.runtime.list().map((m) => m.name)).toEqual(["dev"]);
+
+    const id = deps.runtime.get("dev").id;
+    expect((await call("sleep_machine", { machine: id })).text).toStartWith("Put dev to sleep.");
+    expect((await call("wake_machine", { machine: "x".repeat(40) })).isError).toBe(true);
+  });
+
+  test("an id that is a boolean, an object, a fraction or null gets -32600 before dispatch", async () => {
+    for (const id of [true, { n: 1 }, null, 1.5, [1]]) {
+      const res = await post({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "create_machine", arguments: { name: "dev" } } });
+      expect({ id, status: res.status, body: res.body }).toEqual({
+        id,
+        status: 400,
+        body: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } },
+      });
+    }
+    expect(deps.runtime.list()).toEqual([]);
+    expect((await post({ jsonrpc: "2.0", id: "abc", method: "ping" })).body).toEqual({ jsonrpc: "2.0", id: "abc", result: {} });
+    expect((await post({ jsonrpc: "2.0", id: 0, method: "ping" })).body).toEqual({ jsonrpc: "2.0", id: 0, result: {} });
+  });
+
+  test("a request with no Host is refused with 403", async () => {
+    const port = server!.port;
+    const raw = await new Promise<string>((resolve, reject) => {
+      const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
+      const sock = createConnection({ host: "127.0.0.1", port }, () => {
+        sock.write(
+          `POST /mcp HTTP/1.0\r\nAuthorization: Bearer ${TOKEN}\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}`,
+        );
+      });
+      let data = "";
+      sock.setTimeout(2_000, () => {
+        sock.destroy();
+        reject(new Error("no answer"));
+      });
+      sock.on("data", (chunk) => {
+        data += chunk.toString("utf8");
+      });
+      sock.on("end", () => resolve(data));
+      sock.on("close", () => resolve(data));
+      sock.on("error", reject);
+    });
+    expect(raw).toStartWith("HTTP/1.1 403");
+    expect(raw).toContain('{"error":"forbidden_host"}');
+  });
+
+  test("an uppercase Host, and Origin null on /mcp, are refused with 403", async () => {
+    const port = server!.port;
+    for (const host of [`LOCALHOST:${port}`, `LocalHost:${port}`]) {
+      const res = await post({ jsonrpc: "2.0", id: 1, method: "ping" }, { Host: host });
+      expect({ host, status: res.status, body: res.body }).toEqual({ host, status: 403, body: { error: "forbidden_host" } });
+    }
+    const nullOrigin = await post({ jsonrpc: "2.0", id: 1, method: "ping" }, { Origin: "null" });
+    expect(nullOrigin.status).toBe(403);
+    expect(nullOrigin.body).toEqual({ error: "forbidden_origin" });
+  });
+
+  test("a 5xx refusal reaches the agent as a tool error without the API token", async () => {
+    await deps.runtime.create({ name: "dev", size: "small" });
+    await deps.runtime.sleep("dev");
+    deps.setWakeError(new Error(`controller exploded while holding ${TOKEN}`));
+    const answer = await call("wake_machine", { machine: "dev" });
+    expect(answer.isError).toBe(true);
+    expect(answer.text).toContain("controller exploded");
+    expect(answer.text).not.toContain(TOKEN);
+    expect(answer.text).not.toContain("undefined");
+  });
+
+  test("list_machines asks the controller for fresh state", async () => {
+    const before = deps.listCalls();
+    await call("list_machines");
+    expect(deps.listCalls()).toBe(before + 1);
+  });
+
+  test("initialize with an MCP-Protocol-Version header answers as usual", async () => {
+    const res = await post(
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {} } },
+      { "MCP-Protocol-Version": "2025-06-18" },
+    );
+    expect(res.status).toBe(200);
+    expect(res.body!.result.protocolVersion).toBe("2025-11-25");
+  });
+
+  test("a batch is answered as an array without its notifications when the version is 2025-03-26 or not given", async () => {
+    const batch = [
+      { jsonrpc: "2.0", id: 1, method: "ping" },
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { jsonrpc: "2.0", id: "b", method: "nope" },
+      { jsonrpc: "2.0", id: 3, result: {} },
+      "junk",
+      { jsonrpc: "2.0", id: true, method: "ping" },
+    ];
+    const expected = [
+      { jsonrpc: "2.0", id: 1, result: {} },
+      { jsonrpc: "2.0", id: "b", error: { code: -32601, message: "unknown method" } },
+      { jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } },
+      { jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } },
+    ];
+    for (const headers of [{}, { "MCP-Protocol-Version": "2025-03-26" }] as Array<Record<string, string>>) {
+      const res = await post(batch, headers);
+      expect({ headers, status: res.status, body: res.body }).toEqual({ headers, status: 200, body: expected });
+    }
+
+    const notes = await post([{ jsonrpc: "2.0", method: "notifications/initialized" }]);
+    expect(notes.status).toBe(202);
+    expect(notes.body).toBeNull();
+
+    const empty = await post([]);
+    expect(empty.status).toBe(400);
+    expect(empty.body).toEqual({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } });
+
+    for (const version of ["2025-06-18", "2025-11-25"]) {
+      const refused = await post([{ jsonrpc: "2.0", id: 1, method: "ping" }], { "MCP-Protocol-Version": version });
+      expect({ version, status: refused.status, body: refused.body }).toEqual({
+        version,
+        status: 400,
+        body: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "batches need protocol version 2025-03-26" } },
+      });
+    }
+  });
+});
+
+
+describe("McpServer on its own", () => {
+  test("an unexpected failure answers -32603 internal error and logs only the error's type", async () => {
+    const logs: string[] = [];
+    const mcp = new McpServer({
+      callApi: async () => {
+        throw new TypeError(`boom while holding ${TOKEN}`);
+      },
+      log: (line) => logs.push(line),
+    });
+    const res = await mcp.handle(
+      new Request("http://127.0.0.1/mcp", {
+        method: "POST",
+        body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "list_machines" } }),
+      }),
+    );
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "internal error" } });
+    expect(logs).toEqual(["mcp: internal error (TypeError)"]);
   });
 });

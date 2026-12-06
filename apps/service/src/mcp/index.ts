@@ -26,21 +26,36 @@ export type LocalApiCall = (
 
 export type McpServerOptions = {
   callApi: LocalApiCall;
+  log?: (line: string) => void;
 };
 
 type JsonRpcId = string | number | null;
 type JsonRpcError = { code: number; message: string };
 type RpcAnswer = { result: Record<string, unknown> } | { error: JsonRpcError };
 
+const INVALID_REQUEST: JsonRpcError = { code: -32600, message: "invalid request" };
+
 export class McpServer {
   private readonly opts: McpServerOptions;
+  private readonly log: (line: string) => void;
 
   constructor(opts: McpServerOptions) {
     this.opts = opts;
+    this.log = opts.log ?? (() => {});
   }
 
   /** Answers one HTTP request to /mcp. The Origin, Host and token checks have already passed. */
   async handle(req: Request): Promise<Response> {
+    try {
+      return await this.answerRequest(req);
+    } catch (err) {
+      // The type only, since a message could repeat what the request carried.
+      this.log(`mcp: internal error (${err instanceof Error ? err.name : typeof err})`);
+      return rpcError(null, { code: -32603, message: "internal error" }, 500);
+    }
+  }
+
+  private async answerRequest(req: Request): Promise<Response> {
     if (req.method !== "POST") {
       // This server opens no SSE stream and keeps no session to end.
       return new Response(null, { status: 405, headers: { Allow: "POST" } });
@@ -64,25 +79,57 @@ export class McpServer {
     } catch {
       return rpcError(null, { code: -32700, message: "parse error" }, 400);
     }
-    if (!isObject(message) || message.jsonrpc !== "2.0") {
-      return rpcError(null, { code: -32600, message: "invalid request" }, 400);
+
+    if (Array.isArray(message)) {
+      // 2025-03-26 allows batches, and a request with no version header is taken to be 2025-03-26.
+      if (version !== null && version !== "2025-03-26") {
+        return rpcError(null, { code: -32600, message: "batches need protocol version 2025-03-26" }, 400);
+      }
+      if (message.length === 0) {
+        return rpcError(null, INVALID_REQUEST, 400);
+      }
+      const answers: Record<string, unknown>[] = [];
+      for (const item of message) {
+        const answer = await this.answerMessage(item);
+        if (answer !== null) {
+          answers.push(answer);
+        }
+      }
+      return answers.length === 0 ? new Response(null, { status: 202 }) : json(200, answers);
     }
-    if (!("id" in message)) {
-      // A notification, or a client's reply to a request this server never sends.
+
+    const answer = await this.answerMessage(message);
+    if (answer === null) {
       return new Response(null, { status: 202 });
     }
-    const id = isId(message.id) ? message.id : null;
+    const invalid = (answer.error as JsonRpcError | undefined)?.code === INVALID_REQUEST.code;
+    return json(invalid ? 400 : 200, answer);
+  }
+
+  /** The JSON-RPC answer to one message, or null for a notification or a client's reply. */
+  private async answerMessage(message: unknown): Promise<Record<string, unknown> | null> {
+    if (!isObject(message) || message.jsonrpc !== "2.0") {
+      return { jsonrpc: "2.0", id: null, error: INVALID_REQUEST };
+    }
+    if (!("id" in message)) {
+      return null;
+    }
+    if (typeof message.method !== "string" && ("result" in message || "error" in message)) {
+      // A reply to a request this server never sends.
+      return null;
+    }
+    if (!isId(message.id)) {
+      return { jsonrpc: "2.0", id: null, error: INVALID_REQUEST };
+    }
+    const id = message.id;
     if (typeof message.method !== "string") {
-      if ("result" in message || "error" in message) {
-        return new Response(null, { status: 202 });
-      }
-      return rpcError(id, { code: -32600, message: "invalid request" }, 400);
+      return { jsonrpc: "2.0", id, error: INVALID_REQUEST };
     }
     const answer = await this.dispatch(message.method, message.params);
     if ("error" in answer) {
-      return rpcError(id, answer.error);
+      return { jsonrpc: "2.0", id, error: answer.error };
     }
-    return json(200, { jsonrpc: "2.0", id, result: answer.result });
+    return { jsonrpc: "2.0", id, result: answer.result };
   }
 
   private async dispatch(method: string, params: unknown): Promise<RpcAnswer> {
@@ -150,6 +197,9 @@ function argumentProblem(tool: ToolSpec, args: Record<string, unknown>): string 
     if (spec.enum !== undefined && !spec.enum.includes(value as string)) {
       return `${key} must be one of ${spec.enum.slice(0, -1).join(", ")} or ${spec.enum.at(-1)}`;
     }
+    if (spec.pattern !== undefined && !new RegExp(spec.pattern).test(value as string)) {
+      return spec.patternProblem!;
+    }
   }
   return null;
 }
@@ -158,7 +208,8 @@ type ApiRequest = { method: string; path: string; body?: unknown };
 
 /** The local API call a tool makes. Arguments have passed the tool's schema. */
 function apiRequest(tool: string, args: Record<string, unknown>): ApiRequest {
-  const machine = `/machines/${encodeURIComponent(String(args.machine))}`;
+  // The machine passed its pattern, so it needs no encoding.
+  const machine = `/machines/${args.machine}`;
   switch (tool) {
     case "create_machine":
       return { method: "POST", path: "/machines", body: { name: args.name, size: args.size, force: args.force } };
@@ -237,8 +288,7 @@ function errorText(tool: string, args: Record<string, unknown>, body: Record<str
       "Call delete_machine with discard true to delete it anyway and lose that work."
     );
   }
-  // Every refusal a tool can reach carries a message.
-  return String(body.message);
+  return typeof body.message === "string" ? body.message : `${tool} failed: ${body.error}`;
 }
 
 function toolResult(text: string, isError: boolean): Record<string, unknown> {
@@ -250,8 +300,9 @@ function isPlainName(name: string): boolean {
   return /^[a-z_]{1,40}$/.test(name);
 }
 
+/** A request id this server answers: a string or an integer. */
 function isId(value: unknown): value is string | number {
-  return typeof value === "string" || typeof value === "number";
+  return typeof value === "string" || Number.isInteger(value);
 }
 
 function initialize(params: unknown): Record<string, unknown> {

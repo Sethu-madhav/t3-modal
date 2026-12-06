@@ -46,6 +46,9 @@ export function makeFakeDeps(dir: string) {
   let seq = 0;
   let forceBudgetBlock = false;
   let workingThreads = 0;
+  /** When set, the controller's wake throws it. */
+  let wakeError: Error | null = null;
+  let listCalls = 0;
   /** When set, a sleep that should wake onto a new size reports this reason instead. */
   let wakeSkipped: string | null = null;
 
@@ -84,6 +87,9 @@ export function makeFakeDeps(dir: string) {
       return { id, opId, machineSecret: `mach-secret-${id}` };
     },
     async wake(machineId: string, opts = {}): Promise<WakeMachineResponse> {
+      if (wakeError !== null) {
+        throw wakeError;
+      }
       if (forceBudgetBlock && !opts.force) {
         throw new BudgetExceededError(21, 20, "over budget");
       }
@@ -138,6 +144,7 @@ export function makeFakeDeps(dir: string) {
       return m;
     },
     async list(knownIds: readonly string[] = []): Promise<ListMachinesResult> {
+      listCalls += 1;
       const list = [...machines.values()];
       const ids = new Set(list.map((m) => m.id));
       return { machines: list, missingIds: [...new Set(knownIds)].filter((id) => !ids.has(id)) };
@@ -243,6 +250,12 @@ export function makeFakeDeps(dir: string) {
     },
     setWorkingThreads(n: number) {
       workingThreads = n;
+    },
+    setWakeError(err: Error | null) {
+      wakeError = err;
+    },
+    listCalls(): number {
+      return listCalls;
     },
     setWakeSkipped(reason: string | null) {
       wakeSkipped = reason;

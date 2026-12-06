@@ -37,6 +37,7 @@ export type LocalApiOptions = {
   projects?: Projects;
   apiToken: string;
   port: number;
+  log?: (line: string) => void;
 };
 
 export type LocalApiServer = {
@@ -232,6 +233,7 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
       const text = await res.text();
       return { status: res.status, body: text === "" ? {} : (JSON.parse(text) as Record<string, unknown>) };
     },
+    ...(opts.log !== undefined ? { log: opts.log } : {}),
   });
 
   const server = Bun.serve({

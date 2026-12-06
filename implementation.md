@@ -687,10 +687,12 @@ The MCP server keeps t3boat's tool names, so agents' prompts carry over: `create
 The server is `apps/service/src/mcp`. It answers `POST /mcp` on the local API's own port, behind the same `Origin`, `Host` and token checks (§8.2):
 - It speaks MCP's Streamable HTTP transport in its stateless form. Each POST carries one JSON-RPC message and gets one JSON answer. It opens no SSE stream and keeps no session, so GET and DELETE get 405.
 - It speaks protocol versions `2025-11-25`, `2025-06-18` and `2025-03-26`. `initialize` offers `2025-06-18` to a client that asks for another one. A request whose `MCP-Protocol-Version` header names another version gets 400.
-- A notification, or a reply from the client, gets 202 with no body. Malformed JSON gets 400 with JSON-RPC error -32700. An unknown method gets -32601, and an unknown tool gets -32602. No error repeats an argument's value, and an odd tool or argument name isn't repeated either.
+- A notification, or a reply from the client, gets 202 with no body. Malformed JSON gets 400 with JSON-RPC error -32700. A message that isn't JSON-RPC 2.0, or whose `id` isn't a string or an integer, gets 400 with -32600 before anything runs. An unknown method gets -32601, and an unknown tool gets -32602. No error repeats an argument's value, and an odd tool or argument name isn't repeated either.
+- A JSON array is a batch, which version `2025-03-26` allows. The server takes a request with no `MCP-Protocol-Version` header to be `2025-03-26`, as that version says. It answers a batch with an array that leaves out notifications and replies, or with 202 when nothing is left. An empty batch gets 400 with -32600. Under the later versions, which dropped batches, a batch gets 400 with -32600.
+- An unexpected failure gets 500 with -32603 `internal error` and no detail. The log names only the error's type, since its message could repeat what the request carried.
 - The server is written by hand, with no MCP SDK. The SDK would add 17 packages to a service that has none (§15.3).
 
-Each tool checks its arguments against its input schema, then calls the local API in the same process, so it gets the same status, code and redaction as the CLI. A missing, mistyped or unknown argument is a tool error that names the argument but never its value.
+Each tool checks its arguments against its input schema, then calls the local API in the same process, so it gets the same status, code and redaction as the CLI. A missing, mistyped or unknown argument is a tool error that names the argument but never its value. `machine` must be a machine name or a controller id such as `m_0123456789ab`, and `name` must be a machine name (§8.2). So an empty name, `.` or `..` never becomes a different route. A refusal with no message says which tool failed and the local API's code.
 
 | Tool | Arguments | Local API call |
 |---|---|---|

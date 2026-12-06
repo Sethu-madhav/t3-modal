@@ -8,7 +8,15 @@ export type ArgSpec = {
   type: "string" | "boolean";
   description: string;
   enum?: readonly string[];
+  /** A regular expression the whole string must match, and what to say when it doesn't. */
+  pattern?: string;
+  patternProblem?: string;
 };
+
+/** A machine name: 1 to 40 lowercase letters, digits and hyphens, not starting with a hyphen (§8.2). */
+const NAME_PATTERN = "^[0-9a-z][0-9a-z-]{0,39}$";
+/** A machine name, or a controller id such as m_0123456789ab. */
+const MACHINE_PATTERN = "^(?:m_[0-9a-z]{1,32}|[0-9a-z][0-9a-z-]{0,39})$";
 
 export type ToolSpec = {
   name: string;
@@ -20,7 +28,12 @@ export type ToolSpec = {
 
 export const SIZES = ["small", "default", "large"] as const;
 
-const machine: ArgSpec = { type: "string", description: "Machine name or id, from list_machines" };
+const machine: ArgSpec = {
+  type: "string",
+  description: "Machine name or id, from list_machines",
+  pattern: MACHINE_PATTERN,
+  patternProblem: "machine must be a machine name or id from list_machines",
+};
 
 function size(description: string): ArgSpec {
   return {
@@ -51,6 +64,8 @@ export const TOOLS: readonly ToolSpec[] = [
       name: {
         type: "string",
         description: "A new name: 1 to 40 lowercase letters, digits and hyphens, not starting with a hyphen",
+        pattern: NAME_PATTERN,
+        patternProblem: "name must be 1 to 40 lowercase letters, digits and hyphens, not starting with a hyphen",
       },
       size: size("Defaults to default"),
       force: { type: "boolean", description: "Create even when the monthly budget is reached" },
@@ -110,7 +125,10 @@ export function toolList(): Record<string, unknown>[] {
     description: tool.description,
     inputSchema: {
       type: "object",
-      properties: tool.properties,
+      // patternProblem is this server's own wording, not JSON Schema.
+      properties: Object.fromEntries(
+        Object.entries(tool.properties).map(([key, { patternProblem: _, ...schema }]) => [key, schema]),
+      ),
       required: tool.required,
       additionalProperties: false,
     },
