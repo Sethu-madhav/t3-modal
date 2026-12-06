@@ -316,3 +316,7 @@ bun run lock:controller
 ## Credits
 
 t3modal takes its idea from [t3boat](https://github.com/paukraft/t3boat), which runs sleeping cloud machines for T3 Code on [Boat](https://boat.dev). t3boat uses the MIT license. t3modal is new code for Modal Sandboxes. It uses t3boat as a reference for T3 Code's protocol and its idle and sleep design. [ADR 0001](docs/adr/0001-build-instead-of-forking-t3boat.md) records why. Any code that t3modal copies from t3boat keeps its MIT notice.
+
+## License
+
+t3modal uses the MIT license. See [LICENSE](LICENSE).

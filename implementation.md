@@ -1287,7 +1287,7 @@ t3-modal/
 ├─ implementation.md            # this file
 ├─ GLOSSARY.md                  # project vocabulary
 ├─ CLAUDE.md                    # agent instructions
-├─ README.md, LICENSE           # MIT; README credits t3boat. LICENSE is not added yet
+├─ README.md, LICENSE           # MIT; README credits t3boat
 ├─ package.json, bun.lock       # Bun workspaces
 ├─ docs/
 │  ├─ adr/                      # architecture decisions
