@@ -11,6 +11,7 @@ import type {
   Endpoint,
   MachineEndpoints,
   MachinePower,
+  MachineSettings,
   Size,
   UsageReport,
 } from "@t3modal/shared";
@@ -119,6 +120,9 @@ export class ResizeQueuedError extends Error {
     this.name = "ResizeQueuedError";
   }
 }
+
+/** A machine's settings, from GET and PUT /machines/:name/settings. */
+export type SettingsView = { name: string; rerunCommands: boolean };
 
 export type ResizeView = MachineView & {
   wakeSkipped?: string;
@@ -568,6 +572,17 @@ export class MachineRuntime {
     } finally {
       this.endPowerCommand(record.id);
     }
+  }
+
+  /**
+   * Reads a machine's settings from the controller, or changes them when change is given. A
+   * controller from before the setting reruns commands, so a missing rerunCommands reads as true.
+   */
+  async settings(nameOrId: string, change?: MachineSettings): Promise<SettingsView> {
+    const record = this.resolveRecord(nameOrId);
+    const remote = change === undefined ? await this.cloud.status(record.id) : await this.cloud.setSettings(record.id, change);
+    this.applyControllerMachine(remote);
+    return { name: record.name, rerunCommands: remote.rerunCommands ?? true };
   }
 
   /** Deletes a machine, refusing while an agent works unless anyway is true (§9.8). */

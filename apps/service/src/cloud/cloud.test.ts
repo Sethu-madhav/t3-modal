@@ -643,6 +643,24 @@ describe("ControllerCloud", () => {
     await expect(cloud.resize("m_locked", "large")).rejects.toThrow(StateLockedError);
   });
 
+  test("setSettings sends PUT /machines/{id}/settings with rerunCommands and maps 400 and 404", async () => {
+    const requests: Array<{ method: string; path: string; body: unknown }> = [];
+    const baseUrl = startFakeController(async (req, url) => {
+      requests.push({ method: req.method, path: url.pathname, body: await req.json() });
+      if (url.pathname === "/machines/m_1/settings") return Response.json({ ...sampleMachine({ id: "m_1" }), rerunCommands: false });
+      if (url.pathname === "/machines/m_bad/settings") return Response.json({ error: "invalid_settings", message: "no" }, { status: 400 });
+      return Response.json({ error: "not_found" }, { status: 404 });
+    });
+    const cloud = new ControllerCloud({ baseUrl, adminToken: "adm" });
+
+    const updated = await cloud.setSettings("m_1", { rerunCommands: false });
+
+    expect(updated.rerunCommands).toBe(false);
+    expect(requests[0]).toEqual({ method: "PUT", path: "/machines/m_1/settings", body: { rerunCommands: false } });
+    await expect(cloud.setSettings("m_bad", { rerunCommands: true })).rejects.toThrow(ValidationError);
+    await expect(cloud.setSettings("m_missing", { rerunCommands: true })).rejects.toThrow(NotFoundError);
+  });
+
   test("putCredential sends PUT /credentials/{kind} with the values in a values object", async () => {
     const seen: Array<{ method: string; path: string; body: unknown }> = [];
     const baseUrl = startFakeController(async (req, url) => {

@@ -13,7 +13,7 @@ import {
   defaultPlistPath,
   type LaunchctlRunner,
 } from "../launchd/index.ts";
-import type { MachineView, ResizeView } from "../machines/index.ts";
+import type { MachineView, ResizeView, SettingsView } from "../machines/index.ts";
 import { MAX_ENV_BYTES, envProblem, envSecrets } from "../projects/env.ts";
 import type { AddProjectResult } from "../projects/index.ts";
 import { resolveCliApiPort, resolveStateDir, runServiceUntilSignal } from "../service.ts";
@@ -52,6 +52,7 @@ Commands:
   t3modal wake <name> [--force]
   t3modal sleep <name>
   t3modal resize <name> <size>
+  t3modal settings <name> [--rerun-commands on|off]
   t3modal delete <name> [--anyway]
   t3modal project add <name> <repo> [--env <file>]
   t3modal budget [usd]
@@ -210,6 +211,18 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
       return 0;
     }
 
+    if (parsedCommand.kind === "settings") {
+      const path = `/machines/${encodeURIComponent(parsedCommand.name)}/settings`;
+      const change = parsedCommand.rerunCommands;
+      const settings =
+        change === undefined
+          ? await client.request<SettingsView>("GET", path)
+          : await client.request<SettingsView>("PUT", path, { rerunCommands: change });
+      io.stdout(`Rerun terminal commands after a fresh boot: ${settings.rerunCommands ? "on" : "off"}\n`);
+      if (change !== undefined) io.stdout("This applies from the machine's next fresh boot.\n");
+      return 0;
+    }
+
     if (parsedCommand.kind === "resize") {
       const resized = await client.request<ResizeView>(
         "POST",
@@ -243,6 +256,7 @@ type ParsedApiCommand =
   | { kind: "wake"; name: string; force: boolean }
   | { kind: "sleep"; name: string }
   | { kind: "resize"; name: string; size: string }
+  | { kind: "settings"; name: string; rerunCommands?: boolean }
   | { kind: "delete"; name: string; anyway: boolean }
   | { kind: "budget"; monthlyUsd?: number }
   | ProjectAddCommand
@@ -277,6 +291,9 @@ function parseApiCommand(command: string, args: readonly string[]): ParsedApiCom
   }
   if (command === "resize") {
     return { kind: "resize", ...parseResizeArgs(args) };
+  }
+  if (command === "settings") {
+    return { kind: "settings", ...parseSettingsArgs(args) };
   }
   if (command === "delete") {
     return { kind: "delete", ...parseDeleteArgs(args) };
@@ -505,6 +522,31 @@ function parseResizeArgs(args: readonly string[]): { name: string; size: string 
     throw new CliUsageError("resize requires a machine name and size: t3modal resize <name> <size>");
   }
   return { name, size };
+}
+
+function parseSettingsArgs(args: readonly string[]): { name: string; rerunCommands?: boolean } {
+  let name: string | null = null;
+  let rerunCommands: boolean | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--rerun-commands") {
+      const value = args[++i];
+      if (value === undefined) throw new CliUsageError("--rerun-commands needs on or off");
+      if (value !== "on" && value !== "off") throw new CliUsageError(`The value for --rerun-commands must be on or off, not "${value}"`);
+      rerunCommands = value === "on";
+    } else if (arg.startsWith("-")) {
+      throw new CliUsageError(`Unknown option "${arg}" for settings`);
+    } else if (name === null) {
+      name = arg;
+    } else {
+      throw new CliUsageError(`Unexpected argument "${arg}" for settings`);
+    }
+  }
+  if (name === null) {
+    throw new CliUsageError("settings requires a machine name: t3modal settings <name> [--rerun-commands on|off]");
+  }
+  return rerunCommands === undefined ? { name } : { name, rerunCommands };
 }
 
 function parseDeleteArgs(args: readonly string[]): { name: string; anyway: boolean } {

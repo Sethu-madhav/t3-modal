@@ -151,6 +151,17 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
         return jsonResponse(200, resized);
       }
 
+      const settingsMatch = /^\/machines\/([^/]+)\/settings$/.exec(pathname);
+      if ((method === "GET" || method === "PUT") && settingsMatch !== null) {
+        const nameOrId = decodeSegment(settingsMatch[1]!);
+        if (method === "GET") return jsonResponse(200, await opts.runtime.settings(nameOrId));
+        const body = await readJsonObject(req, true);
+        if (typeof body.rerunCommands !== "boolean") {
+          throw new BadRequestError("rerunCommands must be a boolean");
+        }
+        return jsonResponse(200, await opts.runtime.settings(nameOrId, { rerunCommands: body.rerunCommands }));
+      }
+
       const projectsMatch = /^\/machines\/([^/]+)\/projects$/.exec(pathname);
       if (method === "POST" && projectsMatch !== null && opts.projects !== undefined) {
         const machine = decodeSegment(projectsMatch[1]!);

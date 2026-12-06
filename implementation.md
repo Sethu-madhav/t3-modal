@@ -294,7 +294,7 @@ Token scopes, checked against T3 0.1.10: `subscribeTerminalMetadata` needs `term
 
 No log line holds a command line, a title or a folder, since an argument such as `--password x` may be a secret. A rerun logs the terminal id, the program's name and the argument count, such as `reran a command in terminal term-1: node, 3 args`.
 
-The behaviour is a setting, on by default. `rerunCommands: false` in `~/.t3modal/config.json` turns it off. The daemon reads it when it records and again when it reruns. When it is off, a sleep records nothing, removes any record and stops a rerun waiting for T3, and a fresh boot removes any record without running it.
+The behaviour is a per-machine setting, on by default. `t3modal settings <name> --rerun-commands off` calls `PUT /machines/{id}/settings`, which saves `rerunCommands` in the machine's state file (§6.2, §6.3). The controller gives it to each fresh boot as `T3MODAL_RERUN_COMMANDS`, `1` or `0`, and `init.sh` passes it to the daemon. So a change applies from the machine's next fresh boot, whether the machine runs or sleeps when it changes. A memory restore keeps the daemon's old value, which only matters for recording, since the next fresh boot reads the new one. `rerunCommands` in `~/.t3modal/config.json`, true or false, overrides the variable on that machine. The daemon reads the setting when it records and again when it reruns. When it is off, a sleep records nothing, removes any record and stops a rerun waiting for T3, and a fresh boot removes any record without running it.
 
 #### Rejected
 
@@ -352,6 +352,7 @@ One file per machine, `/state/machines/<machineId>.json`:
   "id": "m_4f2a…",                 // stable machine id
   "name": "dev", "size": "default",
   "pendingSize": null,             // applied at the next wake
+  "rerunCommands": true,           // a fresh boot reruns the recorded terminal commands (§4.4). Missing reads as true
   "power": "stopped",              // starting, running, stopping or stopped
   "stoppingSince": null, "checkpointingSince": null, // ms since epoch, set while a sleep or checkpoint snapshot runs
   "checkpointTriedAt": null,       // ms since epoch of the last checkpoint begun. The timer waits 15 minutes after it (§9.7)
@@ -419,6 +420,7 @@ Authentication:
 | `GET /machines/{id}` | laptop | The same for one machine |
 | `POST /machines/{id}/endpoints` | laptop | Makes fresh connect tokens for the running sandbox, stores them and answers 200 with the machine. The old tokens keep working. The laptop calls it after a 401 from Modal. A stopped machine gets 409 `not_running`. A `starting` or `stopping` machine gets 409 `busy`, and so does one that moved to another sandbox while the tokens were made. If Modal won't make a token for the sandbox the machine still runs in, answers 502 `connect_failed` and keeps the old tokens |
 | `POST /machines/{id}/resize` `{size}` | laptop | Sets `pendingSize` and answers 200 with the machine. Clears `pendingSize` when `size` matches the current size, except while starting with an earlier `pendingSize` in flight. An unknown size gets 400 `unknown_size` and an unknown machine gets 404 `not_found`. On wake, a fresh boot uses `pendingSize` when set, updates `size` and clears `pendingSize` if unchanged since boot began |
+| `PUT /machines/{id}/settings` `{rerunCommands}` | laptop | Saves the machine's settings and answers 200 with the machine. The body must be an object whose only key is `rerunCommands`, a boolean, or it gets 400 `invalid_settings`. An unknown machine gets 404 `not_found`. The next fresh boot gets the setting as `T3MODAL_RERUN_COMMANDS` (§4.4) |
 | `POST /machines/{id}/terminate` | laptop | Ends the sandbox without a snapshot, for "delete anyway" or a stuck sandbox. Keeps the images. Marks the machine `stopping`, ends the sandbox, then marks it `stopped`. Answers 200 when done, and 200 with nothing changed for a stopped machine. If the sandbox won't end, returns the machine to `running` and answers 502 `terminate_failed` |
 | `DELETE /machines/{id}` | laptop | Marks the machine `stopping`, ends the sandbox, and deletes its images, failed images and state. Modal SDK 1.6.4 can't delete a memory snapshot, so it expires 7 days after its chain began (§4.4). Answers 200 when done. The machine stays `stopping` until its state is deleted, so a wake meanwhile gets 409 `busy`. It deletes the state before the images. If the sandbox won't end, returns the machine to `running`. If the state won't go, marks the machine `stopped`. If the sandbox won't end or the state won't go, answers 502 `delete_failed` and deletes no image. If another operation took the machine after its `stopping` mark expired, answers 409 `busy` and keeps the state. An image that fails to delete is logged and skipped, so an image that is already gone can't block a delete |
 | `POST /machines/{id}/import` `{images}` | laptop | Rebuilds a lost state file from the laptop's copy of the image records |
@@ -503,7 +505,7 @@ The machine secret is used in two places:
 
 The secret is the hex HMAC-SHA256 of the machine id. The controller derives it whenever it needs it and never stores it. A signed request carries the headers `X-T3modal-Machine`, `X-T3modal-Timestamp` in unix seconds, `X-T3modal-Nonce` of 16 to 64 hex characters, and `X-T3modal-Signature`. The signature is the hex HMAC-SHA256 of these lines joined by newlines: `v1`, the method, the path with its query string, the timestamp, the nonce, and the hex SHA-256 of the body. `packages/shared/fixtures/signed-request.json` holds a test vector that the controller and the daemon both check. The controller records each nonce in the Dict `t3modal-nonces` with `put(skip_if_exists=True)`, so two containers can't both accept one nonce. A refusal answers 401 with a `reason`: `malformed`, `clock_skew`, `bad_signature` or `reused_nonce`.
 
-The sandbox gets `T3MODAL_MACHINE_ID`, `T3MODAL_MACHINE_SECRET`, `T3MODAL_CONTROLLER_URL` and `T3MODAL_STARTED_AT` in its environment. A boot from an image marked `dbBackupStale` also gets `T3MODAL_DB_BACKUP_STALE=1` (§9.6). `init.sh` passes T3 only the credential variables (§11.3), so T3 doesn't inherit them.
+The sandbox gets `T3MODAL_MACHINE_ID`, `T3MODAL_MACHINE_SECRET`, `T3MODAL_CONTROLLER_URL`, `T3MODAL_STARTED_AT` and `T3MODAL_RERUN_COMMANDS` (§4.4) in its environment. A boot from an image marked `dbBackupStale` also gets `T3MODAL_DB_BACKUP_STALE=1` (§9.6). `init.sh` passes T3 only the credential variables (§11.3), so T3 doesn't inherit them.
 
 A machine secret allows actions on that machine only: sleep, heartbeat and reading its own operations. It can't wake machines, read credentials, change the budget or delete anything. The controller lists the routes a machine secret may call and answers 403 on every other route, so a new route stays closed to machines unless it is added to that list.
 
@@ -553,7 +555,7 @@ base = (modal.Image.debian_slim(python_version="3.12")
    - `node ~/.t3modal/daemon.mjs`, or `/opt/t3modal/daemon.mjs` before the first provisioning. It restarts on exit, so an upgraded daemon replaces itself without restarting T3.
    - `dockerd`, as root, in the background, with only `PATH` from the supervisor's environment. T3 doesn't wait for it. The user `t3` is in the `docker` group.
 
-   Each loop records its process's PID in `~/.t3modal/<name>.pid`. The daemon gets only the variables it reads from the supervisor's environment: `T3MODAL_MACHINE_ID`, `T3MODAL_MACHINE_SECRET`, `T3MODAL_CONTROLLER_URL`, `T3MODAL_STARTED_AT` and Modal's `MODAL_SANDBOX_ID`. Neither token reaches it, so a sign-in the daemon runs, such as `gh auth login` in #32, never meets `GH_TOKEN`. T3 gets none of the supervisor's environment except `CLAUDE_CODE_OAUTH_TOKEN` and `GH_TOKEN` (§11.3, §12.2), so its agents don't get the machine secret by accident. They run as `t3` with `sudo`, so this isn't a security boundary. The supervisor never puts a secret in a command's arguments.
+   Each loop records its process's PID in `~/.t3modal/<name>.pid`. The daemon gets only the variables it reads from the supervisor's environment: `T3MODAL_MACHINE_ID`, `T3MODAL_MACHINE_SECRET`, `T3MODAL_CONTROLLER_URL`, `T3MODAL_STARTED_AT`, `T3MODAL_RERUN_COMMANDS` and Modal's `MODAL_SANDBOX_ID`. Neither token reaches it, so a sign-in the daemon runs, such as `gh auth login` in #32, never meets `GH_TOKEN`. T3 gets none of the supervisor's environment except `CLAUDE_CODE_OAUTH_TOKEN` and `GH_TOKEN` (§11.3, §12.2), so its agents don't get the machine secret by accident. They run as `t3` with `sudo`, so this isn't a security boundary. The supervisor never puts a secret in a command's arguments.
 
 `init.sh` never exits, because the sandbox ends without a snapshot when its first process exits. A crashing loop retries with backoff. The 24-hour timeout bounds the cost.
 
@@ -687,6 +689,7 @@ The `t3modal` binary is both the service and the CLI. A machine name is one word
 | `t3modal wake <name> [--force]` | Wakes a machine. `--force` overrides the budget block. A refused wake names the budget, the spend this month and the `--force` command. A refused create does the same |
 | `t3modal sleep <name>` | Asks the daemon to drain now |
 | `t3modal resize <name> <size>` | §9.5 |
+| `t3modal settings <name> [--rerun-commands on\|off]` | Shows the machine's settings, or changes them, through the local API's `GET` and `PUT /machines/:name/settings`. A change calls the controller's `PUT /machines/{id}/settings` and applies from the machine's next fresh boot (§4.4). A value other than `on` or `off` exits 1 before any call |
 | `t3modal delete <name> [--anyway]` | §9.8 |
 | `t3modal pair <name>` | Prints a new pairing link, valid for 15 minutes, and copies it to the clipboard |
 | `t3modal project add <name> <repo> [--env <file>]` | Clones a repo through T3 and writes its `.env` |

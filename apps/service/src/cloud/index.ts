@@ -7,6 +7,7 @@ import type {
   ControllerOp,
   ControllerVersion,
   CreateMachineResponse,
+  MachineSettings,
   Size,
   UsageReport,
   WakeMachineResponse,
@@ -50,6 +51,7 @@ export type Cloud = {
   budget(): Promise<BudgetReport>;
   setBudget(monthlyUsd: number): Promise<BudgetReport>;
   putCredential(kind: string, values: Record<string, string>): Promise<void>;
+  setSettings(machineId: string, settings: MachineSettings): Promise<ControllerMachine>;
 };
 
 export class CloudError extends Error {
@@ -258,6 +260,15 @@ export class ControllerCloud implements Cloud {
       "POST",
       `/machines/${encodeURIComponent(machineId)}/resize`,
       { size },
+    );
+    return body;
+  }
+
+  async setSettings(machineId: string, settings: MachineSettings): Promise<ControllerMachine> {
+    const { body } = await this.requestJson<ControllerMachine>(
+      "PUT",
+      `/machines/${encodeURIComponent(machineId)}/settings`,
+      { rerunCommands: settings.rerunCommands },
     );
     return body;
   }

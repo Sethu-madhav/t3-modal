@@ -181,6 +181,13 @@ export function makeFakeDeps(dir: string) {
       return { monthlyUsd, spentUsd: 0, blockedAt: null };
     },
     async putCredential() {},
+    async setSettings(machineId: string, settings: { rerunCommands: boolean }) {
+      const m = machines.get(machineId);
+      if (!m) throw new NotFoundError("not found");
+      const updated: ControllerMachine = { ...m, rerunCommands: settings.rerunCommands };
+      machines.set(machineId, updated);
+      return updated;
+    },
   };
 
   const daemon: DaemonClient = {
