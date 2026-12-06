@@ -6,7 +6,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { basename, dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { foregroundCommand } from "./procfs.ts";
-import type { T3Terminals, TerminalOps, TerminalSummary } from "./t3terminals.ts";
+import { T3CallError, type T3Terminals, type TerminalOps, type TerminalSummary } from "./t3terminals.ts";
 
 /** One recorded command, in the T3 terminal it ran in. */
 export type RecordedCommand = { threadId: string; terminalId: string; cwd: string; argv: string[] };
@@ -40,8 +40,17 @@ export const T3_WAIT_MS = 10 * 60_000;
 export const T3_RETRY_MS = 2_000;
 /** The most T3 0.1.10 takes in one terminal.write. */
 const TERMINAL_WRITE_MAX_LENGTH = 65_536;
+/** A record older than this doesn't run again. */
+export const MAX_RECORD_AGE_MS = 7 * 24 * 60 * 60_000;
+/** C0 and C1 control characters and DEL, which a terminal's line editor acts on instead of typing. */
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+/** A lone UTF-16 surrogate, which no UTF-8 command line holds. */
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 
 export function createTerminalCommands(opts: TerminalCommandsOptions) {
+  /** Aborts the latest rerun. Once a rerun has begun, aborting it changes nothing. */
+  let waitingRerun: AbortController | null = null;
+
   /** Writes the record atomically with mode 0600, so a restart never reads half a file. */
   function save(record: TerminalRecord): void {
     mkdirSync(dirname(opts.recordPath), { recursive: true });
@@ -91,9 +100,14 @@ export function createTerminalCommands(opts: TerminalCommandsOptions) {
     }
   }
 
+  /** Removes the record if it still holds bootId's commands. */
+  function removeIf(bootId: string): void {
+    if (load()?.bootId === bootId) remove();
+  }
+
   /** Removes the record this boot wrote. A record from an earlier boot still waits for its rerun. */
   function discard(): void {
-    if (load()?.bootId === opts.bootId) remove();
+    removeIf(opts.bootId);
   }
 
   /**
@@ -101,7 +115,17 @@ export function createTerminalCommands(opts: TerminalCommandsOptions) {
    * aborts. Never throws: a failure logs one line and removes this boot's record.
    */
   async function record(signal: AbortSignal): Promise<void> {
-    if (!enabled()) return remove();
+    if (!enabled()) {
+      waitingRerun?.abort();
+      return remove();
+    }
+    const saved = load();
+    if (saved !== null && saved.bootId !== opts.bootId) {
+      // The rerun hasn't taken these commands yet. A new record would lose them, so the next fresh
+      // boot reruns them instead.
+      waitingRerun?.abort();
+      return opts.log("the terminal commands recorded before the last fresh boot haven't run again yet, so this sleep keeps them");
+    }
     try {
       await recordNow(signal);
     } catch (e) {
@@ -117,6 +141,22 @@ export function createTerminalCommands(opts: TerminalCommandsOptions) {
       if (t.status !== "running" || t.pid === null) continue;
       const command = foregroundCommand(opts.procRoot, t.pid);
       if (command === null || command.ageMs < MIN_COMMAND_AGE_MS) continue;
+      const skip = (why: string) => opts.log(`skipped terminal ${t.terminalId}, whose ${why}`);
+      // A log line names the program by its comm only, since a title or an argument may hold a secret.
+      if ("skipped" in command) {
+        skip(command.skipped === "rewritten title" ? `program ${command.comm} rewrote its title` : `program ${command.comm} has a command line or folder that isn't UTF-8`);
+        continue;
+      }
+      const words = [command.cwd, ...command.argv];
+      if (words.some((w) => CONTROL.test(w))) {
+        skip("command has control characters");
+        continue;
+      }
+      // fish reads \\ and \' inside single quotes as escapes, so shellQuote's quoting would change them.
+      if (command.shell === "fish" && words.some((w) => w.includes("\\"))) {
+        skip("fish shell would read a backslash in its command differently");
+        continue;
+      }
       terminals.push({ threadId: t.threadId, terminalId: t.terminalId, cwd: command.cwd, argv: command.argv });
     }
     if (signal.aborted) return;
@@ -132,33 +172,44 @@ export function createTerminalCommands(opts: TerminalCommandsOptions) {
   async function rerunAfterBoot(): Promise<void> {
     const saved = load();
     if (saved === null || saved.bootId === opts.bootId) return;
+    const n = saved.terminals.length;
+    const commands = `${n} recorded terminal command${n === 1 ? "" : "s"}`;
     if (!enabled()) {
-      remove();
-      const n = saved.terminals.length;
-      return opts.log(`rerunCommands is off, so ${n} recorded terminal command${n === 1 ? "" : "s"} ${n === 1 ? "doesn't" : "don't"} run again`);
+      removeIf(saved.bootId);
+      return opts.log(`rerunCommands is off, so ${commands} ${n === 1 ? "doesn't" : "don't"} run again`);
     }
+    if (opts.clock() - saved.recordedAt > MAX_RECORD_AGE_MS) {
+      removeIf(saved.bootId);
+      return opts.log(`the ${commands} ${n === 1 ? "is" : "are"} over 7 days old, so ${n === 1 ? "it doesn't" : "they don't"} run again`);
+    }
+    const waiting = new AbortController();
+    waitingRerun = waiting;
+    const stopped = () => opts.log("a sleep began before T3 answered, so the recorded terminal commands wait for the next fresh boot");
     await opts.t3.revokeLeftovers();
     const waitMs = opts.t3WaitMs ?? T3_WAIT_MS;
     const retryMs = opts.t3RetryMs ?? T3_RETRY_MS;
     const deadline = performance.now() + waitMs;
     for (;;) {
+      if (waiting.signal.aborted) return stopped();
       let began = false;
       try {
         await opts.t3.operate(async (ops) => {
-          // A list that answers shows T3 is up. Only then is the record removed.
+          // A list that answers shows T3 is up. Only then is the record removed, unless a sleep
+          // began meanwhile and keeps it.
           const current = await ops.list();
+          if (waiting.signal.aborted) return;
           began = true;
-          remove();
+          removeIf(saved.bootId);
           for (const command of saved.terminals) await rerunOne(ops, current, command);
         });
-        return;
+        return began ? undefined : stopped();
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         if (began) return opts.log(`rerunning terminal commands stopped: ${message}`);
         if (performance.now() + retryMs > deadline) {
           return opts.log(`T3 didn't answer within ${waitMs / 1000} s, so the recorded terminal commands didn't run again: ${message}`);
         }
-        await delay(retryMs);
+        await delay(retryMs, undefined, { signal: waiting.signal }).catch(() => {});
       }
     }
   }
@@ -166,7 +217,13 @@ export function createTerminalCommands(opts: TerminalCommandsOptions) {
   /** Opens one recorded command's terminal and types the command into it. A failure skips it. */
   async function rerunOne(ops: TerminalOps, current: TerminalSummary[], command: RecordedCommand): Promise<void> {
     const id = { threadId: command.threadId, terminalId: command.terminalId };
-    const data = command.argv.map(shellQuote).join(" ") + "\r";
+    let data: string;
+    try {
+      // An open terminal keeps the folder its shell is in, so the command goes back to its own first.
+      data = `cd -- ${shellQuote(command.cwd)} && ${command.argv.map(shellQuote).join(" ")}\r`;
+    } catch {
+      return opts.log(`the command in terminal ${command.terminalId} has characters a terminal can't take, so it doesn't run again`);
+    }
     if (data.length > TERMINAL_WRITE_MAX_LENGTH) {
       return opts.log(`the command in terminal ${command.terminalId} is too long for one write, so it doesn't run again`);
     }
@@ -178,17 +235,22 @@ export function createTerminalCommands(opts: TerminalCommandsOptions) {
       await ops.write({ ...id, data });
     } catch (e) {
       if (e instanceof Error && /^the connection to T3 /.test(e.message)) throw e;
-      return opts.log(`rerunning the command in terminal ${command.terminalId} failed: ${e instanceof Error ? e.message : String(e)}`);
+      // T3's error tag only, since its message may hold the folder or the command.
+      return opts.log(`rerunning the command in terminal ${command.terminalId} failed: ${e instanceof T3CallError ? e.tag : "unknown error"}`);
     }
-    // The program's name and the argument count only, since an argument may hold a secret.
-    opts.log(`reran a command in terminal ${command.terminalId} in ${command.cwd}: ${basename(command.argv[0]!)}, ${command.argv.length - 1} args`);
+    // The program's name and the argument count only, since an argument or the folder may hold a secret.
+    opts.log(`reran a command in terminal ${command.terminalId}: ${basename(command.argv[0]!)}, ${command.argv.length - 1} args`);
   }
 
   return { record, discard, rerunAfterBoot };
 }
 
-/** Quotes one argument for a POSIX shell. Plain words stay as they are. */
+/**
+ * Quotes one argument for a POSIX shell. Plain words stay as they are. Throws on a control
+ * character, which the terminal's line editor would act on, and on text that isn't valid UTF-16.
+ */
 export function shellQuote(arg: string): string {
+  if (CONTROL.test(arg) || LONE_SURROGATE.test(arg)) throw new Error("the argument has characters a terminal can't take");
   if (/^[A-Za-z0-9_\/.,:=@%+-]+$/.test(arg)) return arg;
   return `'${arg.replaceAll("'", `'"'"'`)}'`;
 }

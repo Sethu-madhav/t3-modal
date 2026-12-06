@@ -740,13 +740,16 @@ export async function fakeT3Projects() {
 export function fakeProc(uptimeSecs: number) {
   const root = tempDir();
   writeFileSync(join(root, "uptime"), `${uptimeSecs.toFixed(2)} 1234.56\n`);
-  const add = (p: { pid: number; comm: string; pgrp: number; tpgid: number; startTicks: number; argv?: string[]; cwd?: string }) => {
+  /** cmdline, when given, is the file's raw text or bytes and replaces argv. */
+  const add = (p: { pid: number; comm: string; pgrp: number; tpgid: number; startTicks: number; argv?: string[]; cmdline?: string | Buffer; cwd?: string | Buffer }) => {
     const dir = join(root, String(p.pid));
     mkdirSync(dir, { recursive: true });
     // Fields 3 to 22: state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime priority nice num_threads itrealvalue starttime
     const rest = ["S", 1, p.pgrp, p.pgrp, 34816, p.tpgid, 4194304, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 1, 0, p.startTicks, 1000, 200];
     writeFileSync(join(dir, "stat"), `${p.pid} (${p.comm}) ${rest.join(" ")}\n`);
-    if (p.argv) writeFileSync(join(dir, "cmdline"), p.argv.map((a) => `${a}\0`).join(""));
+    writeFileSync(join(dir, "comm"), `${p.comm}\n`);
+    if (p.cmdline !== undefined) writeFileSync(join(dir, "cmdline"), p.cmdline);
+    else if (p.argv) writeFileSync(join(dir, "cmdline"), p.argv.map((a) => `${a}\0`).join(""));
     if (p.cwd) symlinkSync(p.cwd, join(dir, "cwd"));
   };
   return { root, add };

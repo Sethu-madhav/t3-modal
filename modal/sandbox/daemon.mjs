@@ -2357,6 +2357,11 @@ function failureDetail(exit) {
     return error.message;
   return typeof error?._tag === "string" ? error._tag : "unknown error";
 }
+function failureTag(exit) {
+  const cause = exit && exit._tag === "Failure" && Array.isArray(exit.cause) ? exit.cause[0] : undefined;
+  const tag = cause?.error?._tag ?? cause?._tag;
+  return typeof tag === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(tag) ? tag : "UnknownError";
+}
 
 // apps/daemon/src/t3projects.ts
 var START_TIMEOUT_MS2 = 60000;
@@ -2531,6 +2536,13 @@ function createT3Projects(opts) {
 }
 
 // apps/daemon/src/t3terminals.ts
+class T3CallError extends Error {
+  tag;
+  constructor(tag, message) {
+    super(message);
+    this.tag = tag;
+  }
+}
 var CALL_TIMEOUT_MS = 15000;
 var SESSION_TTL2 = "15m";
 var READ = "terminal:read";
@@ -2548,7 +2560,7 @@ function createT3Terminals(opts) {
   const timeoutMs = opts.callTimeoutMs ?? CALL_TIMEOUT_MS;
   function timed(p, what) {
     let timer;
-    const timeout = new Promise((_, reject) => timer = setTimeout(() => reject(new Error(`T3 timed out ${what}`)), timeoutMs));
+    const timeout = new Promise((_, reject) => timer = setTimeout(() => reject(new T3CallError("TimeoutError", `T3 timed out ${what}`)), timeoutMs));
     return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
   }
   async function connect(token) {
@@ -2607,7 +2619,7 @@ function createT3Terminals(opts) {
         if (message.exit?._tag === "Success")
           p.resolve(message.exit.value);
         else
-          p.reject(new Error(failureDetail(message.exit)));
+          p.reject(new T3CallError(failureTag(message.exit), failureDetail(message.exit)));
       }
     };
     function apply(value) {
@@ -2698,6 +2710,8 @@ import { setTimeout as delay2 } from "node:timers/promises";
 // apps/daemon/src/procfs.ts
 import { readFileSync as readFileSync7, readlinkSync } from "node:fs";
 import { join as join5 } from "node:path";
+var TITLE_PROGRAMS = new Set(["npm", "pnpm", "yarn", "bun", "npx"]);
+var PLAIN_TITLE = /^[A-Za-z0-9 ._:/@=+-]+$/;
 var TICKS_PER_SECOND = 100;
 function readStat(procRoot, pid) {
   let text;
@@ -2725,24 +2739,52 @@ function foregroundCommand(procRoot, shellPid) {
   const leader = readStat(procRoot, pid);
   if (leader === null)
     return null;
-  let argv;
+  let cmdline;
   let cwd;
   let uptimeSecs;
+  let comm;
+  let shellComm;
   try {
-    const cmdline = readFileSync7(join5(procRoot, String(pid), "cmdline"), "utf8");
-    argv = cmdline.endsWith("\x00") ? cmdline.slice(0, -1).split("\x00") : cmdline.split("\x00");
-    cwd = readlinkSync(join5(procRoot, String(pid), "cwd"));
+    cmdline = readFileSync7(join5(procRoot, String(pid), "cmdline"));
+    cwd = readlinkSync(join5(procRoot, String(pid), "cwd"), { encoding: "buffer" });
     uptimeSecs = Number(readFileSync7(join5(procRoot, "uptime"), "utf8").split(" ")[0]);
+    comm = readComm(procRoot, pid);
+    shellComm = readComm(procRoot, shellPid);
   } catch {
     return null;
   }
-  if (isEmptyCmdline(argv) || !Number.isFinite(uptimeSecs))
+  if (cmdline.length === 0 || cmdline[0] === 0 || !Number.isFinite(uptimeSecs))
     return null;
-  const ageMs = Math.round((uptimeSecs - leader.startTicks / TICKS_PER_SECOND) * 1000);
-  return { pid, argv, cwd, ageMs };
+  const leaderInfo = { pid, comm, shell: shellComm, ageMs: Math.round((uptimeSecs - leader.startTicks / TICKS_PER_SECOND) * 1000) };
+  const text = decodeUtf8(cmdline);
+  const cwdText = decodeUtf8(cwd);
+  if (text === null || cwdText === null)
+    return { ...leaderInfo, skipped: "not UTF-8" };
+  const argv = readArgv(text);
+  if (argv === null)
+    return { ...leaderInfo, skipped: "rewritten title" };
+  return { ...leaderInfo, argv, cwd: cwdText };
 }
-function isEmptyCmdline(argv) {
-  return argv[0] === "";
+function readArgv(cmdline) {
+  const parts = (cmdline.endsWith("\x00") ? cmdline.slice(0, -1) : cmdline).split("\x00");
+  const rewritten = parts.at(-1) === "" || parts.length === 1 && parts[0].includes(" ");
+  if (!rewritten)
+    return parts;
+  const title = parts[0];
+  const words = title.split(" ").filter((w) => w !== "");
+  if (!PLAIN_TITLE.test(title) || !TITLE_PROGRAMS.has(words[0]) || parts.slice(1).some((p) => p !== ""))
+    return null;
+  return words;
+}
+function decodeUtf8(bytes) {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+function readComm(procRoot, pid) {
+  return readFileSync7(join5(procRoot, String(pid), "comm"), "utf8").replace(/\n$/, "").replace(/[\x00-\x1f\x7f-\x9f]/g, "?");
 }
 
 // apps/daemon/src/terminals.ts
@@ -2750,7 +2792,11 @@ var MIN_COMMAND_AGE_MS = 60000;
 var T3_WAIT_MS = 10 * 60000;
 var T3_RETRY_MS = 2000;
 var TERMINAL_WRITE_MAX_LENGTH = 65536;
+var MAX_RECORD_AGE_MS = 7 * 24 * 60 * 60000;
+var CONTROL2 = /[\u0000-\u001f\u007f-\u009f]/;
+var LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 function createTerminalCommands(opts) {
+  let waitingRerun = null;
   function save(record) {
     mkdirSync7(dirname5(opts.recordPath), { recursive: true });
     const tmp = `${opts.recordPath}.${process.pid}.tmp`;
@@ -2794,13 +2840,23 @@ function createTerminalCommands(opts) {
       opts.log(`removing the terminal record failed: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
-  function discard() {
-    if (load()?.bootId === opts.bootId)
+  function removeIf(bootId) {
+    if (load()?.bootId === bootId)
       remove();
   }
+  function discard() {
+    removeIf(opts.bootId);
+  }
   async function record(signal) {
-    if (!enabled())
+    if (!enabled()) {
+      waitingRerun?.abort();
       return remove();
+    }
+    const saved = load();
+    if (saved !== null && saved.bootId !== opts.bootId) {
+      waitingRerun?.abort();
+      return opts.log("the terminal commands recorded before the last fresh boot haven't run again yet, so this sleep keeps them");
+    }
     try {
       await recordNow(signal);
     } catch (e) {
@@ -2817,6 +2873,20 @@ function createTerminalCommands(opts) {
       const command = foregroundCommand(opts.procRoot, t.pid);
       if (command === null || command.ageMs < MIN_COMMAND_AGE_MS)
         continue;
+      const skip = (why) => opts.log(`skipped terminal ${t.terminalId}, whose ${why}`);
+      if ("skipped" in command) {
+        skip(command.skipped === "rewritten title" ? `program ${command.comm} rewrote its title` : `program ${command.comm} has a command line or folder that isn't UTF-8`);
+        continue;
+      }
+      const words = [command.cwd, ...command.argv];
+      if (words.some((w) => CONTROL2.test(w))) {
+        skip("command has control characters");
+        continue;
+      }
+      if (command.shell === "fish" && words.some((w) => w.includes("\\"))) {
+        skip("fish shell would read a backslash in its command differently");
+        continue;
+      }
       terminals.push({ threadId: t.threadId, terminalId: t.terminalId, cwd: command.cwd, argv: command.argv });
     }
     if (signal.aborted)
@@ -2828,26 +2898,38 @@ function createTerminalCommands(opts) {
     const saved = load();
     if (saved === null || saved.bootId === opts.bootId)
       return;
+    const n = saved.terminals.length;
+    const commands = `${n} recorded terminal command${n === 1 ? "" : "s"}`;
     if (!enabled()) {
-      remove();
-      const n = saved.terminals.length;
-      return opts.log(`rerunCommands is off, so ${n} recorded terminal command${n === 1 ? "" : "s"} ${n === 1 ? "doesn't" : "don't"} run again`);
+      removeIf(saved.bootId);
+      return opts.log(`rerunCommands is off, so ${commands} ${n === 1 ? "doesn't" : "don't"} run again`);
     }
+    if (opts.clock() - saved.recordedAt > MAX_RECORD_AGE_MS) {
+      removeIf(saved.bootId);
+      return opts.log(`the ${commands} ${n === 1 ? "is" : "are"} over 7 days old, so ${n === 1 ? "it doesn't" : "they don't"} run again`);
+    }
+    const waiting = new AbortController;
+    waitingRerun = waiting;
+    const stopped = () => opts.log("a sleep began before T3 answered, so the recorded terminal commands wait for the next fresh boot");
     await opts.t3.revokeLeftovers();
     const waitMs = opts.t3WaitMs ?? T3_WAIT_MS;
     const retryMs = opts.t3RetryMs ?? T3_RETRY_MS;
     const deadline = performance.now() + waitMs;
     for (;; ) {
+      if (waiting.signal.aborted)
+        return stopped();
       let began = false;
       try {
         await opts.t3.operate(async (ops) => {
           const current = await ops.list();
+          if (waiting.signal.aborted)
+            return;
           began = true;
-          remove();
+          removeIf(saved.bootId);
           for (const command of saved.terminals)
             await rerunOne(ops, current, command);
         });
-        return;
+        return began ? undefined : stopped();
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         if (began)
@@ -2855,13 +2937,18 @@ function createTerminalCommands(opts) {
         if (performance.now() + retryMs > deadline) {
           return opts.log(`T3 didn't answer within ${waitMs / 1000} s, so the recorded terminal commands didn't run again: ${message}`);
         }
-        await delay2(retryMs);
+        await delay2(retryMs, undefined, { signal: waiting.signal }).catch(() => {});
       }
     }
   }
   async function rerunOne(ops, current, command) {
     const id = { threadId: command.threadId, terminalId: command.terminalId };
-    const data = command.argv.map(shellQuote).join(" ") + "\r";
+    let data;
+    try {
+      data = `cd -- ${shellQuote(command.cwd)} && ${command.argv.map(shellQuote).join(" ")}\r`;
+    } catch {
+      return opts.log(`the command in terminal ${command.terminalId} has characters a terminal can't take, so it doesn't run again`);
+    }
     if (data.length > TERMINAL_WRITE_MAX_LENGTH) {
       return opts.log(`the command in terminal ${command.terminalId} is too long for one write, so it doesn't run again`);
     }
@@ -2874,13 +2961,15 @@ function createTerminalCommands(opts) {
     } catch (e) {
       if (e instanceof Error && /^the connection to T3 /.test(e.message))
         throw e;
-      return opts.log(`rerunning the command in terminal ${command.terminalId} failed: ${e instanceof Error ? e.message : String(e)}`);
+      return opts.log(`rerunning the command in terminal ${command.terminalId} failed: ${e instanceof T3CallError ? e.tag : "unknown error"}`);
     }
-    opts.log(`reran a command in terminal ${command.terminalId} in ${command.cwd}: ${basename(command.argv[0])}, ${command.argv.length - 1} args`);
+    opts.log(`reran a command in terminal ${command.terminalId}: ${basename(command.argv[0])}, ${command.argv.length - 1} args`);
   }
   return { record, discard, rerunAfterBoot };
 }
 function shellQuote(arg) {
+  if (CONTROL2.test(arg) || LONE_SURROGATE.test(arg))
+    throw new Error("the argument has characters a terminal can't take");
   if (/^[A-Za-z0-9_\/.,:=@%+-]+$/.test(arg))
     return arg;
   return `'${arg.replaceAll("'", `'"'"'`)}'`;

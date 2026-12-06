@@ -3,7 +3,7 @@
  * 3). subscribeTerminalMetadata needs the terminal:read scope, and terminal.open and terminal.write
  * need terminal:operate, as T3 0.1.10 checks them.
  */
-import { createT3Session, failureDetail, type RpcExit } from "./t3session.ts";
+import { createT3Session, failureDetail, failureTag, type RpcExit } from "./t3session.ts";
 
 /** One of T3's terminals, as subscribeTerminalMetadata reports it. pid is the terminal's shell. */
 export type TerminalSummary = {
@@ -48,6 +48,18 @@ export type T3TerminalsOptions = {
   callTimeoutMs?: number;
 };
 
+/**
+ * A call T3 refused or didn't answer in time. tag is T3's error tag, or TimeoutError, and is the
+ * only part a log line may hold, since the message may hold a path or an argument.
+ */
+export class T3CallError extends Error {
+  readonly tag: string;
+  constructor(tag: string, message: string) {
+    super(message);
+    this.tag = tag;
+  }
+}
+
 /** How long T3 may take to answer one call. */
 export const CALL_TIMEOUT_MS = 15_000;
 /** How long a minted token lives if its revoke fails. Every call revokes its token when it ends. */
@@ -70,7 +82,7 @@ export function createT3Terminals(opts: T3TerminalsOptions): T3Terminals {
   /** Rejects with what timed out once timeoutMs pass, unless p settles first. */
   function timed<T>(p: Promise<T>, what: string): Promise<T> {
     let timer: ReturnType<typeof setTimeout>;
-    const timeout = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`T3 timed out ${what}`)), timeoutMs)));
+    const timeout = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new T3CallError("TimeoutError", `T3 timed out ${what}`)), timeoutMs)));
     return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
   }
 
@@ -126,7 +138,7 @@ export function createT3Terminals(opts: T3TerminalsOptions): T3Terminals {
         if (!p) return;
         pending.delete(message.requestId);
         if (message.exit?._tag === "Success") p.resolve(message.exit.value);
-        else p.reject(new Error(failureDetail(message.exit)));
+        else p.reject(new T3CallError(failureTag(message.exit), failureDetail(message.exit)));
       }
     };
     /** Applies one subscribeTerminalMetadata event. */

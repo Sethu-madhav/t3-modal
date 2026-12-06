@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { createT3Terminals } from "./t3terminals.ts";
+import { createT3Terminals, T3CallError } from "./t3terminals.ts";
 import { cleanUp, fakeT3Projects, machineFiles } from "./testkit.ts";
 
 after(cleanUp);
@@ -66,12 +66,12 @@ test("operate opens and writes with a terminal:read and terminal:operate token, 
   assert.deepEqual(c.revoked(), [c.files.sessions()[0]!.sessionId]);
 });
 
-test("A refused open rejects with T3's message, and the token is still revoked", async () => {
+test("A refused open rejects with T3's message and error tag, and the token is still revoked", async () => {
   const c = await client();
   c.t3.terminalOpenFailure = "Terminal cwd does not exist: /gone";
   await assert.rejects(
     c.terminals.operate((ops) => ops.open({ threadId: "thread-1", terminalId: "term-1", cwd: "/gone" })),
-    /Terminal cwd does not exist: \/gone/,
+    (e) => e instanceof T3CallError && e.tag === "TerminalCwdError" && e.message === "Terminal cwd does not exist: /gone",
   );
   assert.equal(c.revoked().length, 1);
 });
@@ -82,7 +82,7 @@ test("A call T3 doesn't answer times out, closes the socket and revokes the toke
   const started = Date.now();
   await assert.rejects(
     c.terminals.operate((ops) => ops.open({ threadId: "thread-1", terminalId: "term-1", cwd: "/home/t3" })),
-    /T3 timed out answering terminal\.open/,
+    (e) => e instanceof T3CallError && e.tag === "TimeoutError" && /T3 timed out answering terminal\.open/.test(e.message),
   );
   assert.ok(Date.now() - started < 2_000);
   assert.equal(c.revoked().length, 1);

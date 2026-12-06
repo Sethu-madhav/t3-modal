@@ -142,3 +142,14 @@ export function failureDetail(exit: RpcExit | undefined): string {
   if (typeof error?.message === "string") return error.message;
   return typeof error?._tag === "string" ? error._tag : "unknown error";
 }
+
+/**
+ * The tag of the error in a failed RPC exit, such as TerminalCwdNotFoundError, or of the cause when
+ * the error has none. A log line may hold it, since unlike a message it never holds a path or an
+ * argument. Anything but a plain identifier reads as UnknownError.
+ */
+export function failureTag(exit: RpcExit | undefined): string {
+  const cause = exit && exit._tag === "Failure" && Array.isArray(exit.cause) ? (exit.cause[0] as { _tag?: unknown; error?: { _tag?: unknown } }) : undefined;
+  const tag = cause?.error?._tag ?? cause?._tag;
+  return typeof tag === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(tag) ? tag : "UnknownError";
+}

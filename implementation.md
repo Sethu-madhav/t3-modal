@@ -265,31 +265,36 @@ What a sleep records:
 - The daemon lists T3's terminals with `subscribeTerminalMetadata`. Each one names its shell's PID.
 - Field 8 of the shell's `/proc/<pid>/stat` is the terminal's foreground process group. When that is the shell's own group, field 5, the shell sits at its prompt, and the terminal is skipped. A terminal whose status isn't `running`, a background job and a stopped job are skipped too.
 - Otherwise the group's leader is the command a person started. The daemon reads its argv from `/proc/<pid>/cmdline` and its working directory from `/proc/<pid>/cwd`.
+- A program may write a title over its argv. Node's `process.title` does, so `npm run dev` leaves the cmdline `npm run dev` followed by NULs. The daemon takes a cmdline as a title when the split on NUL ends in empty strings, or when it has one argument holding a space. T3 0.1.10 doesn't keep the command a person typed. A terminal's `label` is the basename of the program's name, at most 128 characters, and its `history` is raw terminal output. So the daemon reads the title itself. It keeps a title only when the first word is `npm`, `pnpm`, `yarn`, `bun` or `npx` and the whole title matches `^[A-Za-z0-9 ._:/@=+-]+$`, and then splits it on spaces. It skips any other title and logs only the program's `/proc/<pid>/comm`, never the title.
+- A command is skipped when its cmdline or folder isn't valid UTF-8, or when an argument or the folder holds a C0 or C1 control character or DEL, a newline included. The terminal's line editor would act on those instead of typing them. The log line says only that the terminal was skipped.
 - A command must have run for at least 60 s, or it isn't recorded. Its start time is field 22 of its stat, in ticks of 1/100 s since boot, which the daemon compares with `/proc/uptime`. So dev servers and watchers rerun, and a one-off such as a migration or a `git push` that happened to be running doesn't.
 - The daemon writes `~/.t3modal/terminals.json` with mode 0600, through a temp file and a rename. It holds `{bootId, recordedAt, terminals: [{threadId, terminalId, cwd, argv}]}`. The file is on the disk, so it goes into every snapshot and outlives a daemon restart.
 
 What the rerun can't keep:
 - Variables set before the command, as in `FOO=x npm run dev`, aren't in `cmdline`, so they are lost. No secret from them reaches the record.
 - Only the first command of a pipeline is kept.
-- A script started through its shebang is kept as the kernel recorded it, such as `node /usr/lib/node_modules/npm/bin/npm-cli.js run dev`. It reruns the same way.
+- A script started through its shebang is kept as the kernel recorded it, such as `node /home/t3/bin/serve.js`. It reruns the same way. A package manager that wrote its title is kept as its title, as above.
+- The rerun quotes for a POSIX shell, such as bash, the `t3` user's login shell. fish reads `\\` and `\'` inside single quotes as escapes. So when the terminal's shell, read from its `/proc/<pid>/comm`, is `fish`, a command with a backslash in an argument or its folder is skipped.
 
 When it records:
 - Before every sleep, memory sleeps included. The controller can turn a memory sleep into a disk sleep, and a failed restore falls back to a fresh boot from the sleep's disk image.
 - The recording starts with the drain, so it runs while the drain waits for the laptop. Quiescing waits for it at most 10 s after it started. One that runs over is aborted, its record removed, and the sleep goes on. A failed recording logs one line and never blocks the sleep. With the 10 s limit, a forced rollover still ends well before the controller takes over at 23 hours 50 minutes (§9.6).
 - A drain that is cancelled or fails, and `POST /restored`, remove the record this boot wrote. A record from an earlier boot that hasn't run yet stays.
+- While the record holds an earlier boot's commands that haven't run again, a sleep records nothing and keeps that record. A rerun still waiting for T3 stops, so the next fresh boot reruns those commands. A new record would lose them. The record is removed only once a rerun has begun, and only while it still holds the boot that rerun read.
 - Checkpoints don't record.
 
 When it reruns:
 - When the daemon starts, if `terminals.json` names another kernel boot. A memory restore keeps the boot id, and a new machine has no record, so neither reruns anything.
+- A record whose `recordedAt` is more than 7 days old is removed without running, and the daemon logs that it was skipped. A record with no `recordedAt` counts as old.
 - The daemon waits for T3, trying every 2 s for up to 10 minutes, since provisioning may upgrade T3 on that boot. A call that gets T3's terminal list shows T3 is up. Then the daemon removes the record, and only then opens the first terminal. So a daemon restart never reruns a command twice, and a restart during the wait waits again. When T3 doesn't answer within 10 minutes, the record stays for the next daemon start.
-- For each command, it calls `terminal.open` with the recorded `threadId` and `terminalId` and the command's working directory, so the terminal shows in the same thread in T3 Code. Then `terminal.write` types the argv, quoted for the shell, followed by a carriage return.
-- A terminal that T3 already shows running a command is skipped, as when the person opened it first. An open or write that fails logs one line, and the next terminal goes on.
+- For each command, it calls `terminal.open` with the recorded `threadId` and `terminalId` and the command's working directory, so the terminal shows in the same thread in T3 Code. Then `terminal.write` types `cd -- <folder> && <argv>`, each word quoted for the shell, followed by a carriage return. An open terminal keeps the folder its shell is in, so the `cd` comes first.
+- A terminal that T3 already shows running a command is skipped, as when the person opened it first. A recorded command with a control character or text that isn't valid UTF-16 is skipped too. An open or write that fails logs one line with only T3's error tag, such as `TerminalCwdNotFoundError`, and the next terminal goes on.
 
 Token scopes, checked against T3 0.1.10: `subscribeTerminalMetadata` needs `terminal:read`, and `terminal.open` and `terminal.write` need `terminal:operate`. Recording mints a token with `terminal:read` only, and the rerun one with both. Each call mints its token labelled `t3modal-terminals` with a 15-minute lifetime and revokes it when it ends, as the project calls do (§7.3). A rerun first revokes any `t3modal-terminals` token a crashed daemon left. T3 accepts a terminal for a thread id it doesn't know, and after T3 restarts it lists no terminals until something opens them.
 
-No log line holds a command line, since an argument such as `--password x` may be a secret. A rerun logs the terminal id, the folder, the program's name and the argument count, such as `reran a command in terminal term-1 in /home/t3/projects/app: node, 3 args`.
+No log line holds a command line, a title or a folder, since an argument such as `--password x` may be a secret. A rerun logs the terminal id, the program's name and the argument count, such as `reran a command in terminal term-1: node, 3 args`.
 
-The behaviour is a setting, on by default. `rerunCommands: false` in `~/.t3modal/config.json` turns it off. The daemon reads it when it records and again when it reruns. When it is off, a sleep records nothing and a fresh boot removes any record without running it.
+The behaviour is a setting, on by default. `rerunCommands: false` in `~/.t3modal/config.json` turns it off. The daemon reads it when it records and again when it reruns. When it is off, a sleep records nothing, removes any record and stops a rerun waiting for T3, and a fresh boot removes any record without running it.
 
 #### Rejected
 

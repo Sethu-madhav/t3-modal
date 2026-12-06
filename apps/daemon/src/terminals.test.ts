@@ -2,14 +2,17 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import type { T3Terminals, TerminalSummary } from "./t3terminals.ts";
-import { createTerminalCommands, type TerminalRecord } from "./terminals.ts";
+import { T3CallError, type T3Terminals, type TerminalSummary } from "./t3terminals.ts";
+import { createTerminalCommands, shellQuote, type TerminalRecord } from "./terminals.ts";
 import { cleanUp, fakeProc, tempDir } from "./testkit.ts";
 
 after(cleanUp);
 
 const BOOT = "boot-a";
 const UPTIME = 10_000;
+const NOW = 1_700_000_000_000;
+/** When a sleep an hour ago recorded a command. */
+const AN_HOUR_AGO = NOW - 3_600_000;
 
 /**
  * T3's terminals in memory. operate fails unreachable times before it runs fn, as T3 does while it
@@ -49,7 +52,7 @@ function fakeTerminals() {
       return fn({
         list: async () => state.terminals.map((t) => ({ ...t })),
         open: async (req) => {
-          if (state.failOpen.has(req.terminalId)) throw new Error(`Terminal cwd does not exist: ${req.cwd}`);
+          if (state.failOpen.has(req.terminalId)) throw new T3CallError("TerminalCwdNotFoundError", `Terminal cwd does not exist: ${req.cwd}`);
           state.opened.push(req);
         },
         write: async (req) => void state.written.push(req),
@@ -67,7 +70,7 @@ function terminal(threadId: string, terminalId: string, pid: number | null, extr
 }
 
 /** A daemon's terminal commands on a fixture /proc, with a dev server run for 10 minutes in term-1. */
-function setup(opts: { bootId?: string; config?: Record<string, unknown>; t3WaitMs?: number } = {}) {
+function setup(opts: { bootId?: string; config?: Record<string, unknown>; t3WaitMs?: number; t3RetryMs?: number } = {}) {
   const dir = tempDir();
   const recordPath = join(dir, "terminals.json");
   const configPath = join(dir, "config.json");
@@ -84,9 +87,9 @@ function setup(opts: { bootId?: string; config?: Record<string, unknown>; t3Wait
     bootId: opts.bootId ?? BOOT,
     procRoot: proc.root,
     t3: fake.t3,
-    clock: () => 1_700_000_000_000,
+    clock: () => NOW,
     t3WaitMs: opts.t3WaitMs ?? 1_000,
-    t3RetryMs: 5,
+    t3RetryMs: opts.t3RetryMs ?? 5,
     log: (line) => logs.push(line),
   });
   const record = (): TerminalRecord | null => (existsSync(recordPath) ? JSON.parse(readFileSync(recordPath, "utf8")) : null);
@@ -98,7 +101,7 @@ test("records a command running in the foreground of a T3 terminal, with its arg
   await s.commands.record(new AbortController().signal);
   assert.deepEqual(s.record(), {
     bootId: BOOT,
-    recordedAt: 1_700_000_000_000,
+    recordedAt: NOW,
     terminals: [{ threadId: "thread-1", terminalId: "term-1", cwd: "/home/t3/projects/app", argv: ["npm", "run", "dev"] }],
   });
 });
@@ -143,7 +146,7 @@ test("writes the record with mode 0600 and the current boot id", async () => {
 
 test("records nothing and removes the record when rerunCommands is false", async () => {
   const s = setup({ config: { t3Token: "tok", rerunCommands: false } });
-  writeFileSync(s.recordPath, JSON.stringify({ bootId: "boot-old", recordedAt: 1, terminals: [] }));
+  writeFileSync(s.recordPath, JSON.stringify({ bootId: "boot-old", recordedAt: AN_HOUR_AGO, terminals: [] }));
   await s.commands.record(new AbortController().signal);
   assert.equal(existsSync(s.recordPath), false);
   assert.equal(s.fake.listCalls, 0);
@@ -164,7 +167,7 @@ test("a failed recording logs one line, removes this boot's record and keeps an 
   await s.commands.record(new AbortController().signal);
   assert.equal(existsSync(s.recordPath), false);
   assert.deepEqual(s.logs, ["recorded 1 terminal command for the next fresh boot", "recording terminal commands failed: the connection to T3 failed"]);
-  const earlier = { bootId: "boot-old", recordedAt: 1, terminals: [{ threadId: "t", terminalId: "x", cwd: "/home/t3", argv: ["make", "watch"] }] };
+  const earlier = { bootId: "boot-old", recordedAt: AN_HOUR_AGO, terminals: [{ threadId: "t", terminalId: "x", cwd: "/home/t3", argv: ["make", "watch"] }] };
   writeFileSync(s.recordPath, JSON.stringify(earlier));
   await s.commands.record(new AbortController().signal);
   assert.deepEqual(s.record(), earlier);
@@ -187,7 +190,7 @@ test("discard removes this boot's record and keeps an earlier boot's", async () 
   await s.commands.record(new AbortController().signal);
   s.commands.discard();
   assert.equal(existsSync(s.recordPath), false);
-  writeFileSync(s.recordPath, JSON.stringify({ bootId: "boot-old", recordedAt: 1, terminals: [] }));
+  writeFileSync(s.recordPath, JSON.stringify({ bootId: "boot-old", recordedAt: AN_HOUR_AGO, terminals: [] }));
   s.commands.discard();
   assert.equal(existsSync(s.recordPath), true);
 });
@@ -196,7 +199,7 @@ test("discard removes this boot's record and keeps an earlier boot's", async () 
 function earlierRecord(path: string, bootId = "boot-old"): void {
   const record: TerminalRecord = {
     bootId,
-    recordedAt: 1,
+    recordedAt: AN_HOUR_AGO,
     terminals: [
       { threadId: "thread-1", terminalId: "term-1", cwd: "/home/t3/projects/app", argv: ["npm", "run", "dev"] },
       { threadId: "thread-2", terminalId: "term-2", cwd: "/home/t3/projects/api", argv: ["python3", "-c", "print('up')", "--name=a b", "$HOME", ""] },
@@ -215,8 +218,8 @@ test("reruns each recorded command in its thread's terminal after a fresh boot",
     { threadId: "thread-2", terminalId: "term-2", cwd: "/home/t3/projects/api" },
   ]);
   assert.deepEqual(s.fake.written, [
-    { threadId: "thread-1", terminalId: "term-1", data: "npm run dev\r" },
-    { threadId: "thread-2", terminalId: "term-2", data: `python3 -c 'print('"'"'up'"'"')' '--name=a b' '$HOME' ''\r` },
+    { threadId: "thread-1", terminalId: "term-1", data: "cd -- /home/t3/projects/app && npm run dev\r" },
+    { threadId: "thread-2", terminalId: "term-2", data: `cd -- /home/t3/projects/api && python3 -c 'print('"'"'up'"'"')' '--name=a b' '$HOME' ''\r` },
   ]);
   assert.equal(existsSync(s.recordPath), false);
   assert.equal(s.fake.leftoversRevoked, 1);
@@ -258,7 +261,7 @@ test("reruns only the entries of a record that are whole", async () => {
     { ...good, terminalId: "argv-string", argv: "make watch" },
     "junk",
   ];
-  writeFileSync(s.recordPath, JSON.stringify({ bootId: "boot-old", recordedAt: 1, terminals: [...bad, good] }));
+  writeFileSync(s.recordPath, JSON.stringify({ bootId: "boot-old", recordedAt: AN_HOUR_AGO, terminals: [...bad, good] }));
   await s.commands.rerunAfterBoot();
   assert.deepEqual(s.fake.written.map((w) => w.terminalId), ["good"]);
 });
@@ -364,7 +367,7 @@ test("one terminal that fails to open doesn't stop the others", async () => {
   earlierRecord(s.recordPath);
   await s.commands.rerunAfterBoot();
   assert.deepEqual(s.fake.written.map((w) => w.terminalId), ["term-2"]);
-  assert.ok(s.logs.includes("rerunning the command in terminal term-1 failed: Terminal cwd does not exist: /home/t3/projects/app"));
+  assert.deepEqual(s.logs.filter((l) => l.includes("term-1")), ["rerunning the command in terminal term-1 failed: TerminalCwdNotFoundError"]);
 });
 
 test("a command too long for one terminal write is skipped", async () => {
@@ -372,7 +375,7 @@ test("a command too long for one terminal write is skipped", async () => {
   s.fake.terminals = [];
   writeFileSync(
     s.recordPath,
-    JSON.stringify({ bootId: "boot-old", recordedAt: 1, terminals: [{ threadId: "t", terminalId: "term-9", cwd: "/home/t3", argv: ["echo", "x".repeat(65_535)] }] }),
+    JSON.stringify({ bootId: "boot-old", recordedAt: AN_HOUR_AGO, terminals: [{ threadId: "t", terminalId: "term-9", cwd: "/home/t3", argv: ["echo", "x".repeat(65_517)] }] }),
   );
   await s.commands.rerunAfterBoot();
   assert.deepEqual(s.fake.opened, []);
@@ -386,22 +389,23 @@ test("never logs a command's arguments", async () => {
     s.recordPath,
     JSON.stringify({
       bootId: "boot-old",
-      recordedAt: 1,
+      recordedAt: AN_HOUR_AGO,
       terminals: [{ threadId: "t", terminalId: "term-1", cwd: "/home/t3/projects/app", argv: ["/usr/bin/node", "server.js", "--password", "hunter2-secret"] }],
     }),
   );
   await s.commands.rerunAfterBoot();
-  assert.deepEqual(s.logs, ["reran a command in terminal term-1 in /home/t3/projects/app: node, 3 args"]);
+  assert.deepEqual(s.logs, ["reran a command in terminal term-1: node, 3 args"]);
   assert.ok(!s.logs.join("\n").includes("hunter2"));
+  assert.ok(!s.logs.join("\n").includes("/home/t3/projects/app"));
 });
 
 test("a command that just fits one terminal write runs, and one a byte longer doesn't", async () => {
   const s = setup();
   s.fake.terminals = [];
-  // "echo " plus the argument plus "\r" is 65,536 characters for fits, and 65,537 for over.
-  const fits = { threadId: "t", terminalId: "fits", cwd: "/home/t3", argv: ["echo", "x".repeat(65_530)] };
-  const over = { threadId: "t", terminalId: "over", cwd: "/home/t3", argv: ["echo", "x".repeat(65_531)] };
-  writeFileSync(s.recordPath, JSON.stringify({ bootId: "boot-old", recordedAt: 1, terminals: [fits, over] }));
+  // "cd -- /home/t3 && echo " plus the argument plus "\r" is 65,536 characters for fits, and 65,537 for over.
+  const fits = { threadId: "t", terminalId: "fits", cwd: "/home/t3", argv: ["echo", "x".repeat(65_512)] };
+  const over = { threadId: "t", terminalId: "over", cwd: "/home/t3", argv: ["echo", "x".repeat(65_513)] };
+  writeFileSync(s.recordPath, JSON.stringify({ bootId: "boot-old", recordedAt: AN_HOUR_AGO, terminals: [fits, over] }));
   await s.commands.rerunAfterBoot();
   assert.deepEqual(s.fake.written.map((w) => [w.terminalId, w.data.length]), [["fits", 65_536]]);
 });
@@ -412,4 +416,251 @@ test("a busy terminal skips only the command recorded for that thread and termin
   earlierRecord(s.recordPath);
   await s.commands.rerunAfterBoot();
   assert.deepEqual(s.fake.written.map((w) => w.terminalId), ["term-1", "term-2"]);
+});
+
+/** Adds terminal term-2, whose shell 300 runs leader 301 for 10 minutes. */
+function addLeader(s: ReturnType<typeof setup>, leader: { comm?: string; shellComm?: string; argv?: string[]; cmdline?: string | Buffer; cwd?: string | Buffer }) {
+  s.proc.add({ pid: 300, comm: leader.shellComm ?? "bash", pgrp: 300, tpgid: 301, startTicks: 100 });
+  s.proc.add({ pid: 301, comm: leader.comm ?? "node", pgrp: 301, tpgid: 301, startTicks: (UPTIME - 600) * 100, argv: leader.argv, cmdline: leader.cmdline, cwd: leader.cwd ?? "/home/t3/projects/app" });
+  s.fake.terminals.push(terminal("thread-2", "term-2", 300));
+}
+
+test("records npm's rewritten title as its words, and skips another program's title, logging only its comm", async () => {
+  const npm = setup();
+  addLeader(npm, { comm: "npm run dev", cmdline: "npm run dev\0\0\0\0\0\0\0\0\0\0\0\0" });
+  await npm.commands.record(new AbortController().signal);
+  assert.deepEqual(npm.record()!.terminals.map((t) => t.argv), [["npm", "run", "dev"], ["npm", "run", "dev"]]);
+
+  const other = setup();
+  addLeader(other, { comm: "postgres", cmdline: "postgres: writer --password=hunter2\0\0\0\0" });
+  await other.commands.record(new AbortController().signal);
+  assert.deepEqual(other.record()!.terminals.map((t) => t.terminalId), ["term-1"]);
+  assert.deepEqual(other.logs, ["skipped terminal term-2, whose program postgres rewrote its title", "recorded 1 terminal command for the next fresh boot"]);
+});
+
+test("skips a command whose cmdline or folder isn't UTF-8, without logging either", async () => {
+  for (const leader of [
+    { cmdline: Buffer.concat([Buffer.from("node\0caf"), Buffer.from([0xe9]), Buffer.from("\0")]) },
+    { argv: ["node", "x.js"], cwd: Buffer.concat([Buffer.from("/home/t3/caf"), Buffer.from([0xe9])]) },
+  ]) {
+    const s = setup();
+    addLeader(s, leader);
+    await s.commands.record(new AbortController().signal);
+    assert.deepEqual(s.record()!.terminals.map((t) => t.terminalId), ["term-1"]);
+    assert.equal(s.logs[0], "skipped terminal term-2, whose program node has a command line or folder that isn't UTF-8");
+  }
+});
+
+test("skips a command whose argv or folder has a C0 or C1 control character, a newline or DEL, without logging it", async () => {
+  for (const leader of [
+    { argv: ["node", "-e", "a\nb"] },
+    { argv: ["node", "x\ty"] },
+    { argv: ["node", "\u001b[31m"] },
+    { argv: ["node", "\u009b31m"] },
+    { argv: ["node", "x\u007f"] },
+    { argv: ["node", "x\ry"] },
+    { argv: ["node", "x.js"], cwd: "/home/t3/a\nb" },
+  ]) {
+    const s = setup();
+    addLeader(s, leader);
+    await s.commands.record(new AbortController().signal);
+    assert.deepEqual(s.record()!.terminals.map((t) => t.terminalId), ["term-1"], JSON.stringify(leader));
+    assert.equal(s.logs[0], "skipped terminal term-2, whose command has control characters");
+  }
+  const s = setup();
+  addLeader(s, { argv: ["node", "caf\u00e9 \u00a0 \u{1f600}"] });
+  await s.commands.record(new AbortController().signal);
+  assert.equal(s.record()!.terminals.length, 2, "characters past the C1 range are fine");
+});
+
+test("in a fish shell, skips a command with a backslash in an argument or its folder, which bash keeps", async () => {
+  for (const leader of [{ argv: ["grep", "a\\.b"] }, { argv: ["node", "x.js"], cwd: "/home/t3/a\\b" }]) {
+    const fish = setup();
+    addLeader(fish, { ...leader, shellComm: "fish" });
+    await fish.commands.record(new AbortController().signal);
+    assert.deepEqual(fish.record()!.terminals.map((t) => t.terminalId), ["term-1"]);
+    assert.equal(fish.logs[0], "skipped terminal term-2, whose fish shell would read a backslash in its command differently");
+    const bash = setup();
+    addLeader(bash, leader);
+    await bash.commands.record(new AbortController().signal);
+    assert.equal(bash.record()!.terminals.length, 2);
+  }
+  const fish = setup();
+  addLeader(fish, { argv: ["npm", "run", "dev"], shellComm: "fish" });
+  await fish.commands.record(new AbortController().signal);
+  assert.equal(fish.record()!.terminals.length, 2);
+});
+
+test("a rerun goes back to the recorded folder first, quoting an odd one", async () => {
+  const s = setup();
+  s.fake.terminals = [];
+  const odd = { threadId: "t", terminalId: "odd", cwd: "/home/t3/my app/it's $(here)", argv: ["make", "watch"] };
+  writeFileSync(s.recordPath, JSON.stringify({ bootId: "boot-old", recordedAt: AN_HOUR_AGO, terminals: [odd] }));
+  await s.commands.rerunAfterBoot();
+  assert.deepEqual(s.fake.written.map((w) => w.data), [`cd -- '/home/t3/my app/it'"'"'s $(here)' && make watch\r`]);
+  assert.deepEqual(s.fake.opened.map((o) => o.cwd), ["/home/t3/my app/it's $(here)"]);
+});
+
+test("a recorded command with a control character in its argv or folder doesn't run again", async () => {
+  const s = setup();
+  s.fake.terminals = [];
+  const good = { threadId: "t", terminalId: "good", cwd: "/home/t3", argv: ["make", "watch"] };
+  const bad = [
+    { ...good, terminalId: "nl", argv: ["echo", "a\nb"] },
+    { ...good, terminalId: "c1", argv: ["echo", "\u009b"] },
+    { ...good, terminalId: "cwd", cwd: "/home/t3/\u0003" },
+    { ...good, terminalId: "surrogate", argv: ["echo", "\ud800"] },
+  ];
+  writeFileSync(s.recordPath, JSON.stringify({ bootId: "boot-old", recordedAt: AN_HOUR_AGO, terminals: [...bad, good] }));
+  await s.commands.rerunAfterBoot();
+  assert.deepEqual(s.fake.written.map((w) => w.terminalId), ["good"]);
+  assert.deepEqual(s.fake.opened.map((o) => o.terminalId), ["good"]);
+  for (const id of ["nl", "c1", "cwd", "surrogate"]) {
+    assert.ok(s.logs.includes(`the command in terminal ${id} has characters a terminal can't take, so it doesn't run again`), id);
+  }
+});
+
+test("a write T3 refuses logs only the error's tag", async () => {
+  const s = setup();
+  s.fake.terminals = [];
+  earlierRecord(s.recordPath);
+  const open = s.fake.t3.operate.bind(s.fake.t3);
+  s.fake.t3.operate = (fn) => open((ops) => fn({ ...ops, write: async () => Promise.reject(new T3CallError("TerminalNotRunningError", "terminal npm run dev --token=abc isn't running")) }));
+  await s.commands.rerunAfterBoot();
+  assert.ok(s.logs.includes("rerunning the command in terminal term-1 failed: TerminalNotRunningError"));
+  assert.ok(!s.logs.join("\n").includes("abc"));
+});
+
+test("an error that isn't T3's logs as an unknown error", async () => {
+  const s = setup();
+  s.fake.terminals = [];
+  earlierRecord(s.recordPath);
+  const open = s.fake.t3.operate.bind(s.fake.t3);
+  s.fake.t3.operate = (fn) => open((ops) => fn({ ...ops, open: async () => Promise.reject(new Error("folder /home/t3/secret")) }));
+  await s.commands.rerunAfterBoot();
+  assert.ok(s.logs.includes("rerunning the command in terminal term-1 failed: unknown error"));
+  assert.ok(!s.logs.join("\n").includes("secret"));
+});
+
+test("a record over 7 days old doesn't run again and is removed, and one exactly 7 days old runs", async () => {
+  const old = setup();
+  earlierRecord(old.recordPath);
+  const doc = JSON.parse(readFileSync(old.recordPath, "utf8"));
+  writeFileSync(old.recordPath, JSON.stringify({ ...doc, recordedAt: NOW - 7 * 86_400_000 - 1 }));
+  await old.commands.rerunAfterBoot();
+  assert.equal(old.fake.operateCalls, 0);
+  assert.equal(existsSync(old.recordPath), false);
+  assert.deepEqual(old.logs, ["the 2 recorded terminal commands are over 7 days old, so they don't run again"]);
+
+  const edge = setup();
+  edge.fake.terminals = [];
+  writeFileSync(edge.recordPath, JSON.stringify({ ...doc, recordedAt: NOW - 7 * 86_400_000 }));
+  await edge.commands.rerunAfterBoot();
+  assert.equal(edge.fake.written.length, 2);
+
+  const missing = setup();
+  const { recordedAt: _, ...noTime } = doc;
+  writeFileSync(missing.recordPath, JSON.stringify(noTime));
+  await missing.commands.rerunAfterBoot();
+  assert.equal(missing.fake.operateCalls, 0, "a record with no time counts as old");
+});
+
+test("a drain while the rerun waits for T3 keeps the earlier boot's record and stops the rerun", async () => {
+  // A retry every 3 s, so the rerun stops within the test only if the drain cuts its wait short.
+  const s = setup({ t3WaitMs: 60_000, t3RetryMs: 3_000 });
+  s.fake.unreachable = Infinity;
+  earlierRecord(s.recordPath);
+  const before = readFileSync(s.recordPath, "utf8");
+  const started = Date.now();
+  const rerun = s.commands.rerunAfterBoot();
+  await new Promise((r) => setTimeout(r, 30));
+  await s.commands.record(new AbortController().signal);
+  await rerun;
+  assert.ok(Date.now() - started < 1_000, "the rerun stops at once");
+  assert.equal(readFileSync(s.recordPath, "utf8"), before);
+  assert.equal(s.fake.listCalls, 0, "the drain records nothing");
+  assert.deepEqual(s.logs, [
+    "the terminal commands recorded before the last fresh boot haven't run again yet, so this sleep keeps them",
+    "a sleep began before T3 answered, so the recorded terminal commands wait for the next fresh boot",
+  ]);
+  // The next fresh boot reruns them.
+  s.fake.unreachable = 0;
+  s.fake.terminals = [];
+  const next = createTerminalCommands({ recordPath: s.recordPath, configPath: s.configPath, bootId: "boot-c", procRoot: s.proc.root, t3: s.fake.t3, clock: () => NOW, t3RetryMs: 5, log: () => {} });
+  await next.rerunAfterBoot();
+  assert.equal(s.fake.written.length, 2);
+});
+
+test("a drain while the rerun's first list is in flight stops the rerun before it removes the record", async () => {
+  const s = setup();
+  s.fake.terminals = [];
+  earlierRecord(s.recordPath);
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let listing!: () => void;
+  const listStarted = new Promise<void>((r) => (listing = r));
+  const open = s.fake.t3.operate.bind(s.fake.t3);
+  s.fake.t3.operate = (fn) => open((ops) => fn({ ...ops, list: async () => (listing(), await held, ops.list()) }));
+  const rerun = s.commands.rerunAfterBoot();
+  await listStarted;
+  await s.commands.record(new AbortController().signal);
+  release();
+  await rerun;
+  assert.equal(existsSync(s.recordPath), true);
+  assert.equal(s.logs.at(-1), "a sleep began before T3 answered, so the recorded terminal commands wait for the next fresh boot");
+  assert.deepEqual(s.fake.opened, []);
+  assert.deepEqual(s.fake.written, []);
+});
+
+test("a drain with rerunCommands turned off while the rerun waits for T3 removes the record and stops the rerun", async () => {
+  const s = setup({ t3WaitMs: 5_000 });
+  s.fake.unreachable = Infinity;
+  earlierRecord(s.recordPath);
+  const rerun = s.commands.rerunAfterBoot();
+  await new Promise((r) => setTimeout(r, 30));
+  writeFileSync(s.configPath, JSON.stringify({ rerunCommands: false }));
+  const started = Date.now();
+  await s.commands.record(new AbortController().signal);
+  s.fake.unreachable = 0;
+  await rerun;
+  assert.ok(Date.now() - started < 1_000);
+  assert.equal(existsSync(s.recordPath), false);
+  assert.deepEqual(s.fake.written, []);
+});
+
+test("a drain after the rerun began records as usual", async () => {
+  const s = setup();
+  s.fake.terminals = [];
+  earlierRecord(s.recordPath);
+  await s.commands.rerunAfterBoot();
+  s.fake.terminals = [terminal("thread-1", "term-1", 100)];
+  await s.commands.record(new AbortController().signal);
+  assert.equal(s.record()!.bootId, BOOT);
+});
+
+test("the rerun removes the record only while it still holds the boot it read", async () => {
+  const s = setup();
+  s.fake.terminals = [];
+  earlierRecord(s.recordPath);
+  const other = { bootId: "boot-other", recordedAt: AN_HOUR_AGO, terminals: [] };
+  s.fake.onOperate = () => writeFileSync(s.recordPath, JSON.stringify(other));
+  await s.commands.rerunAfterBoot();
+  assert.equal(s.fake.written.length, 2);
+  assert.deepEqual(s.record(), other);
+});
+
+test("shellQuote keeps plain words and single-quotes the rest, $() and backticks included", () => {
+  assert.equal(shellQuote("--port=3000"), "--port=3000");
+  assert.equal(shellQuote("/home/t3/app"), "/home/t3/app");
+  assert.equal(shellQuote("$(rm -rf ~)"), "'$(rm -rf ~)'");
+  assert.equal(shellQuote("`id`"), "'`id`'");
+  assert.equal(shellQuote("it's"), `'it'"'"'s'`);
+  assert.equal(shellQuote(""), "''");
+  assert.equal(shellQuote("café \u{1f600}"), "'café \u{1f600}'");
+});
+
+test("shellQuote refuses control characters, newlines and text that isn't valid UTF-16", () => {
+  for (const arg of ["a\nb", "a\rb", "\u0000", "\t", "\u001b[A", "\u007f", "\u0085", "\u009b", "\ud800", "x\udc00"]) {
+    assert.throws(() => shellQuote(arg), /characters a terminal can't take/, JSON.stringify(arg));
+  }
 });
