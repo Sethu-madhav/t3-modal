@@ -121,6 +121,26 @@ describe("notices", () => {
     expect(shown[0]!.body).toContain("rolls over in 1 minute.");
   });
 
+  test("3 failed sleeps in a row notify once, and a new run notifies again", () => {
+    const n = notices();
+    n.observeMachines([machine({ sleepFailures: 2 })]);
+    n.observeMachines([machine({})]);
+    expect(shown).toEqual([]);
+
+    n.observeMachines([machine({ sleepFailures: 3 })]);
+    n.observeMachines([machine({ sleepFailures: 3 })]);
+    n.observeMachines([machine({ sleepFailures: 3 })]);
+    notices().observeMachines([machine({ sleepFailures: 4 })]);
+    expect(shown).toHaveLength(1);
+    expect(shown[0]!.title).toBe("Sleeps keep failing");
+    expect(shown[0]!.body).toContain("dev");
+
+    const later = notices();
+    later.observeMachines([machine({ sleepFailures: 0 })]);
+    later.observeMachines([machine({ sleepFailures: 3 })]);
+    expect(shown).toHaveLength(2);
+  });
+
   test("a wake that fell back to the previous image notifies once for that sandbox", () => {
     const n = notices();
     n.observeMachines([machine({ restoredFromPrevious: true, sandboxId: null, power: "starting" })]);

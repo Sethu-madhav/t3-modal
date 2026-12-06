@@ -147,6 +147,7 @@ class Machine:
     memory_chain_started_at: int | None = None  # ms since epoch of the first memory snapshot since the last fresh boot
     boot_credentials: dict[str, int] | None = None  # each credential kind's set time at the last fresh boot
     memory_fallbacks: int = 0  # memory snapshots and restores that failed in a row, for the laptop's notification at 3
+    sleep_failures: int = 0  # sleeps in a row that saved nothing, takeovers included, for the laptop's notification at 3
     disk_saved: bool = False  # this stopping mark's disk image is already recorded, so a replay skips snapshot_filesystem
     rerun_commands: bool = True  # a fresh boot reruns the commands recorded in T3's terminals (§4.4)
 
@@ -188,6 +189,7 @@ class Machine:
             "memoryChainStartedAt": self.memory_chain_started_at,
             "bootCredentials": None if self.boot_credentials is None else dict(self.boot_credentials),
             "memoryFallbacks": self.memory_fallbacks,
+            "sleepFailures": self.sleep_failures,
             "diskSaved": self.disk_saved,
             "rerunCommands": self.rerun_commands,
         }
@@ -230,6 +232,7 @@ class Machine:
             memory_chain_started_at=doc.get("memoryChainStartedAt"),
             boot_credentials=None if doc.get("bootCredentials") is None else dict(doc["bootCredentials"]),
             memory_fallbacks=doc.get("memoryFallbacks", 0),
+            sleep_failures=doc.get("sleepFailures", 0),
             disk_saved=doc.get("diskSaved", False),
             rerun_commands=doc.get("rerunCommands", True),
         )
@@ -368,6 +371,7 @@ def slept(m: Machine, *, image: Image, now_ms: int, last_sleep: LastSleep | None
         restored_from_previous=False,
         memory_snapshot_id=None,
         memory_chain_started_at=None,
+        sleep_failures=0,
         disk_saved=False,
         sleep_op_id=None,
         sleep_sequence=None,
@@ -436,6 +440,7 @@ def memory_slept(m: Machine, *, snapshot_id: str, now_ms: int, last_sleep: LastS
         memory_snapshot_id=snapshot_id,
         memory_chain_started_at=now_ms if m.memory_chain_started_at is None else m.memory_chain_started_at,
         memory_fallbacks=0,
+        sleep_failures=0,
         disk_saved=False,
         sleep_op_id=None,
         sleep_sequence=None,
@@ -461,6 +466,7 @@ def memory_sleep_failed(m: Machine, *, now_ms: int, last_sleep: LastSleep | None
         memory_snapshot_id=None,
         memory_chain_started_at=None,
         memory_fallbacks=m.memory_fallbacks + 1,
+        sleep_failures=0,
         disk_saved=False,
         sleep_op_id=None,
         sleep_sequence=None,
@@ -481,7 +487,15 @@ def sleep_failed(m: Machine) -> Machine:
     """The sleep saved nothing, so the sandbox keeps running."""
     if m.power != "stopping":
         raise IllegalTransition(f"machine {m.id} is {m.power}, not stopping")
-    return replace(m, power="running", stopping_since=None, disk_saved=False, sleep_op_id=None, sleep_sequence=None)
+    return replace(
+        m,
+        power="running",
+        stopping_since=None,
+        disk_saved=False,
+        sleep_op_id=None,
+        sleep_sequence=None,
+        sleep_failures=m.sleep_failures + 1,
+    )
 
 
 def checkpointing(m: Machine, *, now_ms: int) -> Machine:

@@ -212,3 +212,23 @@ def test_last_sleep_op_id_is_recorded_on_sleep_cleared_on_terminate_and_defaults
         id="m_1", name="dev", size="default", t3_version="0.1.10", power="stopping", last_sleep_op_id="op_sleep_1"
     )
     assert terminated(m_with_prev, now_ms=8_000).last_sleep_op_id is None
+
+
+def test_a_sleep_that_saves_the_disk_resets_sleep_failures_and_older_files_default_to_0():
+    from t3modal_controller.machines import memory_sleep_failed, memory_slept, sleep_failed, slept, stopping
+
+    m = a_running_machine()
+    for _ in range(2):
+        m = sleep_failed(stopping(m, sandbox_id="sb-1", now_ms=6_000, op_id="op_sleep", sequence=1))
+    assert m.sleep_failures == 2
+    m_stopping = stopping(m, sandbox_id="sb-1", now_ms=6_000, op_id="op_sleep", sequence=1)
+
+    assert slept(m_stopping, image=Image(id="im-1", kind="sleep", taken_at=7_000), now_ms=7_000).sleep_failures == 0
+    assert memory_slept(m_stopping, snapshot_id="sn-1", now_ms=7_000).sleep_failures == 0
+    assert memory_sleep_failed(m_stopping, now_ms=7_000).sleep_failures == 0
+
+    doc = m.to_json()
+    assert doc["sleepFailures"] == 2
+    assert Machine.from_json(doc) == m
+    del doc["sleepFailures"]
+    assert Machine.from_json(doc).sleep_failures == 0

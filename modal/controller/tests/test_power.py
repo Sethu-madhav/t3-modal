@@ -258,6 +258,29 @@ def test_a_failed_snapshot_keeps_the_sandbox_running_and_fails_the_sleep(client,
     assert cloud.terminated == []
 
 
+def test_a_failed_sleep_adds_1_to_sleep_failures(client, cloud):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    assert machine(client, machine_id)["sleepFailures"] == 0
+    cloud.snapshot_error = RuntimeError("snapshot timed out")
+
+    for _ in range(3):
+        sleep(client, machine_id, secret, sandbox_id)
+
+    assert machine(client, machine_id)["sleepFailures"] == 3
+
+
+def test_a_sleep_that_saves_the_disk_resets_sleep_failures(client, cloud):
+    machine_id, secret, sandbox_id, _ = a_running_machine(client)
+    cloud.snapshot_error = RuntimeError("snapshot timed out")
+    sleep(client, machine_id, secret, sandbox_id)
+    sleep(client, machine_id, secret, sandbox_id)
+    cloud.snapshot_error = None
+
+    sleep(client, machine_id, secret, sandbox_id)
+
+    assert machine(client, machine_id)["sleepFailures"] == 0
+
+
 def test_a_sleep_whose_state_write_fails_keeps_the_sandbox_and_reports_the_image(tmp_path):
     cloud = FakeCloud()
     # The create writes twice and the start of the sleep once, so the write after the snapshot fails.

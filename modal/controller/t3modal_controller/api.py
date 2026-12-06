@@ -86,7 +86,7 @@ def signed_path(scope: dict[str, Any]) -> str:
 
 def machine_view(m) -> dict[str, Any]:
     doc = m.to_json()
-    keys = ("id", "name", "size", "pendingSize", "power", "sandboxId", "endpoints", "images", "failedImages", "restoredFromPrevious", "stoppedAt", "error", "lastHeartbeatAt", "nextDueAt", "keepAwakeUntil", "memoryFallbacks", "lastSleep", "lastSleepOpId", "rerunCommands")
+    keys = ("id", "name", "size", "pendingSize", "power", "sandboxId", "endpoints", "images", "failedImages", "restoredFromPrevious", "stoppedAt", "error", "lastHeartbeatAt", "nextDueAt", "keepAwakeUntil", "memoryFallbacks", "sleepFailures", "lastSleep", "lastSleepOpId", "rerunCommands")
     # The latest time the machine rolls over, even if an agent is working. The laptop warns 20 minutes before (§9.6).
     return {**{k: doc[k] for k in keys}, "rolloverAt": rollover_at(m)}
 

@@ -296,6 +296,20 @@ def test_a_takeover_whose_snapshot_fails_leaves_the_sandbox_running_and_tries_ag
     assert c.machine(machine_id)["sandboxId"] == "sb-2"
 
 
+def test_a_failed_takeover_counts_as_a_failed_sleep(tmp_path):
+    c = Controllers(tmp_path)
+    machine_id, _, _, _ = a_running_machine(c.client)
+    c.cloud.rollover_result = "too_old"
+    c.cloud.snapshot_error = RuntimeError("snapshot failed")
+
+    c.now_ms = NOW_MS + TAKEOVER
+    for _ in range(3):
+        c.tick()
+        c.now_ms += MINUTE
+
+    assert c.machine(machine_id)["sleepFailures"] == 3
+
+
 def test_a_takeover_image_replaces_the_older_checkpoints_as_a_sleeps_image_does(tmp_path):
     c = Controllers(tmp_path)
     machine_id, _, _, _ = a_running_machine(c.client)
