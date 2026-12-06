@@ -158,7 +158,13 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
         return json(200, session);
       }
 
-      return json(200, { echo: { method: req.method, path: url.pathname, query: url.search, body } });
+      const echo = { echo: { method: req.method, path: url.pathname, query: url.search, body } };
+      if (url.searchParams.get("fake_gzip") === "1") {
+        // T3 compresses large answers, so the proxy must not pass on an encoding fetch already undid.
+        const headers = new Headers([["Content-Type", "application/json"], ["Content-Encoding", "gzip"], ...cookies()]);
+        return new Response(Bun.gzipSync(JSON.stringify(echo)), { status: 200, headers });
+      }
+      return json(200, echo);
     },
     websocket: {
       // The proxy sends no keepalive pings upstream, and nor does this fake.

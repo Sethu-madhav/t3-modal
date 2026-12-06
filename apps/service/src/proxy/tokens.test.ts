@@ -242,4 +242,48 @@ describe("proxy tokens", () => {
     expect(await MemorySecrets.prototype.get.call(secrets, "machine:m_a:proxy-tokens")).toBe("[]");
     expect(logs).toEqual([]);
   });
+
+  test("verify reads the Keychain once per machine, and pairing and revoking keep that copy current", async () => {
+    class CountingSecrets extends MemorySecrets {
+      gets = 0;
+      override async get(k: string) {
+        this.gets += 1;
+        return super.get(k);
+      }
+    }
+    const secrets = new CountingSecrets();
+    const { tokens } = makeTokens(secrets);
+    const first = (await tokens.redeem("m_a", tokens.newPairingCode("m_a").code))!;
+    const readsAfterPairing = secrets.gets;
+
+    for (let i = 0; i < 5; i += 1) expect(await tokens.verify("m_a", first)).toBe(true);
+    const second = (await tokens.redeem("m_a", tokens.newPairingCode("m_a").code))!;
+    expect(await tokens.verify("m_a", second)).toBe(true);
+    expect(secrets.gets).toBe(readsAfterPairing);
+
+    await tokens.revoke("m_a");
+    const readsAfterRevoke = secrets.gets;
+    expect(await tokens.verify("m_a", first)).toBe(false);
+    expect(await tokens.verify("m_a", second)).toBe(false);
+    expect(secrets.gets).toBe(readsAfterRevoke);
+  });
+
+  test("after a restart, verify reads the Keychain once and then answers from memory", async () => {
+    class CountingSecrets extends MemorySecrets {
+      gets = 0;
+      override async get(k: string) {
+        this.gets += 1;
+        return super.get(k);
+      }
+    }
+    const secrets = new CountingSecrets();
+    const first = makeTokens(secrets);
+    const token = (await first.tokens.redeem("m_a", first.tokens.newPairingCode("m_a").code))!;
+    const restarted = makeTokens(secrets);
+    secrets.gets = 0;
+
+    for (let i = 0; i < 5; i += 1) expect(await restarted.tokens.verify("m_a", token)).toBe(true);
+
+    expect(secrets.gets).toBe(1);
+  });
 });

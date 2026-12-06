@@ -46,6 +46,7 @@ import { StateStore } from "../state/index.ts";
 import {
   AgentWorkingError,
   DAEMON_POLL_MS,
+  MachineAsleepError,
   MachineNotFoundError,
   MachineRuntime,
   MachineValidationError,
@@ -839,6 +840,34 @@ describe("MachineRuntime", () => {
     await expect(makeRuntime().daemonTarget("dev")).rejects.toThrow(/no in-memory daemon endpoint/);
     await secrets.delete(secretKeys.machineSecret(created.id));
     await expect(runtime.daemonTarget("dev")).rejects.toThrow(/machine secret .* is missing/);
+  });
+
+  test("t3Upstream gives a running machine's T3 endpoint and upstream token, and calls any other machine asleep", async () => {
+    const runtime = makeRuntime();
+    const created = await runtime.create({ name: "dev" });
+
+    const upstream = await runtime.t3Upstream(created.id);
+    expect(upstream.endpoint.url).toMatch(/^https:\/\/t3-/);
+    expect(upstream.endpoint.token).not.toBe("");
+    expect(upstream.upstreamToken).toBe((await secrets.get(secretKeys.upstreamToken(created.id)))!);
+    await expect(runtime.t3Upstream("nope")).rejects.toThrow(MachineNotFoundError);
+
+    // A runtime that never saw the machine running can't reach it either.
+    const fresh = makeRuntime().t3Upstream(created.id);
+    await expect(fresh).rejects.toThrow(MachineAsleepError);
+    await expect(fresh).rejects.toThrow('dev is asleep. Run "t3modal wake dev", then try again.');
+
+    await cloud.terminate(created.id);
+    await runtime.pollControllerOnce();
+    await expect(runtime.t3Upstream(created.id)).rejects.toThrow(MachineAsleepError);
+  });
+
+  test("t3Upstream refuses a running machine whose upstream token is missing", async () => {
+    const runtime = makeRuntime();
+    const created = await runtime.create({ name: "dev" });
+    await secrets.delete(secretKeys.upstreamToken(created.id));
+
+    await expect(runtime.t3Upstream(created.id)).rejects.toThrow(/upstream T3 token for dev is missing/);
   });
 
   test("60 s controller polling is not starved by 5 s daemon polling and overlapping polls serialize", async () => {

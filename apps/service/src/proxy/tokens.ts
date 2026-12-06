@@ -33,6 +33,8 @@ export class ProxyTokens {
   private readonly clock: () => number;
   private readonly log: (line: string) => void;
   private readonly codes = new Map<string, { machineId: string; expiresAt: number }>();
+  /** Each machine's hashes as last read or written, so verify doesn't read the Keychain on every request. */
+  private readonly cache = new Map<string, readonly string[]>();
   /** The last write to each machine's entry, so two writes never read the same list. */
   private readonly writes = new Map<string, Promise<unknown>>();
 
@@ -69,9 +71,10 @@ export class ProxyTokens {
     }
     const token = randomSecret();
     await this.serialize(machineId, async () => {
-      const hashes = await this.load(machineId);
-      hashes.push(sha256Hex(token));
+      const hashes = [...(await this.load(machineId)), sha256Hex(token)];
       await this.secrets.set(secretKeys.proxyTokens(machineId), JSON.stringify(hashes));
+      // Only a saved hash reaches memory.
+      this.cache.set(machineId, hashes);
     });
     return token;
   }
@@ -113,6 +116,7 @@ export class ProxyTokens {
         result = { removed: 0, corrupt: true };
       }
       await this.secrets.delete(key);
+      this.cache.set(machineId, []);
       return result;
     });
   }
@@ -124,7 +128,17 @@ export class ProxyTokens {
     return next;
   }
 
-  private async load(machineId: string): Promise<string[]> {
+  private async load(machineId: string): Promise<readonly string[]> {
+    const cached = this.cache.get(machineId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const hashes = await this.read(machineId);
+    this.cache.set(machineId, hashes);
+    return hashes;
+  }
+
+  private async read(machineId: string): Promise<readonly string[]> {
     const key = secretKeys.proxyTokens(machineId);
     const raw = await this.secrets.get(key);
     if (raw === null) {
