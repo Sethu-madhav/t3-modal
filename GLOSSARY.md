@@ -70,6 +70,16 @@ _Avoid_: Agent, watchdog
 What the laptop saved of a machine's T3 environment before it slept, used to answer T3 Code while the machine sleeps.
 _Avoid_: Snapshot, cache, recording
 
+### Pairing
+
+**Pairing link**:
+A link that pairs one T3 Code install with one machine when the user pastes it into T3 Code. It works once and lasts 15 minutes.
+_Avoid_: Pairing URL, invite link, pairing code (for the whole link)
+
+**Proxy token**:
+The token a T3 Code install receives when it pairs with a machine through t3modal. It keeps working until the user revokes it or deletes the machine.
+_Avoid_: Access token, bearer token, upstream token (that is the machine's own T3 token)
+
 ### Agents
 
 **Agent**:
