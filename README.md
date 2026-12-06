@@ -51,16 +51,16 @@ What a machine costs while it is awake:
 
 - An agent waits on the model's API for most of a turn. A machine that averages 0.3 cores and 2 GiB costs about $0.09 an hour.
 - After 5 idle minutes the machine goes into standby, which costs about $0.06 an hour at the request. After 1 hour of standby it sleeps.
-- A machine you forget about while it is idle costs about $0.07, and then it sleeps on its own.
+- A machine you forget about while it is idle costs about $0.06 for its 5 idle minutes and 1 hour of standby, and then it sleeps on its own.
 - These keep a machine awake: an agent that is working, a process using more than 0.5 cores, and a keep-awake on the daemon. CPU load holds a machine for at most 30 minutes after its last use.
-- A `default` machine that something keeps busy at its full limit costs $18.24 a day. One held in standby all month costs about $43.
+- A `default` machine that something keeps busy at its full limit costs $18.23 a day. One held in standby all month costs about $43.
 
 The budget:
 
 - The monthly budget is $20 by default. Set it with `t3modal budget <usd>`.
 - The service shows a notification at 80% of the budget.
 - At 100% the controller refuses new wakes, including the wake that follows a rollover. `t3modal wake <name> --force` wakes a machine anyway.
-- A machine that is already awake keeps running. Modal ends a sandbox after 24 hours, and the controller refuses the wake after its rollover. So one machine can run up to 1 day past the budget, which is $18.24 for a busy `default` machine.
+- A machine that is already awake keeps running. Modal ends a sandbox after 24 hours, and the controller refuses the wake after its rollover. So one machine can run up to 1 day past the budget, which is $18.23 for a busy `default` machine.
 
 Costs outside the budget:
 
