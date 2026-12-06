@@ -877,11 +877,26 @@ describe("MCP server", () => {
     await until(() => logs.length === 1);
     expect(logs[0]).toStartWith("mcp: create_machine on dev ended in the background with an error:");
 
-    // No machine is named dev, so list_machines drops the entry.
+    // No machine is named dev, so list_machines reports the result once, then drops it.
+    expect(JSON.parse((await call("list_machines")).text)).toEqual({
+      machines: [],
+      endedBackgroundCalls: [
+        {
+          tool: "create_machine",
+          name: "dev",
+          endedAt: "2026-12-06T12:00:00.000Z",
+          ok: false,
+          message:
+            "The $20.00 monthly budget is reached, with $21.00 spent this month. Call create_machine with force true to create dev anyway.",
+        },
+      ],
+    });
     expect(JSON.parse((await call("list_machines")).text)).toEqual({ machines: [] });
     deps.setBudgetBlock(false);
     await deps.runtime.create({ name: "dev", size: "small" });
-    expect(JSON.parse((await call("list_machines")).text).machines[0].lastBackgroundCall).toBeUndefined();
+    const again = JSON.parse((await call("list_machines")).text);
+    expect(again.machines[0].lastBackgroundCall).toBeUndefined();
+    expect(again.endedBackgroundCalls).toBeUndefined();
 
     // A call by id finds a failed create kept under the name, and the delete drops what is left.
     deps.setBudgetBlock(true);
@@ -1003,6 +1018,29 @@ describe("McpServer on its own", () => {
       ok: false,
       message: "internal error",
     });
+  });
+
+  test("a result for a machine that left the list names it as the call did", async () => {
+    let listed: Record<string, unknown>[] = [];
+    const mcp = new McpServer({
+      waitMs: 1,
+      clock: () => Date.UTC(2026, 11, 6, 12, 0, 0),
+      callApi: async (method, path) => {
+        if (method === "GET" && path === "/machines/dev") {
+          return { status: 200, body: { id: "m_1", name: "dev" } };
+        }
+        if (method === "GET") {
+          return { status: 200, body: { machines: listed } };
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return { status: 200, body: { name: "dev", power: "running", size: "small", localUrl: "http://127.0.0.1:4773" } };
+      },
+    });
+    await toolCall(mcp, "wake_machine", { machine: "dev" });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(JSON.parse((await toolCall(mcp, "list_machines")).text).endedBackgroundCalls).toEqual([
+      { tool: "wake_machine", name: "dev", endedAt: "2026-12-06T12:00:00.000Z", ok: true, message: "Woke dev. It is awake at size small. T3 Code reaches it at http://127.0.0.1:4773." },
+    ]);
   });
 
   test("the background results keep the 100 newest machines", async () => {

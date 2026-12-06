@@ -273,7 +273,9 @@ export class McpServer {
     }
     if (tool === "list_machines") {
       const machines = answer.body.machines as Record<string, unknown>[];
-      return { ok, text: JSON.stringify({ machines: this.withBackground(machines) }) };
+      const ended = this.takeEndedElsewhere(machines);
+      const listed = { machines: this.withBackground(machines), ...(ended.length > 0 ? { endedBackgroundCalls: ended } : {}) };
+      return { ok, text: JSON.stringify(listed) };
     }
     if (tool === "delete_machine") {
       // A new machine may take the name, and must not hear about this one.
@@ -321,16 +323,24 @@ export class McpServer {
   }
 
   /**
-   * The machines with each one's last background result, found by id, or by name for a create.
-   * A result for a machine the list doesn't hold is dropped.
+   * The results kept for machines the list doesn't hold, which it then forgets. In practice that
+   * is a create that failed in the background, so its machine never existed.
    */
-  private withBackground(machines: Record<string, unknown>[]): Record<string, unknown>[] {
+  private takeEndedElsewhere(machines: Record<string, unknown>[]): Record<string, unknown>[] {
     const known = new Set(machines.flatMap((view) => [String(view.id), String(view.name)]));
-    for (const key of [...this.background.keys()]) {
+    const ended: Record<string, unknown>[] = [];
+    for (const [key, kept] of [...this.background.entries()]) {
       if (!known.has(key)) {
         this.background.delete(key);
+        const { tool, ...rest } = kept.result;
+        ended.push({ tool, name: kept.label, ...rest });
       }
     }
+    return ended;
+  }
+
+  /** The machines with each one's last background result, found by id, or by name for a create. */
+  private withBackground(machines: Record<string, unknown>[]): Record<string, unknown>[] {
     return machines.map((view) => {
       const kept = this.background.get(String(view.id)) ?? this.background.get(String(view.name));
       return kept === undefined ? view : { ...view, lastBackgroundCall: kept.result };
