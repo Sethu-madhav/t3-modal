@@ -219,7 +219,10 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
           ? await client.request<SettingsView>("GET", path)
           : await client.request<SettingsView>("PUT", path, { rerunCommands: change });
       io.stdout(`Rerun terminal commands after a fresh boot: ${settings.rerunCommands ? "on" : "off"}\n`);
-      if (change !== undefined) io.stdout("This applies from the machine's next fresh boot.\n");
+      if (change !== undefined) {
+        const underWay = settings.starting ? " The boot under way keeps the old setting." : "";
+        io.stdout(`This applies from the machine's next fresh boot.${underWay}\n`);
+      }
       return 0;
     }
 

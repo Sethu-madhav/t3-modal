@@ -2848,10 +2848,6 @@ function createTerminalCommands(opts) {
     removeIf(opts.bootId);
   }
   async function record(signal) {
-    if (!enabled()) {
-      waitingRerun?.abort();
-      return remove();
-    }
     const saved = load();
     if (saved !== null && saved.bootId !== opts.bootId) {
       waitingRerun?.abort();

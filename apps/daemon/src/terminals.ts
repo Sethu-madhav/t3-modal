@@ -120,10 +120,8 @@ export function createTerminalCommands(opts: TerminalCommandsOptions) {
    * aborts. Never throws: a failure logs one line and removes this boot's record.
    */
   async function record(signal: AbortSignal): Promise<void> {
-    if (!enabled()) {
-      waitingRerun?.abort();
-      return remove();
-    }
+    // Recording ignores the setting, which only decides whether a fresh boot reruns the record.
+    // So a setting turned back on applies from the next fresh boot, as one turned off does.
     const saved = load();
     if (saved !== null && saved.bootId !== opts.bootId) {
       // The rerun hasn't taken these commands yet. A new record would lose them, so the next fresh

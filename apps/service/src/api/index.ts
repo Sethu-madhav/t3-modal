@@ -156,6 +156,9 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
         const nameOrId = decodeSegment(settingsMatch[1]!);
         if (method === "GET") return jsonResponse(200, await opts.runtime.settings(nameOrId));
         const body = await readJsonObject(req, true);
+        if (Object.keys(body).some((key) => key !== "rerunCommands")) {
+          throw new BadRequestError("settings take only rerunCommands");
+        }
         if (typeof body.rerunCommands !== "boolean") {
           throw new BadRequestError("rerunCommands must be a boolean");
         }

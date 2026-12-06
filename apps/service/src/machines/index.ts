@@ -121,8 +121,11 @@ export class ResizeQueuedError extends Error {
   }
 }
 
-/** A machine's settings, from GET and PUT /machines/:name/settings. */
-export type SettingsView = { name: string; rerunCommands: boolean };
+/**
+ * A machine's settings, from GET and PUT /machines/:name/settings. starting is true while a boot is
+ * under way, which keeps the setting it started with.
+ */
+export type SettingsView = { name: string; rerunCommands: boolean; starting: boolean };
 
 export type ResizeView = MachineView & {
   wakeSkipped?: string;
@@ -582,7 +585,7 @@ export class MachineRuntime {
     const record = this.resolveRecord(nameOrId);
     const remote = change === undefined ? await this.cloud.status(record.id) : await this.cloud.setSettings(record.id, change);
     this.applyControllerMachine(remote);
-    return { name: record.name, rerunCommands: remote.rerunCommands ?? true };
+    return { name: record.name, rerunCommands: remote.rerunCommands ?? true, starting: remote.power === "starting" };
   }
 
   /** Deletes a machine, refusing while an agent works unless anyway is true (§9.8). */

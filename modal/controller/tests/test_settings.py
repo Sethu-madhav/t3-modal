@@ -52,14 +52,21 @@ def test_the_next_fresh_boot_gets_the_setting(tmp_path):
     assert [req["env"]["T3MODAL_RERUN_COMMANDS"] for req in cloud.created] == ["1", "0"]
 
 
-def test_a_state_file_from_before_the_setting_reruns_commands(tmp_path):
-    client, store, _ = make_client(tmp_path)
-    machine_id = create(client).json()["id"]
-    doc = store.get(machine_id).to_json()
+def test_a_state_file_from_before_the_setting_reads_as_on_and_its_next_boot_gets_1(tmp_path):
+    client, store, cloud = make_client(tmp_path)
+    created = create(client).json()
+    machine_id, secret = created["id"], created["machineSecret"]
+    path = store._dir / f"{machine_id}.json"
+    doc = json.loads(path.read_text())
     del doc["rerunCommands"]
-    from t3modal_controller.machines import Machine
+    path.write_text(json.dumps(doc))
 
-    assert Machine.from_json(doc).rerun_commands is True
+    assert client.get(f"/machines/{machine_id}", headers=AUTH).json()["rerunCommands"] is True
+    sandbox_id = client.get(f"/machines/{machine_id}", headers=AUTH).json()["sandboxId"]
+    body = json.dumps({"sandboxId": sandbox_id, "mode": "disk", "sequence": 1}).encode()
+    assert signed_request(client, machine_id, secret, "POST", f"/machines/{machine_id}/sleep", body).status_code == 202
+    assert client.post(f"/machines/{machine_id}/wake", json={}, headers=AUTH).status_code == 202
+    assert cloud.created[-1]["env"]["T3MODAL_RERUN_COMMANDS"] == "1"
 
 
 def test_a_settings_body_that_isnt_one_boolean_setting_gets_400_and_changes_nothing(tmp_path):

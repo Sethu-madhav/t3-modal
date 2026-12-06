@@ -812,13 +812,30 @@ describe("CLI commands against a live loopback local API", () => {
 
   test("settings shows that a machine reruns its terminal commands, which a machine from before the setting does too", async () => {
     expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    machines.set("m_1", { ...machines.get("m_1")!, rerunCommands: true });
     const c = captureIo();
     expect(await runCli(["settings", "dev"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
     expect(c.stdout()).toBe("Rerun terminal commands after a fresh boot: on\n");
-    machines.set("m_1", { ...machines.get("m_1")!, rerunCommands: true });
+    // A controller from before the setting answers with no rerunCommands key.
+    const { rerunCommands: _, ...older } = machines.get("m_1")!;
+    machines.set("m_1", older);
+    expect("rerunCommands" in machines.get("m_1")!).toBe(false);
     const again = captureIo();
     expect(await runCli(["settings", "dev"], { env: cliEnv(), io: again.io, clock: () => now })).toBe(0);
     expect(again.stdout()).toBe("Rerun terminal commands after a fresh boot: on\n");
+  });
+
+  test("a change while the machine starts says the boot under way keeps the old setting", async () => {
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    machines.set("m_1", { ...machines.get("m_1")!, power: "starting" });
+    const c = captureIo();
+    expect(await runCli(["settings", "dev", "--rerun-commands", "off"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+    expect(c.stdout()).toBe(
+      "Rerun terminal commands after a fresh boot: off\nThis applies from the machine's next fresh boot. The boot under way keeps the old setting.\n",
+    );
+    const shown = captureIo();
+    expect(await runCli(["settings", "dev"], { env: cliEnv(), io: shown.io, clock: () => now })).toBe(0);
+    expect(shown.stdout()).toBe("Rerun terminal commands after a fresh boot: off\n");
   });
 
   test("settings --rerun-commands off turns the reruns off from the next fresh boot, and on turns them back on", async () => {
@@ -855,6 +872,20 @@ describe("CLI commands against a live loopback local API", () => {
       expect(c.stderr()).toBe(message);
     }
     rmSync(noTokenEnv.T3MODAL_STATE_DIR, { recursive: true, force: true });
+  });
+
+  test("the local API refuses settings with a key other than rerunCommands, as the controller does", async () => {
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    for (const body of [{ rerunCommands: false, extra: 1 }, { extra: 1 }]) {
+      const res = await fetch(`http://127.0.0.1:${server!.port}/machines/dev/settings`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${apiToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "bad_request", message: "settings take only rerunCommands" });
+    }
+    expect(machines.get("m_1")!.rerunCommands).toBeUndefined();
   });
 
   test("the local API refuses settings whose rerunCommands isn't a boolean", async () => {
