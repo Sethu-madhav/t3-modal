@@ -14,6 +14,7 @@ import {
   DEFAULT_DRAIN_TIMEOUT_MS,
   DEFAULT_RECORD_TIMEOUT_MS,
   DEFAULT_IDLE_BEFORE_STANDBY_MS,
+  DEFAULT_POST_RETRY_DELAYS_MS,
   DEFAULT_STANDBY_MS,
   ROLLOVER_FORCED_MS,
   type SleepOptions,
@@ -589,6 +590,7 @@ test("while stopping, the daemon polls GET /ops/:opId with signed requests", asy
   );
 });
 
+// §6.6: The disk snapshot fails
 test("a failed snapshot restarts T3, resets the idle clock, returns to active, and retries after the next idle period", async () => {
   const ctrl = await fakeController({ opStatuses: [{ status: "running" }, { status: "failed", error: "snapshot timed out" }] });
   const s = await setup({ controller: ctrl, withSupervisor: true, memorySleep: false, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 } });
@@ -613,6 +615,7 @@ test("a failed snapshot restarts T3, resets the idle clock, returns to active, a
   assert.equal(JSON.parse(secondSleep.body.toString()).sequence, 2);
 });
 
+// §6.6: The controller is unreachable during a sleep
 test("POST /sleep retries transiently on 503 and recovers to active if it keeps failing", async () => {
   const ctrl = await fakeController({ sleepStatuses: [503, 202] });
   const s = await setup({ controller: ctrl, timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 }, opTimeoutMs: 60_000 });
@@ -631,6 +634,44 @@ test("POST /sleep retries transiently on 503 and recovers to active if it keeps 
   assert.equal(existsSync(s2.sup!.holdPath), false);
 });
 
+/** A controller URL whose port nothing listens on, as when the controller can't be reached. */
+async function unreachableController(): Promise<string> {
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return url;
+}
+
+const failedSleepRequests = (logs: string[]) => logs.filter((l) => l.startsWith("controller sleep request failed")).length;
+
+// §6.6: The controller is unreachable during a sleep
+test("a controller that can't be reached gets the sleep request 3 times, then the daemon returns to active and tries again after the next idle period", async () => {
+  const s = await setup({
+    controllerUrl: await unreachableController(),
+    withSupervisor: true,
+    memorySleep: false,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+  });
+  s.tr.db.close();
+
+  await s.advance(5_000);
+  await waitUntil(() => s.releaseCalls === 1 && s.sleeper.status().phase === "active");
+  assert.equal(failedSleepRequests(s.logs), 3);
+  assert.equal(existsSync(s.sup!.holdPath), false);
+
+  await s.advance(4_999);
+  assert.equal(failedSleepRequests(s.logs), 3);
+  await s.advance(1);
+  await waitUntil(() => failedSleepRequests(s.logs) === 6);
+});
+
+// §6.6: The controller is unreachable during a sleep
+test("the sleep request is tried again 2 s and then 4 s after a failure", () => {
+  assert.deepEqual(DEFAULT_POST_RETRY_DELAYS_MS, [2_000, 4_000]);
+});
+
+// §6.6: Ending the sandbox fails after the snapshot and state write
 test("if the sandbox stays alive past stoppingRecoveryMs after op done, the daemon restarts T3 and returns to active", async () => {
   const ctrl = await fakeController({ opStatuses: [{ status: "done", mode: "disk" }] });
   const s = await setup({
@@ -651,6 +692,31 @@ test("if the sandbox stays alive past stoppingRecoveryMs after op done, the daem
   assert.equal(existsSync(s.sup!.holdPath), false);
 });
 
+// §6.6: Ending the sandbox fails after the snapshot and state write
+test("by default the daemon recovers 5 minutes after a finished sleep whose sandbox didn't end", async () => {
+  const ctrl = await fakeController({ opStatuses: [{ status: "done", mode: "disk" }] });
+  const s = await setup({
+    controller: ctrl,
+    withSupervisor: true,
+    memorySleep: false,
+    timers: { idleBeforeStandbyMs: 5_000, standbyMs: 0, drainTimeoutMs: 20 },
+    opTimeoutMs: HOUR,
+    stoppingRecoveryMs: undefined,
+  });
+  s.tr.db.close();
+
+  await s.advance(5_000);
+  await waitUntil(() => ctrl.seen.filter((r) => r.method === "GET" && r.url === "/ops/op_1").length >= 2);
+  s.tr.clock.mono += 5 * 60_000 - 1;
+  const polls = ctrl.seen.length;
+  await waitUntil(() => ctrl.seen.length >= polls + 2);
+  assert.equal(s.sleeper.status().phase, "stopping");
+
+  s.tr.clock.mono += 1;
+  await waitUntil(() => s.releaseCalls === 1 && s.sleeper.status().phase === "active");
+});
+
+// §6.6: The controller crashes during an operation
 test("if the sleep operation stays running past opTimeoutMs, the daemon restarts T3 and returns to active", async () => {
   const ctrl = await fakeController({ opStatuses: [{ status: "running" }] });
   const s = await setup({
@@ -1036,6 +1102,7 @@ test("an idle sleep that comes due during the checkpoint hold waits and runs at 
   await s.ctrl.waitForRequest((r) => r.method === "POST" && r.url === "/machines/m_1/sleep");
 });
 
+// §6.6: A checkpoint's controller dies after the backup
 test("the checkpoint hold ends by itself after checkpointHoldMs in case the controller died", async () => {
   const s = await setup({ checkpointHoldMs: 60_000, timers: { drainTimeoutMs: 60_000 } });
   assert.equal(await s.sleeper.checkpointBackup(), "backed_up");
@@ -1046,6 +1113,7 @@ test("the checkpoint hold ends by itself after checkpointHoldMs in case the cont
   assert.deepEqual(s.sleeper.drain({}), { ok: true });
 });
 
+// §6.6: A checkpoint's controller dies after the backup
 test("the checkpoint hold lasts 10 minutes by default", async () => {
   const s = await setup({ timers: { drainTimeoutMs: 60_000 } });
   assert.equal(await s.sleeper.checkpointBackup(), "backed_up");
@@ -1350,6 +1418,7 @@ test("a forced rollover's backup that fails after the sleeper closed doesn't fal
   assert.equal(s.releaseCalls, 0);
 });
 
+// §6.6: The controller is unreachable during a sleep
 test("a forced rollover the controller refuses returns to active and starts again at the next tick", async () => {
   const ctrl = await fakeController({ sleepStatuses: [409] });
   const s = await setup({ controller: ctrl, startedAt: T0 - FORCED, timers: { drainTimeoutMs: 20 } });
@@ -1361,6 +1430,18 @@ test("a forced rollover the controller refuses returns to active and starts agai
   await s.advance(5_000);
   assert.equal(s.sleeper.status().phase, "draining");
   assert.equal(s.sleeper.status().drain?.sequence, 2);
+});
+
+// §6.6: The controller is unreachable during a sleep
+test("a forced rollover whose controller can't be reached returns to active and starts again at the next tick", async () => {
+  const s = await setup({ controllerUrl: await unreachableController(), startedAt: T0 - FORCED, timers: { drainTimeoutMs: 20 } });
+  s.tr.t3.threads = [runningThread("t1")];
+  await s.advance(5_000);
+  await waitUntil(() => failedSleepRequests(s.logs) === 3 && s.sleeper.status().phase === "active");
+
+  await s.advance(5_000);
+  assert.equal(s.sleeper.status().drain?.sequence, 2);
+  await waitUntil(() => failedSleepRequests(s.logs) === 6);
 });
 
 test("after a memory restore the rollover counts from the new start", async () => {

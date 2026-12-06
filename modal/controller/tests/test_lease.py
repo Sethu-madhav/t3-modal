@@ -97,6 +97,7 @@ def test_a_writer_that_waits_30_seconds_gives_up_without_writing():
     assert clock.now_ms - NOW_MS == 30_000
 
 
+# §6.6: The controller crashes during an operation
 def test_a_lease_2_minutes_old_is_taken_over_by_the_writer_that_claims_it_first():
     d, clock = FakeDict(), FakeClock()
     d.data["lock:m_1"] = {"owner": "old", "at": NOW_MS - 120_000}

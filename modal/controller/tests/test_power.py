@@ -105,6 +105,7 @@ def a_machine_with_two_sleep_images(client):
     return machine_id, secret
 
 
+# §6.6: A wake fails from `images[0]`
 def test_a_wake_whose_newest_image_fails_boots_the_older_one_and_sets_the_failed_one_aside(client, cloud):
     machine_id, _ = a_machine_with_two_sleep_images(client)
     cloud.silent_images.add("im-2")
@@ -121,6 +122,7 @@ def test_a_wake_whose_newest_image_fails_boots_the_older_one_and_sets_the_failed
     assert [i["id"] for i in m["failedImages"]] == ["im-2"]
 
 
+# §6.6: Every image fails to boot
 def test_a_wake_whose_images_all_fail_never_boots_the_base_image_and_keeps_them_all(client, cloud):
     machine_id, _ = a_machine_with_two_sleep_images(client)
     cloud.silent_images |= {"im-1", "im-2"}
@@ -141,6 +143,7 @@ def put_github(cloud):
     cloud.secrets["github"] = {"values": {"GH_TOKEN": "t", "GIT_USER_NAME": "n", "GIT_USER_EMAIL": "e"}, "setAt": NOW_MS}
 
 
+# §6.6: A credential Secret disappears during a wake
 def test_a_wake_that_meets_a_credential_secret_being_replaced_boots_the_newest_image_with_it(client, cloud):
     # A PUT /credentials deletes the Secret and creates it again, so a wake between the two finds it
     # gone. That says nothing about the image.
@@ -158,6 +161,7 @@ def test_a_wake_that_meets_a_credential_secret_being_replaced_boots_the_newest_i
     assert (m["failedImages"], m["restoredFromPrevious"]) == ([], False)
 
 
+# §6.6: A credential Secret disappears during a wake
 def test_a_wake_that_meets_a_deleted_credential_secret_boots_the_newest_image_without_it(client, cloud):
     machine_id, _ = a_machine_with_two_sleep_images(client)
     cloud.listed_but_gone = [{"github"}]
@@ -171,6 +175,7 @@ def test_a_wake_that_meets_a_deleted_credential_secret_boots_the_newest_image_wi
     assert ([i["id"] for i in m["images"]], m["failedImages"]) == (["im-2", "im-1"], [])
 
 
+# §6.6: A credential Secret disappears during a wake
 def test_a_wake_that_finds_a_credential_secret_gone_twice_fails_and_keeps_every_image(client, cloud):
     machine_id, _ = a_machine_with_two_sleep_images(client)
     cloud.listed_but_gone = [{"github"}, {"github"}]
@@ -242,6 +247,7 @@ def test_a_sleep_from_a_sandbox_that_is_not_current_is_refused(client, cloud):
     assert machine(client, machine_id)["power"] == "running"
 
 
+# §6.6: The disk snapshot fails
 def test_a_failed_snapshot_keeps_the_sandbox_running_and_fails_the_sleep(client, cloud):
     machine_id, secret, sandbox_id, _ = a_running_machine(client)
     cloud.snapshot_error = RuntimeError("snapshot timed out")
@@ -258,6 +264,7 @@ def test_a_failed_snapshot_keeps_the_sandbox_running_and_fails_the_sleep(client,
     assert cloud.terminated == []
 
 
+# §6.6: The disk snapshot fails
 def test_a_failed_sleep_adds_1_to_sleep_failures(client, cloud):
     machine_id, secret, sandbox_id, _ = a_running_machine(client)
     assert machine(client, machine_id)["sleepFailures"] == 0
@@ -269,6 +276,7 @@ def test_a_failed_sleep_adds_1_to_sleep_failures(client, cloud):
     assert machine(client, machine_id)["sleepFailures"] == 3
 
 
+# §6.6: The disk snapshot fails
 def test_a_sleep_that_saves_the_disk_resets_sleep_failures(client, cloud):
     machine_id, secret, sandbox_id, _ = a_running_machine(client)
     cloud.snapshot_error = RuntimeError("snapshot timed out")
@@ -281,6 +289,7 @@ def test_a_sleep_that_saves_the_disk_resets_sleep_failures(client, cloud):
     assert machine(client, machine_id)["sleepFailures"] == 0
 
 
+# §6.6: Writing the state file fails after a snapshot
 def test_a_sleep_whose_state_write_fails_keeps_the_sandbox_and_reports_the_image(tmp_path):
     cloud = FakeCloud()
     # The create writes twice and the start of the sleep once, so the write after the snapshot fails.
@@ -297,6 +306,7 @@ def test_a_sleep_whose_state_write_fails_keeps_the_sandbox_and_reports_the_image
     assert cloud.deleted_images == []
 
 
+# §6.6: Ending the sandbox fails after the snapshot and state write
 def test_a_sleep_whose_sandbox_will_not_end_is_still_done_once_the_state_is_written(client, cloud):
     machine_id, secret, sandbox_id, _ = a_running_machine(client)
 
@@ -383,6 +393,7 @@ def test_a_machine_that_is_starting_is_busy_and_a_second_wake_joins_its_operatio
     assert machine(client, machine_id)["power"] == "starting"
 
 
+# §6.6: The controller crashes during an operation
 def test_a_sleep_whose_worker_died_stops_making_the_machine_busy_after_20_minutes(tmp_path, cloud):
     hold = Hold(tmp_path, cloud)
     client = hold.client
@@ -603,6 +614,7 @@ def test_a_checkpoint_whose_state_write_fails_reports_the_image(tmp_path):
     assert cloud.deleted_images == []
 
 
+# §6.6: A sleep's or checkpoint's worker dies
 def test_a_checkpoint_whose_worker_died_stops_making_the_machine_busy_after_20_minutes(tmp_path, cloud):
     hold = Hold(tmp_path, cloud)
     client = hold.client
@@ -766,6 +778,7 @@ def test_a_heartbeat_is_accepted_once_a_dead_sleeps_mark_expires(tmp_path, cloud
     assert machine(client, machine_id)["lastHeartbeatAt"] == hold.now_ms
 
 
+# §6.6: A sleep's or checkpoint's worker dies
 def test_a_sleep_whose_worker_died_counts_once_as_a_failed_sleep(tmp_path, cloud):
     hold = Hold(tmp_path, cloud)
     client = hold.client
@@ -874,6 +887,7 @@ class StoreThatFailsOneWrite(StateStore):
         super().put(machine)
 
 
+# §6.6: Writing the state file fails after a snapshot
 def test_a_sleep_whose_state_write_fails_once_returns_the_machine_to_running(tmp_path):
     cloud = FakeCloud()
     # The create writes twice and the start of the sleep once, so the write after the snapshot fails.
@@ -1048,6 +1062,7 @@ def at_once(*requests):
     return answers
 
 
+# §6.6: A laptop wake and a timer wake race
 def test_two_wakes_at_once_from_two_containers_start_one_sandbox_and_share_one_operation(tmp_path, cloud):
     two = TwoContainers(tmp_path, cloud)
     machine_id = two.a_stopped_machine()
@@ -1064,6 +1079,7 @@ def test_two_wakes_at_once_from_two_containers_start_one_sandbox_and_share_one_o
     assert len(cloud.created) == 2  # the create's sandbox, then the wake's
 
 
+# §6.6: A laptop wake and a timer wake race
 def test_a_wake_while_a_create_is_starting_the_machine_joins_the_create(tmp_path, cloud):
     hold = Hold(tmp_path, cloud)
     hold.on = True
@@ -1211,6 +1227,7 @@ def test_new_endpoints_are_made_once_a_dead_sleeps_mark_expires(tmp_path, cloud)
     assert machine(client, machine_id)["power"] == "running"
 
 
+# §6.6: A wake finds a sandbox with the same name running
 def test_a_wake_that_adopts_a_sandbox_still_running_under_the_machines_name_stores_fresh_tokens(client, cloud):
     machine_id, secret, sandbox_id, _ = a_running_machine(client)
     end = cloud.terminate
