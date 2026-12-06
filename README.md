@@ -4,56 +4,171 @@
 
 Cloud machines for [T3 Code](https://t3.codes) running on [Modal](https://modal.com) Sandboxes.
 
-A machine sleeps when no one uses it and wakes when someone does, so it costs money only while it works. Everything runs in your own Modal workspace under your own Modal login—there is no hosted service in between.
+A machine sleeps when no one uses it and wakes when someone does, so it costs money only while it works. Everything runs in your own Modal workspace under your own Modal login. There is no hosted service in between.
+
+## Status
 
 > [!NOTE]
-> **Work in progress.** Phase 0 platform experiments and the design are complete, and Phase 1, the Modal controller, is underway. The machine daemon so far reports its status and sends heartbeats. The laptop service, CLI and proxy are not implemented yet. See [implementation.md](implementation.md#16-work-plan) for the roadmap.
+> **Work in progress.** You can create, wake, sleep, resize and delete machines from the CLI and the MCP server today. T3 Code can't reach a machine through t3modal yet, because the localhost proxy isn't built.
 
-## How it works
+What works today:
 
-t3modal splits the work across three parts:
+- The controller in your Modal workspace. It creates, wakes, saves and ends sandboxes, and its timer runs every minute for due wakes, checkpoints, rollovers, cleanup and costs.
+- The daemon on each machine. It decides when the machine is idle, takes it through standby to a memory sleep or a disk sleep, backs up T3's database, and reruns recorded terminal commands after a fresh boot.
+- The laptop service and the `t3modal` CLI, with a launchd agent, the Keychain and macOS notifications.
+- The MCP server, for coding agents on your laptop.
+- Shared Claude Code and GitHub credentials for every machine, and projects with their `.env` files.
+- Costs per machine and a monthly budget.
 
-```text
-                  Your Mac                                          Your Modal workspace
-┌─────────────────────────────────────────────┐        ┌──────────────────────────────────────────────────┐
-│ T3 Code ──ws──> t3modal service (launchd)   │  https │ t3modal-controller (deployed Python app)         │
-│                  ├ proxy: 127.0.0.1:<port>  │───────>│  HTTPS API: machines, credentials, budget, ops   │
-│                  │ per machine + capture    │        │  Every minute: due wakes, rollovers, cleanup     │
-│                  ├ local API ← t3modal CLI  │        │  Volume t3modal-state: machines/<id>.json        │
-│                  ├ MCP server               │        │  Secrets: t3modal-admin, -hmac, -github, -claude │
-│                  └ notifications, Keychain  │        └──────────────┬───────────────────────────────────┘
-└──────────────────┼──────────────────────────┘                       │ creates, snapshots, ends
-                   │ https/wss via connect-token URLs                 ▼
-                   ▼
-         ┌──────────────────────────────────────────────────────────────────┐
-         │ Sandbox m-<machineId> (runtime="vm", latest disk/memory state)   │
-         │  tini → /opt/t3modal/init.sh                                     │
-         │   ├─ t3 serve as user t3 on :3773          ← connect URL A       │
-         │   ├─ daemon on :3774 (Node 22)             ← connect URL B       │
-         │   └─ dockerd as root                                             │
-         └──────────────────────────────────────────────────────────────────┘
-```
+What isn't built yet:
 
-| Component | Where it runs | Stack | Role |
-|---|---|---|---|
-| **Laptop service & CLI** (`apps/service`) | Your Mac (`launchd`) | TypeScript on Bun (single `t3modal` binary) | Localhost proxy, capture replay, machine lifecycle, local API, CLI, MCP server, Keychain, macOS notifications |
-| **Daemon** (`apps/daemon`) | Inside each sandbox | TypeScript bundled for Node 22 | Idle detection, standby, draining, SQLite backups, heartbeats, rollovers, account sign-in helpers |
-| **Controller** (`modal/controller`) | Your Modal workspace | Python (FastAPI + Modal SDK) | Creating, snapshotting, waking, and ending sandboxes; 1-minute timer for due wakes, rollovers, checkpoints, cleanup, and cost accounting |
-| **Shared types** (`packages/shared`) | Service & daemon | TypeScript | Controller/daemon contracts and signed-request test vectors |
+| Missing | Issue |
+|---|---|
+| A setup command that installs everything on a clean Mac | [#25](https://github.com/Sethu-madhav/t3-modal/issues/25) |
+| The localhost proxy, pairing with T3 Code and chatting through it | [#27](https://github.com/Sethu-madhav/t3-modal/issues/27) |
+| Waking a sleeping machine when T3 Code sends it a message | [#28](https://github.com/Sethu-madhav/t3-modal/issues/28) |
+| Saving the capture while a machine drains | [#29](https://github.com/Sethu-madhav/t3-modal/issues/29) |
+| Answering T3 Code from the capture while a machine sleeps | [#30](https://github.com/Sethu-madhav/t3-modal/issues/30) |
+| Signing in one machine with its own Claude Code or GitHub login | [#32](https://github.com/Sethu-madhav/t3-modal/issues/32) |
+| Getting a new daemon onto machines that already exist | [#59](https://github.com/Sethu-madhav/t3-modal/issues/59) |
 
-## Key features (v1 design)
+The pairing and log commands in [implementation.md §8.2](implementation.md#82-local-api-and-cli) come with #27.
 
-- **Layered sleep & fast wakes:** After 5 idle minutes a machine drops into low-cost **standby** for 1 hour, then takes a **memory sleep** (keeping processes alive for ~1–2 s memory restores) backed by a whole-disk snapshot (`ttl=None`, never expires). Older chains or pending resizes fall back cleanly to a **disk sleep** and **fresh boot**.
-- **Finishes work with your laptop closed:** The daemon decides when a machine is idle and asks the controller to sleep it. The controller's 1-minute timer handles scheduled wakes, 2-hour busy checkpoints, and rollovers before Modal's 24-hour sandbox limit.
-- **Stable localhost pairing:** T3 Code pairs once with `http://127.0.0.1:<port>`. While a machine sleeps, the proxy answers T3 Code's startup reads from its last **capture** so opening T3 Code never wakes sleeping machines; sending a message holds the call, wakes the machine, and forwards it.
-- **VM runtime with Docker:** Every sandbox runs with Modal's `runtime="vm"` (no fallback), so `sudo`, `dockerd`, and cgroup CPU stats work out of the box ([ADR 0004](docs/adr/0004-vm-runtime-for-every-machine.md)).
-- **Private by default:** No public tunnels—ports 3773 and 3774 are reached exclusively via Modal connect-token URLs ([ADR 0003](docs/adr/0003-connect-tokens-instead-of-public-tunnels.md)). Each machine authenticates to the controller with a per-machine HMAC-SHA256 secret with timestamp and nonce replay protection. Laptop secrets stay in the macOS Keychain.
-- **Agent & GitHub credentials:** v1 targets macOS laptops and **Claude Code** (via `claude setup-token` shared across machines, or per-machine login) plus **GitHub** (fine-grained personal access token by default, or per-machine device login), with git identity synced at boot.
-- **CLI & MCP server:** Manage machines from `t3modal` (`setup`, `create`, `list`, `status`, `wake`, `sleep`, `resize`, `delete`, `pair`, `project add`, `accounts`, `budget`, `logs`) or via MCP tools (`create_machine`, `list_machines`, `wake_machine`, `sleep_machine`, `resize_machine`, `delete_machine`, `add_project`).
+## Cost warning
+
+> [!WARNING]
+> Modal bills the larger of what a sandbox requests and what it uses, at $0.00003942 per CPU core per second and $0.00000667 per GiB of memory per second. A machine that works at its full size all day costs far more than a flat-rate host. The budget stops new wakes. It doesn't end a machine that is already awake.
+
+Every machine requests 0.25 cores and 1 GiB, and can use up to its size's limit:
+
+| Size | Limit | Cost an hour at the full limit |
+|---|---|---|
+| `small` | 2 cores, 4 GiB | $0.38 |
+| `default` | 4 cores, 8 GiB | $0.76 |
+| `large` | 8 cores, 16 GiB | $1.52 |
+
+What a machine costs while it is awake:
+
+- An agent waits on the model's API for most of a turn. A machine that averages 0.3 cores and 2 GiB costs about $0.09 an hour.
+- After 5 idle minutes the machine goes into standby, which costs about $0.06 an hour at the request. After 1 hour of standby it sleeps.
+- A machine you forget about while it is idle costs about $0.07, and then it sleeps on its own.
+- These keep a machine awake: an agent that is working, a process using more than 0.5 cores, and a keep-awake on the daemon. CPU load holds a machine for at most 30 minutes after its last use.
+- A `default` machine that something keeps busy at its full limit costs $18.24 a day. One held in standby all month costs about $43.
+
+The budget:
+
+- The monthly budget is $20 by default. Set it with `t3modal budget <usd>`.
+- The service shows a notification at 80% of the budget.
+- At 100% the controller refuses new wakes, including the wake that follows a rollover. `t3modal wake <name> --force` wakes a machine anyway.
+- A machine that is already awake keeps running. Modal ends a sandbox after 24 hours, and the wake after its rollover is refused. So one machine can run up to 1 day past the budget, which is $18.24 for a busy `default` machine.
+
+Costs outside the budget:
+
+- The controller's timer runs every minute. Kept warm all month, it would cost about $15. If it scales down between runs, it would cost about $0.75. Nobody has measured it yet. `t3modal status` shows the controller's own cost.
+- Modal publishes no price for snapshot storage. Each machine keeps its 2 newest disk images, and they never expire until you delete the machine.
+
+[implementation.md §13](implementation.md#13-sizes-costs-and-budget) and [§6.5](implementation.md#65-budget) have the details.
+
+## Install
+
+> [!IMPORTANT]
+> These steps stand in for the setup command until [#25](https://github.com/Sethu-madhav/t3-modal/issues/25). Nobody has run them end to end on a clean Mac yet.
+
+You need macOS, [Bun](https://bun.sh), [uv](https://docs.astral.sh/uv/) and a [Modal](https://modal.com) account.
+
+1. Build the binary and put it on your `PATH`:
+
+   ```sh
+   bun install --frozen-lockfile
+   bun run build:service
+   cp dist/t3modal ~/.local/bin/t3modal
+   ```
+
+2. Sign in to Modal with the controller's pinned `modal`. The command opens your browser:
+
+   ```sh
+   cd modal/controller
+   uv run --locked modal token new
+   ```
+
+3. Create the 2 Secrets the controller needs. Python makes each key and writes it to a JSON file created with umask 077, so only you can read it. Each file is deleted right after use. No secret goes on a command line or into your shell history:
+
+   ```sh
+   dir="$(mktemp -d)"
+   (umask 077 && uv run --locked python -c 'import json, secrets; print(json.dumps({"HMAC_KEY": secrets.token_hex(32)}))' >"$dir/hmac.json")
+   uv run --locked modal secret create t3modal-hmac --from-json "$dir/hmac.json"
+   rm "$dir/hmac.json"
+   (umask 077 && uv run --locked python -c 'import json, secrets; print(json.dumps({"ADMIN_TOKEN": secrets.token_hex(32)}))' >"$dir/admin.json")
+   uv run --locked modal secret create t3modal-admin --from-json "$dir/admin.json"
+   ```
+
+4. Copy the admin token into the Keychain, where the service reads it, then delete the file:
+
+   ```sh
+   bun -e 'const token = JSON.parse(await Bun.file(process.argv[1]).text()).ADMIN_TOKEN; await Bun.secrets.set({ service: "dev.t3modal", name: "admin-token", value: token })' "$dir/admin.json"
+   rm -r "$dir"
+   ```
+
+   The first time the service reads the token, macOS may ask whether `t3modal` can use the Keychain item.
+
+5. Deploy the controller. It creates the Volume and Dicts it needs:
+
+   ```sh
+   uv run --locked modal deploy app.py
+   ```
+
+   The deploy prints the API's URL, which ends in `.modal.run`.
+
+6. Tell the service where the controller is. Put the URL from step 5 in `~/.t3modal/state.json`:
+
+   ```sh
+   mkdir -p ~/.t3modal
+   printf '{"controllerUrl": "%s"}\n' 'https://<your-workspace>--t3modal-controller-api.modal.run' >~/.t3modal/state.json
+   ```
+
+   Machines get T3 0.1.10 unless you add `"t3Version"` to the same file.
+
+7. Start the service at login:
+
+   ```sh
+   t3modal service install
+   ```
+
+   The service listens on `127.0.0.1:3775` and logs to `~/.t3modal/logs/service.log`.
+
+8. Give every machine your accounts. Both commands ask for the token with echo off:
+
+   ```sh
+   t3modal accounts claude
+   t3modal accounts github
+   ```
+
+## Use
+
+`t3modal --help` lists every command. A machine name has 1 to 40 lowercase letters, digits and hyphens, and doesn't start with a hyphen.
+
+| Command | What it does |
+|---|---|
+| `t3modal create <name> [--size small\|default\|large] [--t3-version <ver>] [--force]` | Creates a machine and waits until it runs. The first machine on a new T3 version builds an image, which takes 1 to 3 minutes |
+| `t3modal list` | Each machine's power state, size and local URL, and the hours until an awake machine's rollover |
+| `t3modal status [name]` | What `list` shows, plus each machine's cost this month. Without a name, it adds the month's total and the controller's own cost |
+| `t3modal wake <name> [--force]` | Wakes a machine. `--force` wakes it past the budget |
+| `t3modal sleep <name>` | Asks the daemon to sleep the machine now. A machine that is working refuses |
+| `t3modal resize <name> <size>` | Sets the size for the next wake. An idle machine sleeps and wakes at the new size |
+| `t3modal settings <name> [--rerun-commands on\|off]` | Shows or changes whether a fresh boot reruns the recorded terminal commands |
+| `t3modal delete <name> [--anyway]` | Deletes a machine and its images. `--anyway` deletes it while an agent works |
+| `t3modal project add <name> <repo> [--env <file>]` | Clones a repo on the machine through T3 and writes its `.env` |
+| `t3modal budget [usd]` | Shows or sets the monthly budget |
+| `t3modal accounts claude` | Runs `claude setup-token` and stores the token for every machine |
+| `t3modal accounts github [--git-identity github\|laptop]` | Stores a GitHub token and a commit name and email for every machine |
+| `t3modal service [install\|uninstall]` | Runs the service in the foreground, or installs or removes its launchd agent |
+| `t3modal mcp [headers]` | Prints how to add the MCP server to Claude Code and Codex |
 
 ## Use it from an agent
 
-The laptop service serves its MCP tools at `http://127.0.0.1:3775/mcp`. It needs the local API token, which `t3modal mcp headers` prints as an `Authorization` header. Both Claude Code and Codex can run that command for the header, so the token never sits in their config. Run `t3modal mcp` to print these lines with your service's port. The `t3modal` binary must be on your `PATH`.
+The laptop service serves its MCP tools at `http://127.0.0.1:3775/mcp`. The tools are `create_machine`, `list_machines`, `wake_machine`, `sleep_machine`, `resize_machine`, `delete_machine` and `add_project`.
+
+The server needs the local API token, which `t3modal mcp headers` prints as an `Authorization` header. Both Claude Code and Codex can run that command for the header, so the token never sits in their config. Run `t3modal mcp` to print these lines with your service's port. The `t3modal` binary must be on your `PATH`.
 
 Claude Code, through its `headersHelper` field:
 
@@ -69,42 +184,71 @@ url = "http://127.0.0.1:3775/mcp"
 http_headers_helper = "t3modal mcp headers"
 ```
 
-## Sizing & cost warning
+A call that takes longer than 40 seconds answers "still running". `list_machines` then shows how it ended.
 
-> [!WARNING]
-> Modal bills the larger of **requested** and **actual** sandbox usage ($0.00003942 per CPU core-second and $0.00000667 per GiB-second). Running a large machine at 100% load continuously is significantly more expensive than flat-rate sandbox hosts.
+## Remove everything
 
-To keep idle and typical agent costs low, every machine requests **0.25 cores and 1 GiB** and bursts up to its size limit:
+Delete the machines first. Stopping the controller before that leaves their images stored with no expiry.
 
-| Size | Burst limit | Full-load rate (approx.) |
-|---|---|---|
-| `small` | 2 cores, 4 GiB | ~$0.38 / hr |
-| `default` | 4 cores, 8 GiB | ~$0.76 / hr |
-| `large` | 8 cores, 16 GiB | ~$1.52 / hr |
+1. Delete each machine. This ends its sandbox and deletes its disk images. Its memory snapshot expires 7 days after its chain began, because Modal's SDK can't delete one.
 
-- **Standby** bills near the small request (~$0.06 / hr).
-- **Typical coding agent usage** spends most of each turn waiting on model APIs (~$0.09 / hr at ~0.3 cores / 2 GiB average).
-- **Monthly budget:** Defaults to **$20/month** (fitting within Modal Starter's $30 monthly credits). The laptop warns at 80%, and the controller blocks new wakes at 100% unless explicitly overridden with `--force`.
+   ```sh
+   t3modal list
+   t3modal delete <name>
+   ```
+
+2. Stop the service and remove its launchd agent:
+
+   ```sh
+   t3modal service uninstall
+   ```
+
+3. Remove the controller and what it stored in your Modal workspace. Run these in `modal/controller`:
+
+   ```sh
+   uv run --locked modal app stop t3modal-controller
+   uv run --locked modal volume delete t3modal-state
+   uv run --locked modal dict delete t3modal-ops
+   uv run --locked modal dict delete t3modal-nonces
+   uv run --locked modal dict delete t3modal-leases
+   uv run --locked modal secret delete t3modal-admin
+   uv run --locked modal secret delete t3modal-hmac
+   uv run --locked modal secret delete t3modal-claude
+   uv run --locked modal secret delete t3modal-github
+   ```
+
+   `t3modal-claude` exists only if you ran `t3modal accounts claude`, and `t3modal-github` only if you ran `t3modal accounts github`.
+
+4. Remove the laptop's files and Keychain items. The service keeps the admin token, each machine secret and each upstream T3 token in the Keychain under the service name `dev.t3modal`. Delete them in Keychain Access, then remove the folder:
+
+   ```sh
+   rm -r ~/.t3modal ~/.local/bin/t3modal
+   ```
+
+## How it works
+
+The controller runs in your Modal workspace and creates, saves and ends sandboxes. The daemon on each machine decides when to sleep. The laptop service and CLI call the controller and the daemons. [docs/architecture.md](docs/architecture.md) describes the parts and how a machine sleeps and wakes. [implementation.md](implementation.md) is the full design.
 
 ## Repository layout
 
 ```text
 t3-modal/
-├─ implementation.md      # Full design, security model, and phased work plan
+├─ implementation.md      # Full design, security model, and work plan
 ├─ GLOSSARY.md            # Project vocabulary
 ├─ apps/
-│  ├─ service/            # Laptop service, proxy, CLI, and MCP server (Bun / TypeScript)
+│  ├─ service/            # Laptop service, CLI and MCP server (Bun, TypeScript)
 │  └─ daemon/             # Per-machine daemon (TypeScript bundled for Node 22)
 ├─ packages/
-│  └─ shared/             # Shared TypeScript types and signed-request fixtures
+│  └─ shared/             # Shared TypeScript types and test fixtures
 ├─ modal/
 │  ├─ controller/         # Deployed Modal Python app (API, timer, tests)
-│  └─ sandbox/            # Sandbox boot/supervision scripts (init.sh)
+│  └─ sandbox/            # init.sh and the daemon's bundle, copied into every machine image
 ├─ docs/
+│  ├─ architecture.md     # The parts, and how a machine sleeps and wakes
 │  ├─ adr/                # Architecture decision records
-│  ├─ phase-0-findings.md # Phase 0 benchmark measurements on Modal
+│  ├─ phase-0-findings.md # Phase 0 measurements on Modal
 │  └─ phase-0-research.md # Modal and T3 Code platform research
-└─ experiments/phase-0/   # Reproducible Phase 0 experiment scripts
+└─ experiments/phase-0/   # Phase 0 experiment scripts
 ```
 
 ## Development
@@ -112,8 +256,8 @@ t3-modal/
 ### Prerequisites
 
 - [Bun](https://bun.sh)
-- [Node.js 22](https://nodejs.org) (see `.node-version`, used to test `apps/daemon`)
-- Python 3.12–3.15 and [uv](https://docs.astral.sh/uv/) (used for `modal/controller`)
+- [Node.js 22](https://nodejs.org), to test `apps/daemon`. See `.node-version`.
+- Python 3.12 to 3.15 and [uv](https://docs.astral.sh/uv/), for `modal/controller`
 
 ### Commands
 
@@ -121,16 +265,19 @@ t3-modal/
 # Install workspace dependencies
 bun install
 
-# Run all checks: typecheck, Bun tests, Node daemon tests, pytest controller tests, and lockfile check
+# Run every check: typecheck, Bun tests, Node daemon tests, pytest controller tests, the lockfile and the daemon bundle
 bun run test
 
-# Run individual suites
+# Run one suite
 bun run typecheck
 bun run test:bun
 bun run test:daemon
 bun run test:controller
 
-# Run opt-in integration tests against your Modal workspace (incurs small Modal usage)
+# Rebuild modal/sandbox/daemon.mjs after changing apps/daemon
+bun run build:daemon
+
+# Run the opt-in tests against your Modal workspace, which cost a little Modal usage
 bun run test:it
 
 # Regenerate modal/controller/requirements.lock after changing controller dependencies
@@ -139,16 +286,17 @@ bun run lock:controller
 
 ## Documentation
 
-- [implementation.md](implementation.md) — complete system design, lifecycle, security model, and roadmap
-- [GLOSSARY.md](GLOSSARY.md) — canonical terms used across code and docs
-- [Architecture Decision Records](docs/adr/)
+- [docs/architecture.md](docs/architecture.md): the parts, and how a machine sleeps and wakes
+- [implementation.md](implementation.md): the full design, lifecycle, security model and work plan
+- [GLOSSARY.md](GLOSSARY.md): the terms used across code and docs
+- [Architecture decision records](docs/adr/)
   - [0001: Build t3modal from scratch instead of forking t3boat](docs/adr/0001-build-instead-of-forking-t3boat.md)
   - [0002: TypeScript everywhere except the controller, which is Python](docs/adr/0002-typescript-with-a-python-controller.md)
   - [0003: Reach machines through connect tokens, not public tunnels](docs/adr/0003-connect-tokens-instead-of-public-tunnels.md)
   - [0004: Run every machine on Modal's VM runtime](docs/adr/0004-vm-runtime-for-every-machine.md)
-- [Phase 0 Findings](docs/phase-0-findings.md) & [Phase 0 Research](docs/phase-0-research.md)
-- [Phase 0 Experiments](experiments/phase-0/README.md)
+- [Phase 0 findings](docs/phase-0-findings.md) and [Phase 0 research](docs/phase-0-research.md)
+- [Phase 0 experiments](experiments/phase-0/README.md)
 
 ## Credits
 
-Inspired by [t3boat](https://github.com/paukraft/t3boat) (MIT-licensed), which brings sleeping cloud machines to T3 Code on [Boat](https://boat.dev). t3modal is written from scratch for Modal Sandboxes ([ADR 0001](docs/adr/0001-build-instead-of-forking-t3boat.md)) and uses t3boat as a reference for T3 Code's protocol and idle-sleep design.
+t3modal is inspired by [t3boat](https://github.com/paukraft/t3boat), which runs sleeping cloud machines for T3 Code on [Boat](https://boat.dev). t3boat is released under the MIT license. t3modal is written from scratch for Modal Sandboxes and uses t3boat as a reference for T3 Code's protocol and its idle and sleep design ([ADR 0001](docs/adr/0001-build-instead-of-forking-t3boat.md)). Any code copied from t3boat keeps its MIT notice.

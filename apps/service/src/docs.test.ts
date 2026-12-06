@@ -1,0 +1,48 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { runCli } from "./cli/index.ts";
+
+const README = join(import.meta.dir, "..", "..", "..", "README.md");
+
+/** Subcommands that are part of the command's name, so `project add` and `accounts github` are two commands. */
+const GROUPS = new Set(["project", "accounts"]);
+
+/** The commands in text such as "t3modal accounts github [--git-identity ...]", as "accounts github". */
+function commandsIn(text: string): Set<string> {
+  const found = new Set<string>();
+  for (const m of text.matchAll(/\bt3modal ([a-z]+)(?: ([a-z]+))?/g)) {
+    const [, first, second] = m;
+    found.add(GROUPS.has(first!) && second !== undefined ? `${first} ${second}` : first!);
+  }
+  return found;
+}
+
+/** The text inside the README's inline code and fenced code blocks, where it names commands. */
+function readmeCode(): string {
+  const readme = readFileSync(README, "utf8");
+  const fenced = [...readme.matchAll(/```[^\n]*\n([\s\S]*?)```/g)].map((m) => m[1]);
+  const inline = [...readme.replace(/```[\s\S]*?```/g, "").matchAll(/`([^`\n]+)`/g)].map((m) => m[1]);
+  return [...fenced, ...inline].join("\n");
+}
+
+async function helpCommands(): Promise<Set<string>> {
+  let out = "";
+  const code = await runCli(["--help"], { io: { stdout: (t) => (out += t), stderr: () => {} } });
+  expect(code).toBe(0);
+  return commandsIn(out);
+}
+
+describe("README commands", () => {
+  test("every t3modal command the README names is listed in the CLI's help", async () => {
+    const help = await helpCommands();
+    const unknown = [...commandsIn(readmeCode())].filter((c) => !help.has(c));
+    expect(unknown).toEqual([]);
+  });
+
+  test("every command in the CLI's help appears in the README", async () => {
+    const named = commandsIn(readmeCode());
+    const missing = [...(await helpCommands())].filter((c) => !named.has(c));
+    expect(missing).toEqual([]);
+  });
+});
