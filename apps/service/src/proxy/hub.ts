@@ -17,9 +17,6 @@ export type ProxyHubOptions = {
   log?: (line: string) => void;
 };
 
-/** WebSocket close code for a socket whose pairing was revoked. */
-const REVOKED = 1008;
-
 export class ProxyNotRunningError extends Error {
   readonly code = "proxy_not_running";
 
@@ -91,7 +88,7 @@ export class ProxyHub {
   /** Ends every proxy token and unused link of the machine, and closes its open sockets. */
   async revoke(machineId: string): Promise<RevokeResult> {
     const result = await this.opts.tokens.revoke(machineId);
-    this.proxies.get(machineId)?.closeSockets(REVOKED, "the pairing was revoked");
+    this.proxies.get(machineId)?.revoke();
     return result;
   }
 

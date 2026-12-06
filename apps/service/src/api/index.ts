@@ -240,9 +240,15 @@ export function startLocalApi(opts: LocalApiOptions): LocalApiServer {
           const queryAnyway = url.searchParams.get("anyway");
           const anyway =
             body.anyway === true || queryAnyway === "true" || queryAnyway === "1";
-          const { id } = opts.runtime.get(nameOrId);
+          const { id, name } = opts.runtime.get(nameOrId);
           await opts.runtime.delete(nameOrId, { anyway });
-          await opts.proxies?.remove(id);
+          try {
+            await opts.proxies?.remove(id);
+          } catch (err) {
+            // The machine is gone, so the delete stands. A restart's sync never starts its proxy again.
+            const kind = err instanceof Error ? err.name : typeof err;
+            log(`deleted ${name}, but stopping its proxy failed: ${kind}. Restart the service to stop it.`);
+          }
           return jsonResponse(200, { deleted: true });
         }
       }

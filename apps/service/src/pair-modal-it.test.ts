@@ -199,6 +199,7 @@ describe("real-Modal pairing and chat through the proxy", () => {
       let deployed: DeployedItController | null = null;
       let runningService: RunningService | null = null;
       let createdId: string | null = null;
+      let failure: unknown = null;
 
       try {
         const tDeploy = Date.now();
@@ -218,12 +219,14 @@ describe("real-Modal pairing and chat through the proxy", () => {
         runningService = await startService({ env, log: (l) => logIt(`service: ${l}`), notify: () => {} });
         const cliEnv: Record<string, string> = { T3MODAL_STATE_DIR: stateDir };
 
-        // 1. Create prints a pairing link to the machine's proxy.
+        // 1. Create prints and copies a pairing link to the machine's proxy.
         const tCreate = Date.now();
         const createIo = makeIo();
+        const createCopied: string[] = [];
         const createCode = await runCli(["create", machineName, "--size", "small", "--t3-version", T3_VERSION, "--force"], {
           env: cliEnv,
           io: createIo.io,
+          clipboard: async (text) => void createCopied.push(text),
         });
         logIt(`create exited ${createCode} in ${since(tCreate)}`);
         if (createCode !== 0) throw new Error(`create failed: ${createIo.stderr()}`);
@@ -232,6 +235,8 @@ describe("real-Modal pairing and chat through the proxy", () => {
         const base = `http://127.0.0.1:${record.port}`;
         const linkPattern = new RegExp(`${base.replaceAll(".", "\\.")}/pair#token=([A-Za-z0-9_-]{43})`);
         expect(linkPattern.test(createIo.stdout())).toBe(true);
+        expect(createCopied).toHaveLength(1);
+        expect(linkPattern.test(createCopied[0]!)).toBe(true);
 
         // 2. pair makes a new link and hands it to the clipboard. The create's link stays unused.
         const pairIo = makeIo();
@@ -265,6 +270,7 @@ describe("real-Modal pairing and chat through the proxy", () => {
             requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
           }),
         });
+        proxyCookies.push(...setCookies(exchangeRes));
         expect(exchangeRes.status).toBe(200);
         const proxyToken = ((await exchangeRes.json()) as { access_token: string }).access_token;
         logIt(`token exchange in ${since(tExchange)}`);
@@ -279,6 +285,7 @@ describe("real-Modal pairing and chat through the proxy", () => {
 
         const tTicket = Date.now();
         const ticketRes = await fetch(`${base}/api/auth/websocket-ticket/rpc`, { method: "POST", headers: auth });
+        proxyCookies.push(...setCookies(ticketRes));
         expect(ticketRes.status).toBe(200);
         const ticket = ((await ticketRes.json()) as { ticket: string }).ticket;
         logIt(`proxy ticket in ${since(tTicket)}`);
@@ -297,15 +304,17 @@ describe("real-Modal pairing and chat through the proxy", () => {
         const directSession = await fetch(buildConnectUrl(upstream.endpoint, "/api/auth/session"), {
           headers: { Authorization: `Bearer ${upstream.upstreamToken}` },
         });
-        const modalSetsCookie = [...setCookies(directDescriptor), ...setCookies(directSession)].some((cookie) =>
-          MODAL_COOKIE.test(cookie),
-        );
-        logIt(`direct: Modal sent a _modal_connect_token Set-Cookie = ${modalSetsCookie}`);
         const directTicketRes = await fetch(buildConnectUrl(upstream.endpoint, "/api/auth/websocket-ticket/rpc"), {
           method: "POST",
           headers: { Authorization: `Bearer ${upstream.upstreamToken}` },
         });
         expect(directTicketRes.status).toBe(200);
+        const directAnswers = { descriptor: directDescriptor, session: directSession, ticket: directTicketRes };
+        const cookieOn = Object.entries(directAnswers).map(([name, res]) => `${name}=${setCookies(res).some((c) => MODAL_COOKIE.test(c))}`);
+        const modalSetsCookie = Object.values(directAnswers).some((res) => setCookies(res).some((c) => MODAL_COOKIE.test(c)));
+        logIt(`direct: Modal sent a _modal_connect_token Set-Cookie = ${modalSetsCookie} (${cookieOn.join(", ")})`);
+        // Without this, the proxy's check that no answer carries the cookie would prove nothing.
+        expect(modalSetsCookie).toBe(true);
         const directTicket = ((await directTicketRes.json()) as { ticket: string }).ticket;
         // Without frameParts, as the proxy itself asks, so every frame comes whole.
         const directParams = new URLSearchParams({ connectionMethod: "direct", orchestrationProtocol: "2", wsTicket: directTicket });
@@ -315,6 +324,8 @@ describe("real-Modal pairing and chat through the proxy", () => {
         expect((direct.exit as { _tag?: string })._tag).toBe("Success");
         const t3SendsDirectEndpoints = direct.frames.some((frame) => frame.includes("directEndpoints"));
         logIt(`direct: T3's getConfig held directEndpoints = ${t3SendsDirectEndpoints}`);
+        // Without this, the proxy's check that no frame carries directEndpoints would prove nothing.
+        expect(t3SendsDirectEndpoints).toBe(true);
 
         // 5. Revoke closes the open socket with 1008, and the token stops working.
         const ticket2 = ((await (await fetch(`${base}/api/auth/websocket-ticket/rpc`, { method: "POST", headers: auth })).json()) as {
@@ -336,20 +347,36 @@ describe("real-Modal pairing and chat through the proxy", () => {
         if (delCode !== 0) throw new Error(`delete failed: ${delIo.stderr()}`);
         await expect(fetch(`${base}/.well-known/t3/environment`)).rejects.toThrow();
         expect(await keychain.get(secretKeys.proxyTokens(record.id))).toBeNull();
-      } finally {
-        runningService?.stop();
-        await keychain.delete(secretKeys.adminToken()).catch(() => {});
-        if (createdId !== null) {
-          for (const key of [secretKeys.machineSecret(createdId), secretKeys.upstreamToken(createdId), secretKeys.proxyTokens(createdId)]) {
-            await keychain.delete(key).catch(() => {});
-          }
-        }
-        rmSync(stateDir, { recursive: true, force: true });
-        if (deployed !== null) {
-          const remaining = await sweepItController(deployed.appId);
-          expect(remaining).toBe(0);
+      } catch (err) {
+        failure = err;
+      }
+
+      runningService?.stop();
+      await keychain.delete(secretKeys.adminToken()).catch(() => {});
+      if (createdId !== null) {
+        for (const key of [secretKeys.machineSecret(createdId), secretKeys.upstreamToken(createdId), secretKeys.proxyTokens(createdId)]) {
+          await keychain.delete(key).catch(() => {});
         }
       }
+      rmSync(stateDir, { recursive: true, force: true });
+      let sweep = "not run, since the deploy failed";
+      let remaining = 0;
+      if (deployed !== null) {
+        try {
+          remaining = await sweepItController(deployed.appId);
+          sweep = `${remaining} sandboxes left`;
+        } catch (err) {
+          remaining = -1;
+          sweep = `failed with ${err instanceof Error ? err.name : typeof err}`;
+        }
+      }
+      // The test's own failure comes first, with the sweep's result attached, so neither hides the other.
+      if (failure !== null) {
+        if (failure instanceof Error) failure.message += `\nteardown sweep: ${sweep}`;
+        throw failure;
+      }
+      expect(sweep).toBe(deployed === null ? "not run, since the deploy failed" : "0 sandboxes left");
+      expect(remaining).toBe(0);
     },
     900_000,
   );

@@ -6,6 +6,8 @@
  * answers one that has it with a `_modal_connect_token` cookie.
  */
 import type { ServerWebSocket } from "bun";
+import { createHash } from "node:crypto";
+import { createServer } from "node:net";
 import type {
   AuthSessionState,
   AuthWebSocketTicketResult,
@@ -233,4 +235,48 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
       server.stop(true);
     },
   };
+}
+
+export type StalledUpstream = {
+  /** The connect URL's base, as for a FakeT3. */
+  readonly url: string;
+  stop(): void;
+};
+
+/**
+ * A T3 that issues tickets but stalls its WebSocket, over raw TCP. With `accept`, it completes the
+ * upgrade and then never reads, so whatever the proxy sends piles up. Without it, it never answers
+ * the upgrade at all.
+ */
+export function startStalledUpstream(opts: { accept: boolean }): Promise<StalledUpstream> {
+  const sockets = new Set<import("node:net").Socket>();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.once("data", (buf) => {
+      const head = buf.toString("latin1");
+      if (!/^GET /.test(head)) {
+        const body = JSON.stringify({ ticket: "stalled-ticket", expiresAt: new Date(Date.now() + 60_000).toISOString() });
+        socket.end(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
+        return;
+      }
+      if (!opts.accept) return;
+      const key = /sec-websocket-key: *(.+)\r\n/i.exec(head)?.[1]?.trim() ?? "";
+      const accept = createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      socket.pause();
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const port = (server.address() as import("node:net").AddressInfo).port;
+      resolve({
+        url: `http://127.0.0.1:${port}`,
+        stop() {
+          for (const socket of sockets) socket.destroy();
+          server.close();
+        },
+      });
+    });
+  });
 }

@@ -686,7 +686,7 @@ The `t3modal` binary is both the service and the CLI. `t3modal --help` lists the
 | Command | What it does |
 |---|---|
 | `t3modal setup` | Setup and upgrades (§14). Not built yet, #25 |
-| `t3modal create <name> [--size small\|default\|large] [--t3-version <ver>] [--force]` | Creates a machine. `--t3-version` overrides the T3 version from `state.json`, 0.1.10 by default. `--force` overrides the budget block. It prints the new machine's pairing link. A failed pairing never fails the create, and the CLI then says to run `t3modal pair <name>` |
+| `t3modal create <name> [--size small\|default\|large] [--t3-version <ver>] [--force]` | Creates a machine. `--t3-version` overrides the T3 version from `state.json`, 0.1.10 by default. `--force` overrides the budget block. It prints the new machine's pairing link and copies it, as `pair` does. A failed pairing never fails the create, and the CLI then says to run `t3modal pair <name>` |
 | `t3modal list` | Power state, size, URLs, "restarts in X h" |
 | `t3modal status [name]` | What `list` shows, plus each machine's cost this month from `GET /usage`. That cost is the reported stats plus the estimate. Without a name, it ends with the controller's total for the month. That total counts deleted machines, and `status` names their share and the share of machines this laptop doesn't list. A last line gives the controller's own cost as an estimate outside the budget, or says it is unavailable. If the controller can't report usage, it still shows the machines and says the cost is unavailable |
 | `t3modal wake <name> [--force]` | Wakes a machine. `--force` overrides the budget block. A refused wake names the budget, the spend this month and the `--force` command. A refused create does the same |
@@ -722,7 +722,8 @@ Pairing goes through 2 routes of the local API, which the hub of proxies in `app
 - `POST /machines/:name/pair` answers `{url, expiresAt}`. A machine whose proxy couldn't take its port answers 409 `proxy_not_running`, naming the port.
 - `DELETE /machines/:name/pair` answers `{removed, corrupt}`.
 - `POST /machines` adds `pairingLink`, which is `{url, expiresAt}` or null. A failed pairing logs the error's kind and never fails the create.
-- `DELETE /machines/:name` stops the machine's proxy after the runtime deletes the machine.
+- `DELETE /machines/:name` stops the machine's proxy after the runtime deletes the machine. When that fails, the delete still answers success, because the machine is gone, and the log gets a fixed line.
+- The MCP server's `create_machine` leaves `pairingLink` out and says to run `t3modal pair <name>`. Pairing stays a person's step, so no agent gets a link.
 
 A Tauri tray later becomes another client of the same local API.
 
@@ -824,7 +825,7 @@ Power states: `unknown`, `starting`, `running`, `standby`, `stopping`, `stopped`
 3. `POST {daemonUrl}/provision {t3Version, mintUpstream: true}`, which returns `{environmentId, upstreamToken}` (§7.4).
 4. Apply per-machine sign-ins if the user chose "this machine" mode, such as a GitHub device code or a Claude Code code paste (§11.3, §12.2). Credentials for all machines and the git identity come from the attached Secrets at every boot (§7.2).
 5. `POST /machines/{id}/checkpoint`. Until the first sleep, this snapshot is the only saved copy of the machine's T3 environment id and tokens.
-6. Start the machine's proxy on its port, and print the proxy's pairing link. The service assigned the port in step 1. The link lasts 15 minutes, and `t3modal pair` makes a new one and copies it. The user pastes it into T3 Code under Settings, Connections, "Add environment", "Remote link" (§10.2). In Phase 0, the `t3code://pair?pairingUrl=` deep link did nothing in T3 Code 0.1.11, so v1 doesn't use it.
+6. Start the machine's proxy on its port, and print the proxy's pairing link and copy it to the clipboard. The service assigned the port in step 1. The link lasts 15 minutes, and `t3modal pair` makes a new one and copies it. The user pastes it into T3 Code under Settings, Connections, "Add environment", "Remote link" (§10.2). In Phase 0, the `t3code://pair?pairingUrl=` deep link did nothing in T3 Code 0.1.11, so v1 doesn't use it.
 
 ### 9.2 Wake
 
@@ -966,7 +967,7 @@ t3boat's `docs/t3-protocol.md` describes how T3 Code talks to a T3 server. We us
 - A code is 32 random bytes in base64url. It works once and lasts 15 minutes. Unused codes live only in memory, so a service restart ends them.
 - The exchange answers a proxy token with `expires_in` of 10 years and T3's standard client scopes. A bad, used or expired code gets T3's own 401 `EnvironmentAuthInvalidError`. The log line names the machine and never holds the code.
 - The Keychain entry `machine:<id>:proxy-tokens` holds a JSON list of SHA-256 hashes, so a pairing survives a restart and the Keychain never holds a token. Several T3 Code installs can pair with one machine. The proxy compares hashes in constant time, keeps the list in memory after the first read, and serializes writes to the entry.
-- `t3modal pair <name> --revoke` removes every token and unused code of the machine and closes its open sockets with 1008. Deleting the machine does the same and stops its proxy. A corrupt entry is never overwritten by a pairing. The proxy answers 500 `proxy_tokens_corrupt`, naming `--revoke`, which clears it.
+- `t3modal pair <name> --revoke` removes every token, unused code and unspent ticket of the machine, and closes its open sockets with 1008. Deleting the machine does the same and stops its proxy. A corrupt entry is never overwritten by a pairing. The proxy answers 500 `proxy_tokens_corrupt`, naming `--revoke`, which clears it.
 
 **Routes**
 - The descriptor, `GET /.well-known/t3/environment`, and `POST /oauth/token` need no token. The descriptor's `label` becomes the machine's name, which T3 Code shows.
@@ -986,10 +987,12 @@ t3boat's `docs/t3-protocol.md` describes how T3 Code talks to a T3 server. We us
 
 - A WebSocket upgrade on any path needs an unused proxy ticket for that path in `wsTicket`. A socket can't send headers, so the ticket stands in for the proxy token.
 - For each socket from T3 Code, the proxy asks T3 for its own ticket of the same use, through the connect URL. A T3 without ticket uses gets asked at the bare path after a 404. Then the proxy opens its own socket to the same path, with T3 Code's other parameters, the connect token and no `frameParts`. T3 then sends each frame whole.
-- Frames from T3 Code go to T3 unchanged and in order. Frames that arrive before the upstream socket opens wait for it.
+- Frames from T3 Code go to T3 unchanged and in order. Frames that arrive before the upstream socket opens wait for it, up to 1,000 frames or 8 MiB. One more closes T3 Code's socket with 1012.
 - Frames from T3 go to T3 Code whole. T3 0.1.10 sends `directEndpoints` in its config, which #27's real-Modal test saw through a connect URL. The proxy removes it at any depth, so T3 Code never bypasses the proxy for an address that changes at every wake. Other frames pass byte for byte.
-- When the upstream socket drops, the proxy closes T3 Code's socket with 1012, and T3 Code reconnects. When T3 Code closes its socket, the proxy closes the upstream one.
-- In Phase 0, a connect URL once gave no answer right after a socket closed. So an upstream open that gets no answer is tried once more after 2 s. A refusal isn't tried again. A ticket request that Modal refuses with 401 fetches new connect tokens first, then closes T3 Code's socket with 1012.
+- When the upstream socket drops, the proxy closes T3 Code's socket with 1012, and T3 Code reconnects and subscribes again. When T3 Code closes its socket, the proxy closes the upstream one with 1000, whatever code T3 Code used.
+- No frame is dropped silently. Each side may hold 8 MiB that hasn't gone out. Past that, toward T3 Code or toward T3, the proxy closes T3 Code's socket with 1012. A frame from T3 Code while the upstream socket is closing is dropped, and that close then closes T3 Code's socket with 1012.
+- In Phase 0, a connect URL once gave no answer right after a socket closed. So an upstream open that gets no answer is tried once more after 2 s, unless T3 Code closed meanwhile. The upstream ticket request and the socket's open each have 10 s, and running out counts as no answer. A refusal isn't tried again. A ticket request that Modal refuses with 401 fetches new connect tokens first, then closes T3 Code's socket with 1012.
+- A machine that falls asleep between T3 Code's ticket and its socket closes the socket with 1012 and the reason `Machine is asleep. Run "t3modal wake <name>".` T3 Code backs off and tries again. #28 wakes the machine instead.
 - In Phase 0, an idle WebSocket through a connect URL stayed open for 30 minutes and then answered a ping, so the proxy sends no protocol pings either way. T3 Code sends an RPC ping every 5 s, which flows through. A client that sends nothing for 120 s is dropped.
 - #29 and #30 change what happens when the upstream drops at a sleep or rollover. The proxy then keeps T3 Code's socket open and answers from the capture.
 

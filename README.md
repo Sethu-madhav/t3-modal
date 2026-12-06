@@ -176,7 +176,7 @@ You need macOS, [Bun](https://bun.sh), [uv](https://docs.astral.sh/uv/) and a [M
 
 ## Pair T3 Code
 
-`t3modal create` prints a pairing link for the new machine. `t3modal pair <name>` prints a new one and copies it to the clipboard. A link pairs one T3 Code install and expires after 15 minutes.
+`t3modal create` prints a pairing link for the new machine and copies it to the clipboard. `t3modal pair <name>` makes a new one the same way. A link pairs one T3 Code install and expires after 15 minutes.
 
 1. In T3 Code, open Settings, then Connections.
 2. Click "Add environment" and choose "Remote link".

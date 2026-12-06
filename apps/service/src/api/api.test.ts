@@ -339,8 +339,12 @@ describe("Local API pairing", () => {
     const calls: string[] = [];
     let pairError: Error | null = null;
     let revokeResult: RevokeResult = { removed: 2, corrupt: false };
+    let removeError: Error | null = null;
     return {
       calls,
+      failRemove(err: Error) {
+        removeError = err;
+      },
       failPair(err: Error) {
         pairError = err;
       },
@@ -361,6 +365,7 @@ describe("Local API pairing", () => {
       },
       async remove(machineId: string): Promise<void> {
         calls.push(`remove ${machineId}`);
+        if (removeError !== null) throw removeError;
       },
     };
   }
@@ -473,6 +478,21 @@ describe("Local API pairing", () => {
     expect(res.status).toBe(200);
     expect(proxies.calls).toEqual([`remove ${created.id}`]);
     expect(deps.runtime.list()).toEqual([]);
+  });
+
+  test("a delete whose proxy cleanup fails still answers deleted, and logs a fixed line", async () => {
+    const proxies = fakeProxies();
+    const { base, logs, deps } = start(proxies);
+    await create(base);
+    proxies.failRemove(new Error("keychain said secret-xyz"));
+
+    const res = await fetch(`${base}/machines/dev?anyway=true`, { method: "DELETE", headers });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ deleted: true });
+    expect(deps.runtime.list()).toEqual([]);
+    expect(logs).toContain("deleted dev, but stopping its proxy failed: Error. Restart the service to stop it.");
+    expect(logs.join("\n")).not.toContain("secret-xyz");
   });
 
   test("a delete the runtime refuses leaves the hub alone", async () => {

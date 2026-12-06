@@ -151,4 +151,26 @@ describe("proxy hub", () => {
     expect(await tokens.redeem("m_a", new URLSearchParams(new URL(unused.url).hash.slice(1)).get("token")!)).toBeNull();
     expect(() => hub.pair("m_a")).toThrow(ProxyNotRunningError);
   });
+
+  test("remove while a socket is open closes it with 1008 and closes its upstream", async () => {
+    const port = await freePort();
+    const { hub, t3, machines } = makeHub([{ id: "m_a", name: "alpha", port }]);
+    hub.sync();
+    const token = await pairWith(hub.pair("m_a").url);
+    const ticketRes = await fetch(`http://127.0.0.1:${port}/api/auth/websocket-ticket/rpc`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const { ticket } = (await ticketRes.json()) as { ticket: string };
+    const upstreamOpened = t3.nextSocket();
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?wsTicket=${ticket}`);
+    const closed = new Promise<number>((resolve) => ws.addEventListener("close", (event) => resolve(event.code)));
+    const upstream = await upstreamOpened;
+
+    machines.splice(0);
+    await hub.remove("m_a");
+
+    expect(await closed).toBe(1008);
+    expect((await upstream.closed).code).toBe(1000);
+  });
 });

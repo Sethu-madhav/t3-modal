@@ -44,14 +44,18 @@ export type MachineProxyOptions = {
   clock?: () => number;
   /** How long to wait before trying an upstream socket that gave no answer once more. Defaults to 2 s (§9.4). */
   socketRetryMs?: number;
+  /** How long the upstream ticket request, and then the upstream socket's open, may each take. Defaults to 10 s. */
+  socketOpenTimeoutMs?: number;
+  /** How many bytes may wait to go out on one socket, either way, before it closes with 1012. Defaults to 8 MiB. */
+  backpressureBytes?: number;
 };
 
 export type MachineProxy = {
   readonly port: number;
   /** Tickets issued and not yet expired or spent. */
   readonly openTickets: number;
-  /** Closes every socket T3 Code has open on this proxy, and its upstream. */
-  closeSockets(code: number, reason: string): void;
+  /** Ends every unspent ticket, and closes every socket T3 Code has open on this proxy with 1008. */
+  revoke(): void;
   stop(): void;
 };
 
@@ -100,6 +104,8 @@ type ClientSocketData = {
   upstream: WebSocket | null;
   /** Frames T3 Code sent before the upstream opened, in order. */
   pending: Array<string | Uint8Array>;
+  /** The size of pending, in bytes. */
+  pendingBytes: number;
   /** Set once T3 Code's socket closes, so a late upstream closes at once. */
   closed: boolean;
 };
@@ -120,6 +126,8 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
   const log = opts.log ?? (() => {});
   const clock = opts.clock ?? (() => Date.now());
   const socketRetryMs = opts.socketRetryMs ?? 2_000;
+  const socketOpenTimeoutMs = opts.socketOpenTimeoutMs ?? 10_000;
+  const backpressureBytes = opts.backpressureBytes ?? 8 * 1024 * 1024;
   /** T3 Code's open sockets on this proxy. */
   const clients = new Set<ServerWebSocket<ClientSocketData>>();
   /** Tickets issued to T3 Code for opening a socket to this proxy. In memory only. The WebSocket route spends them. */
@@ -256,10 +264,12 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
 
   /** A ticket for the machine's own T3, through the connect URL. A T3 older than ticket uses gets the bare path. */
   const upstreamTicket = async (upstream: T3Upstream, use: "rpc" | "media"): Promise<string> => {
+    // A request past its deadline aborts, and counts as no answer.
     const ask = (path: string) =>
       fetch(buildConnectUrl(upstream.endpoint, path), {
         method: "POST",
         headers: { Authorization: `Bearer ${upstream.upstreamToken}` },
+        signal: AbortSignal.timeout(socketOpenTimeoutMs),
       });
     let res: Response;
     try {
@@ -295,10 +305,26 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     const socket = new WebSocket(url.toString());
     socket.binaryType = "arraybuffer";
     await new Promise<void>((resolve, reject) => {
-      socket.addEventListener("open", () => resolve(), { once: true });
-      socket.addEventListener("close", () => reject(new NoAnswerError("the upstream socket closed before it opened")), {
-        once: true,
-      });
+      const timer = setTimeout(() => {
+        socket.close();
+        reject(new NoAnswerError("the upstream socket didn't open in time"));
+      }, socketOpenTimeoutMs);
+      socket.addEventListener(
+        "open",
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true },
+      );
+      socket.addEventListener(
+        "close",
+        () => {
+          clearTimeout(timer);
+          reject(new NoAnswerError("the upstream socket closed before it opened"));
+        },
+        { once: true },
+      );
     });
     return socket;
   };
@@ -315,11 +341,20 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
           throw err;
         }
         await Bun.sleep(socketRetryMs);
+        if (client.data.closed) {
+          return;
+        }
         socket = await openUpstream(client);
       }
     } catch (err) {
       log(`couldn't open a socket to ${opts.machine.name}: ${errorName(err)}`);
-      client.close(UPSTREAM_GONE, "the machine's T3 isn't reachable");
+      // The ticket route already refuses a sleeping machine, so this one fell asleep in between.
+      // 1012 makes T3 Code back off and try again. #28 wakes the machine instead (§10.3).
+      const reason =
+        err instanceof MachineAsleepError
+          ? `Machine is asleep. Run "t3modal wake ${opts.machine.name}".`
+          : "the machine's T3 isn't reachable";
+      client.close(UPSTREAM_GONE, reason);
       return;
     }
     if (client.data.closed) {
@@ -327,13 +362,19 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
       return;
     }
     socket.addEventListener("message", (event) => {
-      client.send(typeof event.data === "string" ? withoutDirectEndpoints(event.data) : new Uint8Array(event.data as ArrayBuffer));
+      const frame = typeof event.data === "string" ? withoutDirectEndpoints(event.data) : new Uint8Array(event.data as ArrayBuffer);
+      // 0 means Bun dropped the frame, because T3 Code stopped reading. A lost frame would leave
+      // T3 Code's state wrong, so it reconnects and subscribes again instead.
+      if (client.send(frame) === 0) {
+        client.close(UPSTREAM_GONE, "T3 Code fell behind the machine");
+      }
     });
     socket.addEventListener("close", () => {
       client.close(UPSTREAM_GONE, "the machine's T3 closed the socket");
     });
     client.data.upstream = socket;
     for (const frame of client.data.pending.splice(0)) socket.send(frame);
+    client.data.pendingBytes = 0;
   };
 
   /** Answers one request, checking in order: Origin, Host, a socket's ticket, the open routes, then a proxy token. */
@@ -361,7 +402,7 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
       if (!spendTicket(url.searchParams.get("wsTicket"), url.pathname)) {
         return authInvalid("invalid_credential");
       }
-      const data: ClientSocketData = { path: url.pathname, query: url.searchParams, upstream: null, pending: [], closed: false };
+      const data: ClientSocketData = { path: url.pathname, query: url.searchParams, upstream: null, pending: [], pendingBytes: 0, closed: false };
       if (server.upgrade(req, { data })) {
         return undefined;
       }
@@ -424,17 +465,32 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
         clients.add(client);
         void connect(client);
       },
+      backpressureLimit: backpressureBytes,
       message(client, message) {
         const frame = typeof message === "string" ? message : new Uint8Array(message);
-        if (client.data.upstream === null) {
+        const upstream = client.data.upstream;
+        if (upstream === null) {
           client.data.pending.push(frame);
-        } else {
-          client.data.upstream.send(frame);
+          client.data.pendingBytes += typeof frame === "string" ? Buffer.byteLength(frame) : frame.byteLength;
+          if (client.data.pending.length > MAX_PENDING_FRAMES || client.data.pendingBytes > MAX_PENDING_BYTES) {
+            client.data.pending = [];
+            client.close(UPSTREAM_GONE, "too much sent before the machine answered");
+          }
+          return;
+        }
+        if (upstream.readyState !== WebSocket.OPEN) {
+          // The upstream is closing, and its close event closes this socket with 1012.
+          return;
+        }
+        upstream.send(frame);
+        if (upstream.bufferedAmount > backpressureBytes) {
+          client.close(UPSTREAM_GONE, "the machine fell behind T3 Code");
         }
       },
       close(client) {
         clients.delete(client);
         client.data.closed = true;
+        // Always 1000. T3 Code's own close code means nothing to T3, which only needs to let go.
         client.data.upstream?.close(1000);
       },
     },
@@ -445,9 +501,10 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     get openTickets(): number {
       return tickets.size;
     },
-    closeSockets(code: number, reason: string): void {
+    revoke(): void {
+      tickets.clear();
       for (const client of [...clients]) {
-        client.close(code, reason);
+        client.close(REVOKED, "the pairing was revoked");
       }
     },
     stop(): void {
@@ -494,6 +551,13 @@ function removeDirectEndpoints(value: unknown): boolean {
 
 /** T3 Code reconnects after this close code, about 250 ms later, and subscribes again (§10.3). */
 const UPSTREAM_GONE = 1012;
+
+/** Policy violation. A revoked pairing's socket closes with it. */
+const REVOKED = 1008;
+
+/** Frames from T3 Code that may wait for the upstream socket to open, and their total bytes. */
+const MAX_PENDING_FRAMES = 1_000;
+const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 
 class UpstreamSocketError extends Error {
   constructor(message: string) {

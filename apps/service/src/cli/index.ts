@@ -166,11 +166,12 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
         parsedCommand.body,
       );
       io.stdout(formatMachineDetail(created, clock()));
-      io.stdout(
-        created.pairingLink
-          ? formatPairingLink(created.name, created.pairingLink.url, null)
-          : `${created.name} has no pairing link yet. Run "t3modal pair ${created.name}" to make one.\n`,
-      );
+      if (created.pairingLink) {
+        const copied = await copyLink(created.pairingLink.url, opts.clipboard);
+        io.stdout(formatPairingLink(created.name, created.pairingLink.url, copied));
+      } else {
+        io.stdout(`${created.name} has no pairing link yet. Run "t3modal pair ${created.name}" to make one.\n`);
+      }
       return 0;
     }
 
@@ -182,13 +183,7 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
         return 0;
       }
       const link = await client.request<PairingLink>("POST", path);
-      let copied: boolean;
-      try {
-        await (opts.clipboard ?? copyWithPbcopy)(link.url);
-        copied = true;
-      } catch {
-        copied = false;
-      }
+      const copied = await copyLink(link.url, opts.clipboard);
       io.stdout(formatPairingLink(parsedCommand.name, link.url, copied));
       return 0;
     }
@@ -548,15 +543,20 @@ function parsePairArgs(args: readonly string[]): { name: string; revoke: boolean
 const PASTE_HINT =
   'In T3 Code, open Settings, then Connections. Click "Add environment", choose "Remote link" and paste the link into Host.';
 
-/**
- * The pairing link and where to paste it. copied is null when nothing tried the clipboard, as after
- * a create.
- */
-function formatPairingLink(name: string, url: string, copied: boolean | null): string {
-  const lasts = "It pairs one T3 Code install and expires in 15 minutes.";
-  const prefix =
-    copied === null ? "" : copied ? "It's on the clipboard. " : "Copying it to the clipboard failed, so copy it from here. ";
-  return `Pairing link for ${name}:\n  ${url}\n${prefix}${lasts}\n${PASTE_HINT}\n`;
+/** The pairing link, whether it reached the clipboard, and where to paste it. */
+function formatPairingLink(name: string, url: string, copied: boolean): string {
+  const clipboard = copied ? "It's on the clipboard." : "Copying it to the clipboard failed, so copy it from here.";
+  return `Pairing link for ${name}:\n  ${url}\n${clipboard} It pairs one T3 Code install and expires in 15 minutes.\n${PASTE_HINT}\n`;
+}
+
+/** Copies the link, and says whether that worked. A failed copy never fails the command. */
+async function copyLink(url: string, clipboard: ((text: string) => Promise<void>) | undefined): Promise<boolean> {
+  try {
+    await (clipboard ?? copyWithPbcopy)(url);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function formatRevoke(name: string, result: RevokeResult): string {

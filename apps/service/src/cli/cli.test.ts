@@ -324,6 +324,9 @@ describe("CLI commands against a live loopback local API", () => {
     };
   }
 
+  /** For runs that don't look at the clipboard, so no test reaches the real one. */
+  const noClipboard = async (): Promise<void> => {};
+
   /** A clipboard that records what it got, or fails. */
   function fakeClipboard(fail = false): { copied: string[]; clipboard: (text: string) => Promise<void> } {
     const copied: string[] = [];
@@ -340,7 +343,7 @@ describe("CLI commands against a live loopback local API", () => {
     'In T3 Code, open Settings, then Connections. Click "Add environment", choose "Remote link" and paste the link into Host.';
 
   test("pair prints the machine's pairing link, copies it and says where to paste it", async () => {
-    await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now });
+    await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard });
     const c = captureIo();
     const clip = fakeClipboard();
 
@@ -356,7 +359,7 @@ describe("CLI commands against a live loopback local API", () => {
   });
 
   test("pair still prints the link when the clipboard fails", async () => {
-    await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now });
+    await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard });
     const c = captureIo();
 
     const code = await runCli(["pair", "dev"], { env: cliEnv(), io: c.io, clock: () => now, clipboard: fakeClipboard(true).clipboard });
@@ -373,7 +376,7 @@ describe("CLI commands against a live loopback local API", () => {
     [{ removed: 0, corrupt: false }, "dev had no pairings.\n"],
     [{ removed: 0, corrupt: true }, "The saved pairings for dev were corrupt, so they are cleared. Each T3 Code install must pair again.\n"],
   ])("pair --revoke reports %p", async (result, expected) => {
-    await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now });
+    await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard });
     revokeResult = result;
     const c = captureIo();
     const clip = fakeClipboard();
@@ -397,7 +400,7 @@ describe("CLI commands against a live loopback local API", () => {
   });
 
   test("pair on a machine whose proxy isn't running exits 1 with the service's message", async () => {
-    await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now });
+    await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard });
     pairError = new ProxyNotRunningError("dev's proxy isn't running, because port 4773 is in use.");
     const c = captureIo();
 
@@ -416,21 +419,35 @@ describe("CLI commands against a live loopback local API", () => {
     expect(c.stderr()).toBe(`${message}\n`);
   });
 
-  test("create prints the new machine's pairing link and where to paste it", async () => {
+  test("create prints the new machine's pairing link, copies it and says where to paste it", async () => {
+    const c = captureIo();
+    const clip = fakeClipboard();
+
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: c.io, clock: () => now, clipboard: clip.clipboard })).toBe(0);
+
+    expect(clip.copied).toEqual([PAIR_URL]);
+    expect(c.stdout()).toEndWith(
+      `Pairing link for dev:\n  ${PAIR_URL}\n` +
+        "It's on the clipboard. It pairs one T3 Code install and expires in 15 minutes.\n" +
+        `${PASTE_HINT}\n`,
+    );
+  });
+
+  test("a create whose copy fails still prints the link and succeeds", async () => {
     const c = captureIo();
 
-    expect(await runCli(["create", "dev"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: c.io, clock: () => now, clipboard: fakeClipboard(true).clipboard })).toBe(0);
 
-    expect(c.stdout()).toContain(`Pairing link for dev:\n  ${PAIR_URL}\n`);
-    expect(c.stdout()).toContain("It pairs one T3 Code install and expires in 15 minutes.");
-    expect(c.stdout()).toContain(PASTE_HINT);
+    expect(c.stdout()).toContain(`  ${PAIR_URL}\nCopying it to the clipboard failed, so copy it from here.`);
   });
 
   test("a create whose pairing failed still succeeds and says to run t3modal pair", async () => {
     pairError = new Error("boom");
     const c = captureIo();
+    const clip = fakeClipboard();
 
-    expect(await runCli(["create", "dev"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: c.io, clock: () => now, clipboard: clip.clipboard })).toBe(0);
+    expect(clip.copied).toEqual([]);
 
     expect(c.stdout()).toContain("dev");
     expect(c.stdout()).toContain('dev has no pairing link yet. Run "t3modal pair dev" to make one.\n');
@@ -439,7 +456,7 @@ describe("CLI commands against a live loopback local API", () => {
 
   test("create prints Preparing image and summary, and list and status show power, size, URLs, saving and restarts in X h", async () => {
     const c = captureIo();
-    const createCode = await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: c.io, clock: () => now });
+    const createCode = await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: c.io, clock: () => now, clipboard: noClipboard });
     expect(createCode).toBe(0);
     expect(c.stdout()).toContain("Preparing image");
     expect(c.stdout()).toContain("dev");
@@ -472,7 +489,7 @@ describe("CLI commands against a live loopback local API", () => {
 
   test("wake handles budget_exceeded with --force hint and succeeds with --force", async () => {
     const c = captureIo();
-    expect(await runCli(["create", "dev"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: c.io, clock: () => now, clipboard: noClipboard })).toBe(0);
     const m = machines.get("m_1")!;
     machines.set("m_1", { ...m, power: "stopped", sandboxId: null, endpoints: null });
     budgetBlocked = true;
@@ -576,8 +593,8 @@ describe("CLI commands against a live loopback local API", () => {
   });
 
   test("status shows each machine's reported and estimated cost this month", async () => {
-    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
-    expect(await runCli(["create", "ci"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
+    expect(await runCli(["create", "ci"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
     usageReport = {
       statsUntil: now,
       machines: [
@@ -600,7 +617,7 @@ describe("CLI commands against a live loopback local API", () => {
   });
 
   test("status names the share of machines the laptop doesn't know and keeps the controller's total", async () => {
-    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
     usageReport = {
       statsUntil: now,
       machines: [
@@ -644,7 +661,7 @@ describe("CLI commands against a live loopback local API", () => {
   });
 
   test("status with a name shows that machine's cost this month", async () => {
-    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
     usageReport = {
       statsUntil: now,
       machines: [{ id: "m_1", name: "dev", deleted: false, costByDay: {}, reportedUsd: 0.5, estimatedUsd: 0.25 }],
@@ -660,7 +677,7 @@ describe("CLI commands against a live loopback local API", () => {
   });
 
   test("status still lists the machines and says the cost is unavailable when the controller can't report usage", async () => {
-    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
     usageReport = new ControllerTransportError("controller did not answer");
     const s = captureIo();
     expect(await runCli(["status"], { env: cliEnv(), io: s.io, clock: () => now })).toBe(0);
@@ -687,7 +704,7 @@ describe("CLI commands against a live loopback local API", () => {
     expect(await runCli(["status"], { env: cliEnv(), io: empty.io, clock: () => now })).toBe(0);
     expect(empty.stdout()).toBe("No machines.\nTotal this month: $0.45, including $0.45 for deleted machines\nController cost is unavailable.\n");
 
-    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
     usageReport = {
       ...usageReport,
       machines: [...usageReport.machines, { id: "m_1", name: "dev", deleted: false, costByDay: {}, reportedUsd: 2, estimatedUsd: 0 }],
@@ -700,7 +717,7 @@ describe("CLI commands against a live loopback local API", () => {
   });
 
   test("a wake refusal that lacks the spend or the budget falls back to the controller's message and the --force hint", async () => {
-    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
     const m = machines.get("m_1")!;
     machines.set("m_1", { ...m, power: "stopped", sandboxId: null, endpoints: null });
     budgetBlocked = true;
@@ -715,13 +732,13 @@ describe("CLI commands against a live loopback local API", () => {
   test("create over the budget is refused with the budget, the spend and the --force command", async () => {
     budgetBlocked = true;
     const blocked = captureIo();
-    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: blocked.io, clock: () => now })).toBe(1);
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: blocked.io, clock: () => now, clipboard: noClipboard })).toBe(1);
     expect(blocked.stderr()).toBe(
       'The $20.00 monthly budget is reached, with $20.50 spent this month. Run "t3modal create dev --size small --force" to create dev anyway.\n',
     );
 
     const forced = captureIo();
-    expect(await runCli(["create", "dev", "--force"], { env: cliEnv(), io: forced.io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev", "--force"], { env: cliEnv(), io: forced.io, clock: () => now, clipboard: noClipboard })).toBe(0);
     expect(forced.stdout()).toContain("running");
   });
 
@@ -729,14 +746,14 @@ describe("CLI commands against a live loopback local API", () => {
     budgetBlocked = true;
     const c = captureIo();
     expect(
-      await runCli(["create", "big", "--size", "large", "--t3-version", "0.1.10"], { env: cliEnv(), io: c.io, clock: () => now }),
+      await runCli(["create", "big", "--size", "large", "--t3-version", "0.1.10"], { env: cliEnv(), io: c.io, clock: () => now, clipboard: noClipboard }),
     ).toBe(1);
     expect(c.stderr()).toBe(
       'The $20.00 monthly budget is reached, with $20.50 spent this month. Run "t3modal create big --size large --t3-version 0.1.10 --force" to create big anyway.\n',
     );
 
     const plain = captureIo();
-    expect(await runCli(["create", "dev"], { env: cliEnv(), io: plain.io, clock: () => now })).toBe(1);
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: plain.io, clock: () => now, clipboard: noClipboard })).toBe(1);
     expect(plain.stderr()).toContain('Run "t3modal create dev --force" to create dev anyway.');
   });
 
@@ -744,13 +761,13 @@ describe("CLI commands against a live loopback local API", () => {
     budgetBlocked = true;
     budgetNumbers = [Number.NaN, Number.NaN];
     const c = captureIo();
-    expect(await runCli(["create", "dev"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(1);
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: c.io, clock: () => now, clipboard: noClipboard })).toBe(1);
     expect(c.stderr()).toBe("over budget. Pass --force to override the monthly budget for one create.\n");
   });
 
   test("delete refuses while an agent works with --anyway hint and deletes with --anyway", async () => {
     const c = captureIo();
-    expect(await runCli(["create", "dev"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: c.io, clock: () => now, clipboard: noClipboard })).toBe(0);
     workingThreads = 1;
 
     const refused = captureIo();
@@ -930,7 +947,7 @@ describe("CLI commands against a live loopback local API", () => {
 
   test("sleep puts an idle machine to sleep and prints busy error without --anyway when working", async () => {
     const c = captureIo();
-    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: c.io, clock: () => now, clipboard: noClipboard })).toBe(0);
 
     workingThreads = 1;
     const busy = captureIo();
@@ -944,7 +961,7 @@ describe("CLI commands against a live loopback local API", () => {
   });
 
   test("settings shows that a machine reruns its terminal commands, which a machine from before the setting does too", async () => {
-    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
     machines.set("m_1", { ...machines.get("m_1")!, rerunCommands: true });
     const c = captureIo();
     expect(await runCli(["settings", "dev"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
@@ -959,7 +976,7 @@ describe("CLI commands against a live loopback local API", () => {
   });
 
   test("a change while the machine starts says the boot under way keeps the old setting", async () => {
-    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
     machines.set("m_1", { ...machines.get("m_1")!, power: "starting" });
     const c = captureIo();
     expect(await runCli(["settings", "dev", "--rerun-commands", "off"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
@@ -972,7 +989,7 @@ describe("CLI commands against a live loopback local API", () => {
   });
 
   test("settings --rerun-commands off turns the reruns off from the next fresh boot, and on turns them back on", async () => {
-    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
     const off = captureIo();
     expect(await runCli(["settings", "dev", "--rerun-commands", "off"], { env: cliEnv(), io: off.io, clock: () => now })).toBe(0);
     expect(off.stdout()).toBe("Rerun terminal commands after a fresh boot: off\nThis applies from the machine's next fresh boot.\n");
@@ -1008,7 +1025,7 @@ describe("CLI commands against a live loopback local API", () => {
   });
 
   test("the local API refuses settings with a key other than rerunCommands, as the controller does", async () => {
-    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
     for (const body of [{ rerunCommands: false, extra: 1 }, { extra: 1 }]) {
       const res = await fetch(`http://127.0.0.1:${server!.port}/machines/dev/settings`, {
         method: "PUT",
@@ -1022,7 +1039,7 @@ describe("CLI commands against a live loopback local API", () => {
   });
 
   test("the local API refuses settings whose rerunCommands isn't a boolean", async () => {
-    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
     for (const body of [{ rerunCommands: "off" }, {}, { rerunCommands: null }]) {
       const res = await fetch(`http://127.0.0.1:${server!.port}/machines/dev/settings`, {
         method: "PUT",
@@ -1037,7 +1054,7 @@ describe("CLI commands against a live loopback local API", () => {
 
   test("resize applies immediately on idle machine, queues pendingSize on working and stopped machines, shows it in list and status, and prints wakeSkipped notice", async () => {
     const c = captureIo();
-    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: c.io, clock: () => now })).toBe(0);
+    expect(await runCli(["create", "dev", "--size", "small"], { env: cliEnv(), io: c.io, clock: () => now, clipboard: noClipboard })).toBe(0);
 
     // Idle resize applies immediately.
     const idleResize = captureIo();

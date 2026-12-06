@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { connect as connectTcp, type Socket } from "node:net";
 import { MemorySecrets } from "../api/fake-deps.ts";
 import { MachineAsleepError } from "../machines/index.ts";
-import { startFakeT3, type FakeT3 } from "./fake-t3.ts";
+import { startFakeT3, startStalledUpstream, type FakeT3 } from "./fake-t3.ts";
 import { startMachineProxy, type MachineProxy } from "./index.ts";
 import { ProxyTokens } from "./tokens.ts";
 
@@ -63,6 +64,11 @@ function setup(
     refreshError?: Error;
     ticketUses?: boolean;
     ticketGate?: Promise<void>;
+    /** Where t3Upstream points instead of the fake T3. */
+    upstreamUrl?: string;
+    socketRetryMs?: number;
+    socketOpenTimeoutMs?: number;
+    backpressureBytes?: number;
   } = {},
 ): Harness {
   const t3 = startFakeT3({
@@ -95,7 +101,7 @@ function setup(
         if (upstreamError !== null) throw upstreamError;
         if (!awake) throw new MachineAsleepError("box");
         return {
-          endpoint: { url: t3.url, token: opts.connectToken ?? CONNECT_TOKEN },
+          endpoint: { url: opts.upstreamUrl ?? t3.url, token: opts.connectToken ?? CONNECT_TOKEN },
           upstreamToken: opts.upstreamToken ?? UPSTREAM_TOKEN,
           async refresh() {
             refreshes += 1;
@@ -107,7 +113,9 @@ function setup(
     tokens,
     log: (line) => logs.push(line),
     ...(opts.clock ? { clock: opts.clock } : {}),
-    socketRetryMs: 10,
+    socketRetryMs: opts.socketRetryMs ?? 10,
+    ...(opts.socketOpenTimeoutMs === undefined ? {} : { socketOpenTimeoutMs: opts.socketOpenTimeoutMs }),
+    ...(opts.backpressureBytes === undefined ? {} : { backpressureBytes: opts.backpressureBytes }),
   });
   running.push(() => proxy.stop(), () => t3.stop());
   const harness: Harness = {
@@ -1022,7 +1030,7 @@ describe("machine proxy over WebSocket", () => {
 
     const client = openClient(h, "/ws", { wsTicket: ticket });
 
-    expect((await client.closed).code).toBe(1012);
+    expect(await client.closed).toEqual({ code: 1012, reason: 'Machine is asleep. Run "t3modal wake box".' });
     expect(h.upstreamCalls).toBe(2);
   });
 
@@ -1047,4 +1055,177 @@ describe("machine proxy over WebSocket", () => {
     expect((await client.closed).code).toBe(1012);
     expect(h.refreshes()).toBe(0);
   });
+
+  test("a ticket issued before a revoke never opens a socket after it", async () => {
+    const h = setup();
+    const ticket = await proxyTicket(h, await h.pair());
+
+    h.proxy.revoke();
+
+    expect(h.proxy.openTickets).toBe(0);
+    expect(await openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: ticket }).opened).toBe(false);
+    expect(h.t3.sockets).toHaveLength(0);
+  });
+
+  test("revoke closes an open socket with 1008, and its upstream", async () => {
+    const h = setup();
+    const client = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: await proxyTicket(h, await h.pair()) });
+    const upstream = await h.t3.nextSocket();
+    await client.opened;
+
+    h.proxy.revoke();
+
+    expect((await client.closed).code).toBe(1008);
+    expect((await upstream.closed).code).toBe(1000);
+  });
+
+  test("a revoke while the upstream is still opening closes T3 Code's socket, then the upstream as it opens", async () => {
+    let release!: () => void;
+    const h = setup({ ticketGate: new Promise<void>((resolve) => (release = resolve)) });
+    const client = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: await proxyTicket(h, await h.pair()) });
+    expect(await client.opened).toBe(true);
+
+    h.proxy.revoke();
+    expect((await client.closed).code).toBe(1008);
+    const upstream = h.t3.nextSocket();
+    release();
+
+    expect((await (await upstream).closed).code).toBe(1000);
+  });
+
+  test("an upstream ticket request with no answer in time counts as no answer, so it is tried once more", async () => {
+    const h = setup({ ticketGate: new Promise<void>(() => {}), socketOpenTimeoutMs: 50 });
+    const ticket = await proxyTicket(h, await h.pair());
+
+    const client = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: ticket });
+
+    expect((await client.closed).code).toBe(1012);
+    expect(h.upstreamCalls).toBe(3);
+    expect(h.logs.some((line) => line.includes("NoAnswerError"))).toBe(true);
+  });
+
+  test("an upstream socket that never opens counts as no answer, so it is tried once more", async () => {
+    const stalled = await startStalledUpstream({ accept: false });
+    running.push(() => stalled.stop());
+    const h = setup({ upstreamUrl: stalled.url, socketOpenTimeoutMs: 100 });
+    const ticket = await proxyTicket(h, await h.pair());
+
+    const client = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: ticket });
+
+    expect((await client.closed).code).toBe(1012);
+    expect(h.upstreamCalls).toBe(3);
+  });
+
+  test("T3 Code closing during the wait before the retry stops the retry", async () => {
+    const h = setup({ socketRetryMs: 200 });
+    const ticket = await proxyTicket(h, await h.pair());
+    h.deadCalls = 1;
+
+    const client = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: ticket });
+    await client.opened;
+    await eventually(() => expect(h.upstreamCalls).toBe(2));
+    await Bun.sleep(50);
+    client.ws.close();
+    await client.closed;
+    await Bun.sleep(300);
+
+    expect(h.upstreamCalls).toBe(2);
+    expect(h.t3.sockets).toHaveLength(0);
+  });
+
+  const MIB = 1024 * 1024;
+  test.each([
+    ["1,000 frames are kept", Array<number>(1_000).fill(10), true],
+    ["1,001 frames close the socket", Array<number>(1_001).fill(10), false],
+    ["8 MiB is kept", [4 * MIB, 4 * MIB], true],
+    ["8 MiB and 1 byte close the socket", [4 * MIB, 4 * MIB, 1], false],
+  ])("%s while the upstream opens", async (_label, sizes, kept) => {
+    let release!: () => void;
+    const h = setup({ ticketGate: new Promise<void>((resolve) => (release = resolve)) });
+    const client = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: await proxyTicket(h, await h.pair()) });
+    await client.opened;
+
+    for (const size of sizes) client.ws.send(new Uint8Array(size));
+
+    if (kept) {
+      release();
+      const upstream = await h.t3.nextSocket();
+      await eventually(() => expect(upstream.received).toHaveLength(sizes.length));
+      const bytes = upstream.received.reduce((sum, f) => sum + (typeof f === "string" ? f.length : f.byteLength), 0);
+      expect(bytes).toBe(sizes.reduce((a, b) => a + b, 0));
+    } else {
+      expect((await client.closed).code).toBe(1012);
+      release();
+    }
+  });
+
+  test("a T3 Code that stops reading gets its socket closed with 1012, and the upstream closes", async () => {
+    const h = setup({ backpressureBytes: 1024 * 1024 });
+    const ticket = await proxyTicket(h, await h.pair());
+    const raw = await openPausedClient(h, `/ws?${new URLSearchParams({ ...T3_SOCKET_PARAMS, wsTicket: ticket })}`);
+    const upstream = await h.t3.nextSocket();
+
+    const big = new Uint8Array(1024 * 1024);
+    for (let i = 0; i < 40; i += 1) upstream.send(big);
+
+    expect((await upstream.closed).code).toBe(1000);
+    raw.destroy();
+  });
+
+  test("a T3 Code that reads slowly but stays under the limit keeps its socket and gets every byte", async () => {
+    const h = setup({ backpressureBytes: 8 * 1024 * 1024 });
+    const ticket = await proxyTicket(h, await h.pair());
+    const raw = await openPausedClient(h, `/ws?${new URLSearchParams({ ...T3_SOCKET_PARAMS, wsTicket: ticket })}`);
+    const upstream = await h.t3.nextSocket();
+    let upstreamClosed = false;
+    void upstream.closed.then(() => (upstreamClosed = true));
+
+    const frame = new Uint8Array(1024 * 1024);
+    for (let i = 0; i < 4; i += 1) upstream.send(frame);
+    await Bun.sleep(200);
+    expect(upstreamClosed).toBe(false);
+
+    let bytes = 0;
+    raw.on("data", (chunk: Buffer) => (bytes += chunk.length));
+    raw.resume();
+    // 4 frames of 1 MiB, each with a 10-byte header.
+    await eventually(() => expect(bytes).toBe(4 * (1024 * 1024 + 10)));
+    expect(upstreamClosed).toBe(false);
+  });
+
+  test("an upstream that stops reading gets T3 Code's socket closed with 1012", async () => {
+    const stalled = await startStalledUpstream({ accept: true });
+    running.push(() => stalled.stop());
+    const h = setup({ upstreamUrl: stalled.url, backpressureBytes: 1024 * 1024 });
+    const client = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: await proxyTicket(h, await h.pair()) });
+    await client.opened;
+    await Bun.sleep(100);
+
+    const big = new Uint8Array(1024 * 1024);
+    for (let i = 0; i < 40; i += 1) client.ws.send(big);
+
+    expect((await client.closed).code).toBe(1012);
+  });
 });
+
+/**
+ * A T3 Code socket over raw TCP that completes the upgrade and then never reads, so the proxy's
+ * sends to it back up.
+ */
+function openPausedClient(h: Harness, pathAndQuery: string): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = connectTcp(h.proxy.port, "127.0.0.1", () => {
+      socket.write(
+        `GET ${pathAndQuery} HTTP/1.1\r\nHost: 127.0.0.1:${h.proxy.port}\r\nOrigin: t3code://app\r\nUpgrade: websocket\r\n` +
+          "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+      );
+    });
+    socket.on("error", () => {});
+    socket.once("data", (buf) => {
+      if (!buf.toString("latin1").startsWith("HTTP/1.1 101")) reject(new Error("the upgrade failed"));
+      socket.pause();
+      resolve(socket);
+    });
+    running.push(() => socket.destroy());
+  });
+}
