@@ -269,6 +269,16 @@ export class MachineRuntime {
   private readonly captureSettled = new Map<string, Promise<void>>();
   /** The last drain sequence a capture started for, per machine, so each drain gets one capture. */
   private readonly capturedSequences = new Map<string, number>();
+  /**
+   * The deadline of the first capture for each machine's latest drain sequence. A capture restarted
+   * for the same sequence keeps it, since the daemon's wait started then.
+   */
+  private readonly captureDeadlines = new Map<string, { sequence: number; deadlineAt: number }>();
+  /**
+   * Each machine's committed capture sequence. It is read from disk once, then kept from this
+   * runtime's commits and deletes, so a view never reads a capture.
+   */
+  private readonly captureSequences = new Map<string, number | null>();
 
   /** Connect endpoints stay strictly in memory only (§8.5, ADR 0003). */
   private readonly endpoints = new Map<string, MachineEndpoints>();
@@ -543,6 +553,9 @@ export class MachineRuntime {
     if (running !== undefined && running.sequence !== sequence) {
       running.abort.abort();
       this.runningCaptures.delete(record.id);
+      // A status with no drain may be an answer the daemon gave just before the drain, arriving
+      // late. Forgetting the sequence lets a later draining sighting restart its capture.
+      if (sequence === null) this.capturedSequences.delete(record.id);
     }
     // Only draining waits for the ack. Seen later, the daemon is already past it.
     if (st.phase !== "draining" || sequence === null || this.captures === null || !this.captureEnabled) return;
@@ -550,8 +563,10 @@ export class MachineRuntime {
     this.capturedSequences.set(record.id, sequence);
     const entry = { sequence, abort: new AbortController() };
     this.runningCaptures.set(record.id, entry);
-    // The budget starts when the laptop sees draining, even while an old capture settles.
-    const deadlineAt = this.clock() + CAPTURE_BUDGET_MS;
+    // The budget starts when the laptop first sees the drain, even while an old capture settles.
+    const first = this.captureDeadlines.get(record.id);
+    const deadlineAt = first?.sequence === sequence ? first.deadlineAt : this.clock() + CAPTURE_BUDGET_MS;
+    this.captureDeadlines.set(record.id, { sequence, deadlineAt });
     const captures = this.captures;
     const before = this.captureSettled.get(record.id) ?? Promise.resolve();
     const settled = before.then(() => this.runCapture(captures, record, entry, deadlineAt, machineSecret));
@@ -597,6 +612,7 @@ export class MachineRuntime {
         return;
       }
       pending.commit();
+      this.captureSequences.set(record.id, sequence);
     } catch (err) {
       pending?.discard();
       // The capture logs its own failures. This names only what else went wrong.
@@ -604,6 +620,13 @@ export class MachineRuntime {
     } finally {
       if (this.runningCaptures.get(record.id) === entry) this.runningCaptures.delete(record.id);
     }
+  }
+
+  /** The machine's committed capture sequence, read from disk the first time only. */
+  private captureSequence(machineId: string): number | null {
+    if (this.captures === null) return null;
+    if (!this.captureSequences.has(machineId)) this.captureSequences.set(machineId, this.captures.sequence(machineId));
+    return this.captureSequences.get(machineId) ?? null;
   }
 
   /** Why the proxy can't reach a machine the runtime holds no URLs for, from the controller's last answer. */
@@ -816,6 +839,8 @@ export class MachineRuntime {
     this.runningCaptures.get(record.id)?.abort.abort();
     this.runningCaptures.delete(record.id);
     this.capturedSequences.delete(record.id);
+    this.captureDeadlines.delete(record.id);
+    this.captureSequences.delete(record.id);
     this.captures?.remove(record.id);
     await this.secrets.delete(secretKeys.machineSecret(record.id));
     await this.secrets.delete(secretKeys.upstreamToken(record.id));
@@ -1575,7 +1600,7 @@ export class MachineRuntime {
     const ep = this.endpoints.get(record.id);
     const power = this.derivePower(record.id, remote, daemonStatus);
     const isAwake = power === "running" || power === "standby";
-    const captured = this.captures?.sequence(record.id) ?? null;
+    const captured = this.captureSequence(record.id);
 
     return {
       id: record.id,

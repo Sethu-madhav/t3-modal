@@ -16,7 +16,7 @@ import type {
   WakeMachineResponse,
 } from "@t3modal/shared";
 import { startLocalApi, type LocalApiProxies, type LocalApiServer } from "../api/index.ts";
-import { readCapture, removeCapture, writePendingCapture, type CaptureParts } from "../proxy/capture-store.ts";
+import { readCaptureSequence, removeCapture, writePendingCapture, type CaptureParts } from "../proxy/capture-store.ts";
 import { ProxyNotRunningError } from "../proxy/hub.ts";
 import type { RevokeResult } from "../proxy/tokens.ts";
 import {
@@ -301,7 +301,7 @@ describe("CLI commands against a live loopback local API", () => {
       clock: () => now,
       captures: {
         run: () => Promise.reject(new Error("no capture runs in the CLI tests")),
-        sequence: (machineId) => readCapture(dir, machineId)?.sequence ?? null,
+        sequence: (machineId) => readCaptureSequence(dir, machineId),
         remove: (machineId) => removeCapture(dir, machineId),
       },
     });
@@ -501,21 +501,22 @@ describe("CLI commands against a live loopback local API", () => {
     ["stale", { lastSleep: { sequence: 5, acked: false }, lastSleepOpId: "op_sleep" }, 5, "Capture: stale"],
     ["none", { lastSleep: { sequence: 5, acked: true }, lastSleepOpId: "op_sleep" }, null, "Capture: none"],
   ])("status with a name says the capture is %s", async (_state, controller, sequence, line) => {
+    // The runtime reads a capture from disk once, so the capture is there before the machine is.
+    if (sequence !== null) writeSampleCapture(dir, "m_1", sequence);
     expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
     const m = machines.get("m_1")!;
     machines.set("m_1", { ...m, power: "stopped", sandboxId: null, endpoints: null, ...controller });
-    if (sequence !== null) writeSampleCapture(dir, "m_1", sequence);
     const s = captureIo();
     expect(await runCli(["status", "dev"], { env: cliEnv(), io: s.io, clock: () => now })).toBe(0);
     expect(s.stdout().split("\n")).toContain(line);
   });
 
   test("status without a name gives each machine's capture in its row, and list doesn't", async () => {
+    writeSampleCapture(dir, "m_1", 5);
     expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
     expect(await runCli(["create", "ci"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
     const m = machines.get("m_1")!;
     machines.set("m_1", { ...m, power: "stopped", sandboxId: null, endpoints: null, lastSleep: { sequence: 5, acked: true }, lastSleepOpId: "op_sleep" });
-    writeSampleCapture(dir, "m_1", 5);
     const s = captureIo();
     expect(await runCli(["status"], { env: cliEnv(), io: s.io, clock: () => now })).toBe(0);
     const lines = s.stdout().split("\n");

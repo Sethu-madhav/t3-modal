@@ -1055,7 +1055,7 @@ Writing a capture first deletes the machine's `.tmp` folders of every sequence, 
 
 No clocks are compared. t3boat compared the controller's `stoppedAt` with the capture's time, which clock skew can break. Its rule also counted a capture as fresh after a wake, a run and a crash, because Cleanup keeps `lastSleep`. A crash or a takeover ends the sandbox without a sleep and clears `lastSleepOpId`, so the capture goes stale. Freshness is computed when needed and never stored.
 
-**When it runs.** Every drain gets a capture and an ack, in memory, disk and rollover sleeps alike. The runtime starts it the first time it sees the daemon in `draining` with a drain sequence. That is usually the 5 s daemon poll. For `t3modal sleep` and a resize, it is the answer to `POST /drain`. Each sequence gets 1 capture. A daemon seen only in `quiescing` or later gets none, because it no longer waits. The controller's takeover has no drain, so it leaves the capture stale.
+**When it runs.** Every drain gets a capture and an ack, in memory, disk and rollover sleeps alike. The runtime starts it the first time it sees the daemon in `draining` with a drain sequence. That is usually the 5 s daemon poll. For `t3modal sleep` and a resize, it is the answer to `POST /drain`. Each sequence gets 1 capture, unless a status with no drain aborts it. That status may be an answer the daemon gave just before the drain, arriving late. So the runtime forgets that sequence, and a later `draining` sighting of it restarts the capture within the first capture's 20 s. A daemon seen only in `quiescing` or later gets none, because it no longer waits. The controller's takeover has no drain, so it leaves the capture stale.
 
 **The ack.** The order is:
 1. The capture is written to `.tmp` in full and fsynced.
@@ -1066,7 +1066,11 @@ That 409 means a person's use cancelled the drain, so the new capture is discard
 
 **Abandoning a capture.** A daemon status with no drain, or with another sequence, aborts the running capture. So do deleting the machine and stopping the service. An aborted capture sends no ack and leaves nothing on disk. `t3modal delete` removes the machine's capture folder. A machine has one capture at a time. A new drain's capture waits until the aborted one settles, and its 20 s still count from when the laptop saw `draining`. A capture aborted while it waits never starts.
 
-**Status.** Freshness is computed for each view from the controller's last answer. `t3modal status` shows it (§8.2).
+**Restarts.** The runtime keeps its drain state in memory only, so a service restart mid-drain has 2 known gaps:
+- A restart between the ack and the commit leaves the new capture uncommitted. The controller records the ack, but the capture on disk has the old sequence, so status says stale.
+- A restart while the daemon drains starts a new capture with a fresh 20 s. The daemon's 30 s wait started earlier, so it may sleep before that capture acks. The capture is then stale.
+
+**Status.** Freshness is computed for each view from the controller's last answer and the capture's sequence. The runtime reads each machine's sequence once, from `capture.json` alone, and then keeps it from its own commits and deletes. So a view never parses a capture's threads. `t3modal status` shows freshness (§8.2).
 
 - **Answering from the capture.** When T3 Code connects to a sleeping machine with a fresh capture, the proxy answers those reads from it. Subscriptions get the captured state and no updates.
 - **Calls that wake the machine.** Any other call holds its messages for up to 90 seconds. Those include sending a message, opening a terminal and opening a thread the capture doesn't include. During the hold, the proxy wakes the machine and then forwards them in order. If the wake fails or takes too long, the proxy returns an error that T3 Code shows.

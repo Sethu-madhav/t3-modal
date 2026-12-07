@@ -15,7 +15,7 @@ import { BunKeychain, DEFAULT_KEYCHAIN_SERVICE, secretKeys, type SecretStore } f
 import { MachineRuntime } from "./machines/index.ts";
 import { Notices, serviceNotifier, type Notifier } from "./notices/index.ts";
 import { captureMachine } from "./proxy/capture.ts";
-import { readCapture, removeCapture } from "./proxy/capture-store.ts";
+import { readCaptureSequence, removeCapture } from "./proxy/capture-store.ts";
 import { ProxyHub } from "./proxy/hub.ts";
 import { ProxyTokens } from "./proxy/tokens.ts";
 import {
@@ -126,7 +126,7 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
     // Each drain refreshes the capture in ~/.t3modal/captures (§10.4).
     captures: {
       run: (req) => captureMachine({ ...req, stateDir, log }),
-      sequence: (machineId) => readCapture(stateDir, machineId)?.sequence ?? null,
+      sequence: (machineId) => readCaptureSequence(stateDir, machineId),
       remove: (machineId) => removeCapture(stateDir, machineId),
     },
   });
