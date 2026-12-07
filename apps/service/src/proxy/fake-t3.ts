@@ -64,6 +64,8 @@ export type FakeRpc = {
   delayMs?: (tag: string, payload: Record<string, unknown>) => number;
   /** Sends every message inside a JSON array, as Effect RPC may batch them. */
   batch?: boolean;
+  /** Methods that answer with one Success Exit carrying this value, as a command does. */
+  exits?: Record<string, (payload: Record<string, unknown>) => unknown>;
 };
 
 /** One RPC request the fake received on /ws. */
@@ -171,6 +173,11 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
         rpcRequests.push({ id, tag, payload, headers: message.headers });
         if (rpc.defectFor?.(tag)) {
           ws.send(JSON.stringify({ _tag: "Defect", defect: "fake defect" }));
+          return;
+        }
+        const exitValue = rpc.exits?.[tag];
+        if (exitValue !== undefined) {
+          ws.send(JSON.stringify({ _tag: "Exit", requestId: id, exit: { _tag: "Success", value: exitValue(payload) } }));
           return;
         }
         const items = rpc.streams[tag]?.(payload, ws.data.socket.query);

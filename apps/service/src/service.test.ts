@@ -187,13 +187,11 @@ describe("service startup, shutdown and single compiled binary", () => {
 
     await startWithFakeController();
 
+    // Neither machine has a capture, so T3 Code's first call starts a refresh wake (decision 9 on #30).
     for (const [i, name] of ["alpha", "beta"].entries()) {
       const res = await fetch(`http://127.0.0.1:${ports[i]}/.well-known/t3/environment`);
       expect(res.status).toBe(503);
-      expect(await res.json()).toEqual({
-        error: "machine_asleep",
-        message: `${name} is asleep. Run "t3modal wake ${name}", then try again.`,
-      });
+      expect(await res.json()).toEqual({ error: "machine_starting", message: `${name} is waking. Try again in a moment.` });
     }
     running!.stop();
     running = null;
