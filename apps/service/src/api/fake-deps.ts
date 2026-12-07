@@ -248,6 +248,9 @@ export function makeFakeDeps(dir: string) {
       }
       return { ...(await daemon.status({ endpoint: { url: "", token: "" }, machineSecret: "" })), phase: "draining" };
     },
+    async sleepAck() {
+      return "acked" as const;
+    },
     async t3Environment(): Promise<T3EnvironmentDescriptor> {
       return { environmentId: "env_1" };
     },

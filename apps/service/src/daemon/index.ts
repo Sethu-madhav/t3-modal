@@ -32,6 +32,11 @@ export type DaemonClient = {
   provision(target: DaemonTarget, req: ProvisionOptions): Promise<ProvisionAnswer>;
   activity(target: DaemonTarget): Promise<DaemonStatus>;
   drain(target: DaemonTarget, opts?: DrainOptions): Promise<DaemonStatus>;
+  /**
+   * Acks the capture of a drain with POST /sleep-ack, which ends the daemon's wait. Answers
+   * "stale" when the daemon says the drain with that sequence is over (409 `stale_sequence`).
+   */
+  sleepAck(target: DaemonTarget, sequence: number): Promise<"acked" | "stale">;
   t3Environment(target: T3Target): Promise<T3EnvironmentDescriptor>;
 };
 
@@ -175,6 +180,24 @@ export class HttpDaemonClient implements DaemonClient, ProjectsDaemon {
       body: { wakeAfter: Boolean(opts.wakeAfter) },
       timeoutMs: this.timeoutMs,
     });
+  }
+
+  async sleepAck(target: DaemonTarget, sequence: number): Promise<"acked" | "stale"> {
+    try {
+      await this.requestJson<{ ok: true }>({
+        method: "POST",
+        path: "/sleep-ack",
+        endpoint: target.endpoint,
+        machineSecret: target.machineSecret,
+        onTokenExpired: target.onTokenExpired,
+        body: { sequence },
+        timeoutMs: this.timeoutMs,
+      });
+      return "acked";
+    } catch (err) {
+      if (err instanceof DaemonError && err.status === 409 && err.code === "stale_sequence") return "stale";
+      throw err;
+    }
   }
 
   async t3Environment(target: T3Target): Promise<T3EnvironmentDescriptor> {

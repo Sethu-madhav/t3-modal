@@ -33,6 +33,7 @@ import {
   type DaemonTarget,
 } from "../daemon/index.ts";
 import { secretKeys, type SecretStore } from "../keychain/index.ts";
+import { captureFreshness, type CaptureFreshness, type PendingCapture } from "../proxy/capture-store.ts";
 import type { T3Upstream, UpstreamCheck } from "../proxy/index.ts";
 import { machineAsleepMessage, machineStartingMessage, sleepRefusedSentence } from "../messages.ts";
 import { DEFAULT_T3_VERSION, type LocalMachineRecord, type StateStore } from "../state/index.ts";
@@ -40,6 +41,8 @@ import { DEFAULT_T3_VERSION, type LocalMachineRecord, type StateStore } from "..
 export const SETTLED_POLL_MS = 60_000;
 export const TRANSITION_POLL_MS = 5_000;
 export const DAEMON_POLL_MS = 5_000;
+/** How long a capture has from the moment the laptop sees `draining` (§10.4). The daemon waits 30 s. */
+export const CAPTURE_BUDGET_MS = 20_000;
 
 const VALID_SIZES = new Set<Size>(["small", "default", "large"]);
 const MACHINE_NAME_RE = /^[0-9a-z][0-9a-z-]{0,39}$/;
@@ -131,6 +134,27 @@ export type MachineView = {
   error: string | null;
   memoryFallbacks: number;
   daemon: MachineDaemonSummary | null;
+  /** Whether the capture on disk answers for the machine now, from the controller's last answer (§10.4). */
+  capture: CaptureFreshness;
+};
+
+/** One capture the runtime asks for during a drain. */
+export type CaptureRequest = {
+  machine: { id: string; name: string };
+  sequence: number;
+  upstream: T3Upstream;
+  deadlineAt: number;
+  signal: AbortSignal;
+};
+
+/** The runtime's view of the captures on disk (§10.4). */
+export type RuntimeCaptures = {
+  /** Makes a capture and writes it as pending. The runtime acks, then commits or discards it. */
+  run(req: CaptureRequest): Promise<PendingCapture>;
+  /** The committed capture's sequence, or null when there is none that reads whole. */
+  sequence(machineId: string): number | null;
+  /** Deletes the machine's capture. */
+  remove(machineId: string): void;
 };
 
 /** A resize set pendingSize on the controller, but draining the idle machine to apply it now failed. */
@@ -189,6 +213,8 @@ export type MachineRuntimeOptions = {
   log?: (line: string) => void;
   /** Gets the machines from each controller poll, for notifications (§8.4). */
   onControllerPoll?: (machines: readonly ControllerMachine[]) => void;
+  /** Captures each drain. Without it, no capture runs and every view says "none". */
+  captures?: RuntimeCaptures;
 };
 
 export function validateMachineName(name: string): void {
@@ -232,6 +258,12 @@ export class MachineRuntime {
   private readonly wakeAfterGraceMs: number;
   private readonly log: (line: string) => void;
   private readonly onControllerPoll: (machines: readonly ControllerMachine[]) => void;
+  private readonly captures: RuntimeCaptures | null;
+  private captureEnabled = true;
+  /** The capture running for each machine, with the drain's sequence. */
+  private readonly runningCaptures = new Map<string, { sequence: number; abort: AbortController }>();
+  /** The last drain sequence a capture started for, per machine, so each drain gets one capture. */
+  private readonly capturedSequences = new Map<string, number>();
 
   /** Connect endpoints stay strictly in memory only (§8.5, ADR 0003). */
   private readonly endpoints = new Map<string, MachineEndpoints>();
@@ -276,6 +308,7 @@ export class MachineRuntime {
     this.sleepWaitTimeoutMs = opts.sleepWaitTimeoutMs ?? DEFAULT_SLEEP_WAIT_TIMEOUT_MS;
     this.wakeAfterGraceMs = opts.wakeAfterGraceMs ?? DEFAULT_WAKE_AFTER_GRACE_MS;
     this.onControllerPoll = opts.onControllerPoll ?? (() => {});
+    this.captures = opts.captures ?? null;
     this.log = opts.log ?? (() => {});
   }
 
@@ -488,6 +521,70 @@ export class MachineRuntime {
     this.endpoints.set(machineId, { ...ep, t3: { url: ep.t3.url, token } });
   }
 
+  /**
+   * Exists only for the real-Modal integration test of #29, which turns the capture off to stand in
+   * for a laptop that is offline at a sleep. No route, command or tool reaches it.
+   */
+  setCaptureEnabledForTest(enabled: boolean): void {
+    this.captureEnabled = enabled;
+  }
+
+  /** Keeps the daemon's answer, and starts, keeps or aborts the machine's capture from it. */
+  private setDaemonStatus(record: LocalMachineRecord, st: DaemonStatus, machineSecret: string): void {
+    this.daemonStatuses.set(record.id, st);
+    const sequence = st.drain?.sequence ?? null;
+    const running = this.runningCaptures.get(record.id);
+    // A cancelled drain clears it, and a new drain changes it. Quiescing and stopping keep it.
+    if (running !== undefined && running.sequence !== sequence) {
+      running.abort.abort();
+      this.runningCaptures.delete(record.id);
+    }
+    // Only draining waits for the ack. Seen later, the daemon is already past it.
+    if (st.phase !== "draining" || sequence === null || this.captures === null || !this.captureEnabled) return;
+    if (this.capturedSequences.get(record.id) === sequence) return;
+    this.capturedSequences.set(record.id, sequence);
+    void this.runCapture(this.captures, record, sequence, machineSecret);
+  }
+
+  /**
+   * Captures the machine for one drain, acks it, and commits it unless the daemon says the drain is
+   * over. A capture that fails or is aborted sends no ack, so the daemon sleeps after its wait and
+   * the capture is stale. An ack with no answer still commits, since the controller's `acked` decides.
+   */
+  private async runCapture(captures: RuntimeCaptures, record: LocalMachineRecord, sequence: number, machineSecret: string): Promise<void> {
+    const entry = { sequence, abort: new AbortController() };
+    this.runningCaptures.set(record.id, entry);
+    const signal = entry.abort.signal;
+    const deadlineAt = this.clock() + CAPTURE_BUDGET_MS;
+    let pending: PendingCapture | null = null;
+    try {
+      const upstream = await this.t3Upstream(record.id);
+      pending = await captures.run({ machine: { id: record.id, name: record.name }, sequence, upstream, deadlineAt, signal });
+      if (signal.aborted) {
+        pending.discard();
+        return;
+      }
+      let answer: "acked" | "stale" | "unknown" = "unknown";
+      try {
+        answer = await this.daemon.sleepAck(this.makeDaemonTarget(record.id, machineSecret), sequence);
+      } catch (err) {
+        this.log(`acking the capture of ${record.name} for sleep ${sequence} got no answer: ${errorName(err)}`);
+      }
+      if (answer === "stale" || signal.aborted) {
+        if (answer === "stale") this.log(`the drain of ${record.name} for sleep ${sequence} was cancelled, so its capture was discarded`);
+        pending.discard();
+        return;
+      }
+      pending.commit();
+    } catch (err) {
+      pending?.discard();
+      // The capture logs its own failures. This names only what else went wrong.
+      if (pending !== null || !isCaptureError(err)) this.log(`the capture of ${record.name} for sleep ${sequence} wasn't saved: ${errorName(err)}`);
+    } finally {
+      if (this.runningCaptures.get(record.id) === entry) this.runningCaptures.delete(record.id);
+    }
+  }
+
   /** Why the proxy can't reach a machine the runtime holds no URLs for, from the controller's last answer. */
   private notAwakeError(record: LocalMachineRecord): Error {
     return this.controllerStates.get(record.id)?.power === "starting"
@@ -549,7 +646,7 @@ export class MachineRuntime {
         if (this.isDeleted(record.id)) {
           throw new MachineNotFoundError(record.id);
         }
-        this.daemonStatuses.set(record.id, drained);
+        this.setDaemonStatus(record, drained, machineSecret);
         this.rescheduleControllerPoll();
       } catch (err) {
         if (err instanceof DaemonBusyError) {
@@ -565,7 +662,7 @@ export class MachineRuntime {
             }
             throw new ConflictError("busy", sleepRefusedSentence(record.name));
           }
-          this.daemonStatuses.set(record.id, st);
+          this.setDaemonStatus(record, st, machineSecret);
           if (st.phase !== "quiescing" && st.phase !== "stopping") {
             throw new ConflictError("busy", sleepRefusedSentence(record.name));
           }
@@ -623,14 +720,14 @@ export class MachineRuntime {
         if (this.isDeleted(record.id)) {
           throw new MachineNotFoundError(record.id);
         }
-        this.daemonStatuses.set(record.id, drained);
+        this.setDaemonStatus(record, drained, machineSecret);
         this.rescheduleControllerPoll();
       } catch (err) {
         if (err instanceof DaemonBusyError) {
           try {
             const st = await this.daemon.status(this.makeDaemonTarget(record.id, machineSecret));
             if (!this.isDeleted(record.id)) {
-              this.daemonStatuses.set(record.id, st);
+              this.setDaemonStatus(record, st, machineSecret);
             }
           } catch {
             // Keep the queued pendingSize view even if the best-effort status check fails.
@@ -695,6 +792,10 @@ export class MachineRuntime {
     }
 
     this.deletedIds.add(record.id);
+    this.runningCaptures.get(record.id)?.abort.abort();
+    this.runningCaptures.delete(record.id);
+    this.capturedSequences.delete(record.id);
+    this.captures?.remove(record.id);
     await this.secrets.delete(secretKeys.machineSecret(record.id));
     await this.secrets.delete(secretKeys.upstreamToken(record.id));
     // T3 Code's pairings die with the machine, even when the delete didn't come through the API.
@@ -720,6 +821,8 @@ export class MachineRuntime {
   /** Stops all polling timers cleanly. */
   stopPolling(): void {
     this.polling = false;
+    for (const running of this.runningCaptures.values()) running.abort.abort();
+    this.runningCaptures.clear();
     if (this.controllerTimer !== null) {
       this.clearTimer(this.controllerTimer);
       this.controllerTimer = null;
@@ -796,7 +899,7 @@ export class MachineRuntime {
         try {
           const st = await this.daemon.status(this.makeDaemonTarget(record.id, machineSecret));
           if (!this.isDeleted(record.id)) {
-            this.daemonStatuses.set(record.id, st);
+            this.setDaemonStatus(record, st, machineSecret);
           }
         } catch (err) {
           if (err instanceof SandboxEndedError) {
@@ -924,7 +1027,7 @@ export class MachineRuntime {
           if (this.isDeleted(record.id)) {
             throw new MachineNotFoundError(record.id);
           }
-          this.daemonStatuses.set(record.id, st);
+          this.setDaemonStatus(record, st, machineSecret);
           if (st.phase === "active" || st.phase === "standby") {
             throw new ConflictError("sleep_cancelled", sleepRefusedSentence(record.name));
           }
@@ -1032,7 +1135,7 @@ export class MachineRuntime {
             if (this.isDeleted(record.id)) {
               throw new MachineNotFoundError(record.id);
             }
-            this.daemonStatuses.set(record.id, st);
+            this.setDaemonStatus(record, st, machineSecret);
             if (st.phase === "active" || st.phase === "standby") {
               return this.get(record.id);
             }
@@ -1451,6 +1554,7 @@ export class MachineRuntime {
     const ep = this.endpoints.get(record.id);
     const power = this.derivePower(record.id, remote, daemonStatus);
     const isAwake = power === "running" || power === "standby";
+    const captured = this.captures?.sequence(record.id) ?? null;
 
     return {
       id: record.id,
@@ -1484,6 +1588,7 @@ export class MachineRuntime {
               keepAwakeSecs: daemonStatus.keepAwakeSecs,
               provisioned: daemonStatus.provisioned,
             },
+      capture: captureFreshness(captured === null ? null : { sequence: captured }, remote ?? null),
     };
   }
 
@@ -1594,4 +1699,14 @@ export function stripConnectUrl(rawUrl: string): string {
 
 function sameEndpoint(a: Endpoint, b: Endpoint): boolean {
   return a.url === b.url && a.token === b.token;
+}
+
+/** An error's class name, which holds no payload, URL or token. */
+function errorName(err: unknown): string {
+  return err instanceof Error ? err.name : "unknown error";
+}
+
+/** Errors the capture itself logged before it threw them. */
+function isCaptureError(err: unknown): boolean {
+  return err instanceof Error && (err.name === "CaptureFailedError" || err.name === "CaptureAbortedError");
 }

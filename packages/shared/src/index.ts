@@ -135,6 +135,16 @@ export type DaemonProvisioned = {
 /** Daemon phases reported in GET /status (§7.3). */
 export type DaemonPhase = "active" | "standby" | "draining" | "quiescing" | "stopping";
 
+/** The drain the daemon is in, from GET /status (§9.3). */
+export type DaemonDrain = {
+  sequence: number;
+  mode: "memory" | "disk";
+  wakeAfter: boolean;
+  startedAt: number;
+  deadlineAt: number;
+  acked: boolean;
+};
+
 /** Response from the daemon's GET /status, POST /activity and POST /keep-awake (§7.3). */
 export type DaemonStatus = {
   machineId: string;
@@ -153,6 +163,8 @@ export type DaemonStatus = {
   nextDueAt: number | null;
   workDue: boolean;
   provisioned: DaemonProvisioned | null;
+  /** The drain in progress, or null. Absent from daemons that don't report it. */
+  drain?: DaemonDrain | null;
 };
 
 /** Response from the daemon's POST /provision (§7.4). */
