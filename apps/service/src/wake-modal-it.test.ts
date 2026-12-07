@@ -236,8 +236,14 @@ const LIMITS = {
 afterAll(async () => {
   if (!RUN_IT) return;
   run.service?.stop();
+  // A budget left changed would block or unblock the shared IT app's other tests, so it fails the
+  // run, after the sweep below ends the sandboxes.
+  let budgetRestoreFailed = false;
   if (run.cloud !== null && run.budgetBefore !== null) {
-    await run.cloud.setBudget(run.budgetBefore).catch(() => logIt("putting the budget back failed"));
+    await run.cloud.setBudget(run.budgetBefore).catch(() => {
+      budgetRestoreFailed = true;
+      logIt("putting the budget back failed");
+    });
   }
   const keychain = run.keychain;
   if (keychain !== null) {
@@ -251,6 +257,7 @@ afterAll(async () => {
   }
   if (run.stateDir !== null) rmSync(run.stateDir, { recursive: true, force: true });
   if (run.deployStarted) expect(await sweepItController(run.appId)).toBe(0);
+  if (budgetRestoreFailed) throw new Error("putting the IT app's budget back failed. Set it by hand with PUT /budget");
 }, 180_000);
 
 describe("real-Modal wake from T3 Code", () => {
