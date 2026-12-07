@@ -82,6 +82,10 @@ export type MachineProxyOptions = {
   dropCheckTimeoutMs?: number;
   /** How long the upstream ticket request, and then the upstream socket's open, may each take. Defaults to 10 s. */
   socketOpenTimeoutMs?: number;
+  /** After a wake, how often the proxy asks the woken T3 for its descriptor before switching T3 Code to it. Defaults to 1 s. */
+  liveCheckIntervalMs?: number;
+  /** After a wake, how long the proxy waits for the woken T3 before switching T3 Code to it anyway. Defaults to 60 s. */
+  liveCheckTimeoutMs?: number;
   /** How many bytes may wait to go out on one socket, either way, before it closes with 1012. Defaults to 8 MiB. */
   backpressureBytes?: number;
 };
@@ -151,6 +155,8 @@ type ClientSocketData = {
   methods: Set<string>;
   /** Set when the capture answers this socket, because the machine sleeps. */
   replay: ReplaySocket | null;
+  /** The environment id of the capture that answers this socket. */
+  replayEnvironmentId: string | null;
 };
 
 /**
@@ -211,6 +217,8 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
   const noAnswerRetryMs = opts.noAnswerRetryMs ?? 2_000;
   const answerTimeoutMs = opts.answerTimeoutMs ?? 10_000;
   const dropCheckTimeoutMs = opts.dropCheckTimeoutMs ?? 5_000;
+  const liveCheckIntervalMs = opts.liveCheckIntervalMs ?? 1_000;
+  const liveCheckTimeoutMs = opts.liveCheckTimeoutMs ?? 60_000;
   const socketOpenTimeoutMs = opts.socketOpenTimeoutMs ?? 10_000;
   const backpressureBytes = opts.backpressureBytes ?? 8 * 1024 * 1024;
   /** T3 Code's open sockets on this proxy. */
@@ -226,8 +234,11 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
    */
   const freshCapture = (): Capture | null => {
     const state = opts.machines.captureState?.(opts.machine.id);
-    // A fresh capture always has a sequence.
-    if (opts.captures === undefined || state === undefined || state.freshness !== "fresh") return null;
+    // A fresh capture always has a sequence. One that isn't fresh is let go, since it may never be again.
+    if (opts.captures === undefined || state === undefined || state.freshness !== "fresh") {
+      loaded = null;
+      return null;
+    }
     if (loaded?.sequence !== state.sequence) {
       const read = opts.captures.read(opts.machine.id);
       loaded = { sequence: state.sequence, capture: read?.sequence === state.sequence ? read : null };
@@ -677,6 +688,7 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
       },
     });
     client.data.replay = replay;
+    client.data.replayEnvironmentId = capture.parts.descriptor.environmentId;
     for (const frame of client.data.pending.splice(0)) replay.receive(frame);
     client.data.pendingBytes = 0;
   };
@@ -755,6 +767,7 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
         closed: false,
         methods: new Set(),
         replay: null,
+        replayEnvironmentId: null,
       };
       if (server.upgrade(req, { data })) {
         return undefined;
@@ -817,17 +830,51 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     return jsonResponse(500, { error: "internal_error", message: `The t3modal proxy for ${name} failed. See the service log.` });
   };
 
+  /** Whether the woken machine's T3 answers its descriptor with this environment id. */
+  const t3Answers = async (environmentId: string): Promise<boolean> => {
+    try {
+      const upstream = await opts.machines.t3Upstream(opts.machine.id);
+      const res = await fetch(buildConnectUrl(upstream.endpoint, DESCRIPTOR_PATH), { signal: AbortSignal.timeout(answerTimeoutMs) });
+      // A refusal from Modal isn't JSON, and no answer of T3's but the descriptor names an environment.
+      return ((await res.json()) as { environmentId?: unknown }).environmentId === environmentId;
+    } catch {
+      return false;
+    }
+  };
+
+  /** The running wait for the woken T3. Another wake or a sleep cancels it. */
+  let liveWait: { cancelled: boolean } | null = null;
+
   /**
-   * When the machine wakes, every socket the capture answers closes with 1012, and T3 Code's
-   * reconnect about 250 ms later goes to the live machine (decision 12 on #30). A sleep under a live
-   * socket needs nothing here, since the upstream drop closes it.
+   * After a wake, the capture keeps answering until the woken T3 answers its descriptor with the
+   * capture's environment id, or 60 s pass. Then every socket the capture answers closes with 1012,
+   * and T3 Code's reconnect about 250 ms later goes to the live machine (decision 12 on #30). The
+   * controller reports the URLs before T3 may listen, and a reconnect then would only meet 1012 again.
    */
-  const stopWatching = opts.machines.onAwakeChange?.((machineId, awake) => {
-    if (machineId !== opts.machine.id || !awake) return;
-    loaded = null;
+  const switchToLiveT3 = async (wait: { cancelled: boolean }, environmentId: string): Promise<void> => {
+    const deadline = clock() + liveCheckTimeoutMs;
+    while (!wait.cancelled && clock() < deadline && !(await t3Answers(environmentId))) {
+      await Bun.sleep(liveCheckIntervalMs);
+    }
+    if (wait.cancelled) return;
     for (const client of clients) {
       if (client.data.replay !== null) client.close(UPSTREAM_GONE, `${opts.machine.name} woke, so T3 Code reconnects to it`);
     }
+  };
+
+  /**
+   * A wake starts the wait for the woken T3, or starts it again. A sleep cancels it. A sleep under a
+   * live socket needs nothing more, since the upstream drop closes that socket.
+   */
+  const stopWatching = opts.machines.onAwakeChange?.((machineId, awake) => {
+    if (machineId !== opts.machine.id) return;
+    if (liveWait !== null) liveWait.cancelled = true;
+    liveWait = null;
+    const environmentId = [...clients].find((client) => client.data.replay !== null)?.data.replayEnvironmentId;
+    if (!awake || environmentId == null) return;
+    const wait = { cancelled: false };
+    liveWait = wait;
+    void switchToLiveT3(wait, environmentId);
   });
 
   const server = Bun.serve<ClientSocketData>({
@@ -885,6 +932,8 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
         log(`T3 Code's socket ${loggedPath(client.data.path)} on ${opts.machine.name} closed after ${methods}`);
         // Always 1000. T3 Code's own close code means nothing to T3, which only needs to let go.
         client.data.upstream?.close(1000);
+        // The capture can hold about 10 MiB, so it goes with the last socket it answers. A connect reads it again.
+        if (client.data.replay !== null && ![...clients].some((other) => other.data.replay !== null)) loaded = null;
       },
     },
   });
@@ -902,6 +951,7 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     },
     stop(): void {
       stopWatching?.();
+      if (liveWait !== null) liveWait.cancelled = true;
       server.stop(true);
     },
   };

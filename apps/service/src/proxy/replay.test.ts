@@ -181,10 +181,31 @@ describe("answering from the capture", () => {
     expect(answer("orchestration.dispatchCommand", { type, commandId: "c1" })).toEqual({ kind: "needsMachine" });
   });
 
-  test.each([["terminal.open"], ["projects.mutate"], ["server.updateSettings"], ["orchestration.launchThread"], ["vcs.listRefs"]])(
-    "%s needs the machine",
-    (tag) => {
-      expect(answer(tag)).toEqual({ kind: "needsMachine" });
-    },
-  );
+  test.each([
+    ["orchestration.launchThread"],
+    ["projects.mutate"],
+    ["server.updateSettings"],
+    ["assets.persistChatAttachments"],
+    ["terminal.open"],
+    ["terminal.write"],
+    ["terminal.resize"],
+    ["terminal.clear"],
+    ["terminal.close"],
+  ])("%s needs the machine", (tag) => {
+    expect(answer(tag)).toEqual({ kind: "needsMachine" });
+  });
+
+  test.each([
+    ["orchestration.getTurnItem"],
+    ["orchestration.getThreadTitles"],
+    ["orchestration.searchThreadStream"],
+    ["pullRequests.list"],
+    ["pullRequests.detail"],
+    ["vcs.listRefs"],
+    ["server.getSettings"],
+    ["terminal.attach"],
+    ["some.methodNewInALaterT3"],
+  ])("%s is refused without needing the machine", (tag) => {
+    expect(answer(tag)).toEqual({ kind: "refused" });
+  });
 });

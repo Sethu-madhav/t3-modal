@@ -68,7 +68,7 @@ export function startReplaySocket(opts: ReplaySocketOptions): ReplaySocket {
         return;
       case "Interrupt": {
         const requestId = String(message.requestId);
-        if (streams.delete(requestId)) send({ _tag: "Exit", requestId, exit: { _tag: "Failure", cause: [{ _tag: "Interrupt" }] } });
+        if (streams.delete(requestId)) send({ _tag: "Exit", requestId, exit: { _tag: "Failure", cause: [{ _tag: "Interrupt", fiberId: null }] } });
         return;
       }
       case "Request": {
@@ -78,11 +78,12 @@ export function startReplaySocket(opts: ReplaySocketOptions): ReplaySocket {
         const answer = answerFromCapture(opts.capture, tag, payload);
         if (answer.kind === "exit") {
           exit(requestId, answer.value);
-        } else if (answer.kind === "needsMachine") {
-          refuse(requestId, tag, payload);
-        } else {
+        } else if (answer.kind === "stream") {
           streams.set(requestId, { items: answer.items, next: 0, end: answer.end });
           sendNext(requestId);
+        } else {
+          // Part A answers both kinds alike. Part B wakes the machine for needsMachine.
+          refuse(requestId, tag, payload);
         }
       }
     }

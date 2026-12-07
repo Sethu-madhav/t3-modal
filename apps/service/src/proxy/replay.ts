@@ -1,7 +1,9 @@
 /**
  * What the capture answers to each of T3 Code's RPC calls while its machine sleeps (implementation.md
  * §10.4). The resume rules follow T3 v0.1.10's own in `apps/server/src/ws.ts`, so T3 Code can't tell
- * the capture from a machine with nothing new. A call the capture can't answer needs the machine.
+ * the capture from a machine with nothing new. A call the capture can't answer either needs the machine,
+ * which part B of #30 wakes, or is refused. Only the writes below and reads of what T3 Code opens need
+ * the machine, so a method that is new in a later T3 is refused and never wakes one.
  */
 import { THREAD_FLAGS, type Capture } from "./capture-store.ts";
 
@@ -11,8 +13,10 @@ export type ReplayAnswer =
   | { kind: "stream"; items: unknown[]; end: boolean }
   /** A request's success value. */
   | { kind: "exit"; value: unknown }
-  /** Only the machine can answer. Part B of #30 wakes it here. */
-  | { kind: "needsMachine" };
+  /** Only the machine can answer, and the call is worth a wake. Part B of #30 wakes it here. */
+  | { kind: "needsMachine" }
+  /** Only the machine can answer, and the call never wakes it (decisions 2 and 4 on #30). */
+  | { kind: "refused" };
 
 /** The connect streams a capture holds whole, by method. */
 const CAPTURED_STREAMS: Record<string, (capture: Capture) => unknown[]> = {
@@ -21,6 +25,22 @@ const CAPTURED_STREAMS: Record<string, (capture: Capture) => unknown[]> = {
   subscribeAuthAccess: (c) => [c.parts.authAccess],
   subscribeTerminalMetadata: (c) => [c.parts.terminalMetadata],
 };
+
+/**
+ * The calls that need the machine besides commands and threads (decision 7 on #30), from T3 v0.1.10's
+ * `WS_METHODS` and `ORCHESTRATION_V2_WS_METHODS`: the writes T3 Code makes, and opening a terminal.
+ */
+const NEEDS_MACHINE = new Set([
+  "orchestration.launchThread",
+  "projects.mutate",
+  "server.updateSettings",
+  "assets.persistChatAttachments",
+  "terminal.open",
+  "terminal.write",
+  "terminal.resize",
+  "terminal.clear",
+  "terminal.close",
+]);
 
 /** The encodings the captured thread items may use. A subscribe must accept each, or T3 Code can't read them. */
 const CAPTURED_THREAD_ENCODINGS = Object.keys(THREAD_FLAGS).filter((flag) => flag.startsWith("accept"));
@@ -48,7 +68,8 @@ export function answerFromCapture(capture: Capture, tag: string, payload: Record
       return payload.type === "thread.visit" ? { kind: "exit", value: { sequence: headSequence(capture) } } : { kind: "needsMachine" };
   }
   // Side streams such as git status stay open with nothing, and never need the machine.
-  return SUBSCRIPTION.test(tag) ? stream([]) : { kind: "needsMachine" };
+  if (SUBSCRIPTION.test(tag)) return stream([]);
+  return NEEDS_MACHINE.has(tag) ? { kind: "needsMachine" } : { kind: "refused" };
 }
 
 /** The application sequence the machine slept at: the captured shell's. */

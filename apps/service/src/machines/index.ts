@@ -307,7 +307,15 @@ export class MachineRuntime {
   private readonly awakeListeners = new Set<(machineId: string, awake: boolean) => void>();
   /** Connect endpoints stay strictly in memory only (§8.5, ADR 0003). */
   private readonly endpoints = new EndpointMap((machineId, awake) => {
-    for (const listener of [...this.awakeListeners]) listener(machineId, awake);
+    for (const listener of [...this.awakeListeners]) {
+      // A listener that throws must not skip the others or the caller's own update of the state.
+      try {
+        listener(machineId, awake);
+      } catch (err) {
+        const name = this.stateStore.load().machines.find((m) => m.id === machineId)?.name ?? machineId;
+        this.log(`a listener for ${name}'s wake or sleep failed with ${errorName(err)}`);
+      }
+    }
   });
   private readonly controllerStates = new Map<string, ControllerMachine>();
   private readonly daemonStatuses = new Map<string, DaemonStatus>();

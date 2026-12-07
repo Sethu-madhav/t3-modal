@@ -275,6 +275,53 @@ describe("a sleeping machine with a fresh capture, over HTTP", () => {
   });
 });
 
+describe("the capture in the proxy's memory", () => {
+  test("a capture that stops being fresh is let go, and read again once it is fresh", async () => {
+    const h = await setup();
+    await h.get("/api/orchestration/shell");
+    expect(h.reads).toBe(1);
+
+    h.freshness = "stale";
+    expect((await h.get("/api/orchestration/shell")).status).toBe(503);
+    h.freshness = "fresh";
+    await h.get("/api/orchestration/shell");
+
+    expect(h.reads).toBe(2);
+  });
+
+  test("a socket the capture doesn't answer lets nothing go when it closes", async () => {
+    const h = await setup();
+    await h.get("/api/orchestration/shell");
+    const res = await h.get("/api/auth/websocket-ticket/media", { method: "POST" });
+    const { ticket } = (await res.json()) as { ticket: string };
+
+    const ws = new WebSocket(`ws://127.0.0.1:${h.proxy.port}/api/voice/ws?wsTicket=${ticket}`);
+    await new Promise((resolve) => ws.addEventListener("close", resolve));
+    await Bun.sleep(20);
+    await h.get("/api/orchestration/shell");
+
+    expect(h.reads).toBe(1);
+  });
+
+  test("the capture is let go when the last socket it answers closes", async () => {
+    const h = await setup();
+    const first = await h.socket();
+    const second = await h.socket();
+    expect(h.reads).toBe(1);
+
+    first.close();
+    await first.closed;
+    await h.get("/api/orchestration/shell");
+    expect(h.reads).toBe(1);
+
+    second.close();
+    await second.closed;
+    await Bun.sleep(20);
+    await h.get("/api/orchestration/shell");
+    expect(h.reads).toBe(2);
+  });
+});
+
 describe("a sleeping machine with a fresh capture, on T3 Code's socket", () => {
   test("a stale capture closes the socket with 1012 and the asleep reason, as before", async () => {
     const h = await setup();
@@ -392,7 +439,7 @@ describe("a sleeping machine with a fresh capture, on T3 Code's socket", () => {
 
     socket.interrupt(vcs);
 
-    await eventually(() => expect(socket.exit(vcs)).toEqual({ _tag: "Failure", cause: [{ _tag: "Interrupt" }] }));
+    await eventually(() => expect(socket.exit(vcs)).toEqual({ _tag: "Failure", cause: [{ _tag: "Interrupt", fiberId: null }] }));
   });
 
   test("thread.visit is answered with the capture's sequence and never forwarded", async () => {
@@ -425,11 +472,13 @@ describe("a sleeping machine with a fresh capture, on T3 Code's socket", () => {
 
     const thread = socket.request("orchestration.subscribeThread", { threadId: "thread-z", ...DESKTOP_THREAD_FLAGS });
     const terminal = socket.request("terminal.open", { terminalId: "t" });
+    const turnItem = socket.request("orchestration.getTurnItem", { threadId: "thread-a" });
 
     const defect = { _tag: "Failure", cause: [{ _tag: "Die", defect: { name: "MachineAsleepError", message: ASLEEP_MESSAGE } }] };
     await eventually(() => {
       expect(socket.exit(thread)).toEqual(defect);
       expect(socket.exit(terminal)).toEqual(defect);
+      expect(socket.exit(turnItem)).toEqual(defect);
     });
     // The socket stays up for the calls the capture can answer.
     socket.ping();
