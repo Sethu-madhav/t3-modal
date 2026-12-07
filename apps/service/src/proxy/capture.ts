@@ -5,7 +5,7 @@
  */
 import type { OrchestrationV2ShellHttpSnapshot } from "@t3tools/contracts";
 import { buildConnectUrl } from "../daemon/index.ts";
-import { writePendingCapture, type CapturedThread, type CaptureParts, type PendingCapture } from "./capture-store.ts";
+import { THREAD_FLAGS, writePendingCapture, type CapturedThread, type CaptureParts, type PendingCapture } from "./capture-store.ts";
 import { isJsonObject, isT3AuthError, withoutDirectEndpoints, type T3Upstream } from "./index.ts";
 import { rpcConnection, RpcStreamError, type RpcConnection } from "./rpc-client.ts";
 
@@ -25,19 +25,6 @@ const CONFIG_FLAGS = { environmentThemes: true, usageLimitSources: true, usageLi
  * T3 sends a saved secret as its reference, and empties every sensitive value either way.
  */
 const CLIENT_CAPABILITIES = "settingsSecretReferences";
-
-/**
- * The flags T3 Code v0.1.10 sends on a cold, socket-only thread open, when the server pages
- * snapshots as v0.1.10 does (`packages/client-runtime/src/state/threads.ts`).
- */
-const THREAD_FLAGS = {
-  requestCompletionMarker: true,
-  acceptBoundedSnapshot: true,
-  acceptDeferredWork: true,
-  acceptCompactTurnItems: true,
-  acceptCompactIds: true,
-  acceptDedupedBodies: true,
-} as const;
 
 export type CaptureOptions = {
   machine: { id: string; name: string };

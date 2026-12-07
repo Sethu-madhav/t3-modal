@@ -239,6 +239,29 @@ export function validateT3Version(version: string): void {
   }
 }
 
+/** Each machine's connect URLs, which tells a listener when a machine's URLs appear or go. */
+class EndpointMap extends Map<string, MachineEndpoints> {
+  private readonly changed: (machineId: string, awake: boolean) => void;
+
+  constructor(changed: (machineId: string, awake: boolean) => void) {
+    super();
+    this.changed = changed;
+  }
+
+  override set(machineId: string, endpoints: MachineEndpoints): this {
+    const had = this.has(machineId);
+    super.set(machineId, endpoints);
+    if (!had) this.changed(machineId, true);
+    return this;
+  }
+
+  override delete(machineId: string): boolean {
+    const had = super.delete(machineId);
+    if (had) this.changed(machineId, false);
+    return had;
+  }
+}
+
 export class MachineRuntime {
   private readonly cloud: Cloud;
   private readonly daemon: DaemonClient;
@@ -280,8 +303,12 @@ export class MachineRuntime {
    */
   private readonly captureSequences = new Map<string, number | null>();
 
+  /** Who hears when a machine's connect URLs appear or go, such as the proxy (§10.4). */
+  private readonly awakeListeners = new Set<(machineId: string, awake: boolean) => void>();
   /** Connect endpoints stay strictly in memory only (§8.5, ADR 0003). */
-  private readonly endpoints = new Map<string, MachineEndpoints>();
+  private readonly endpoints = new EndpointMap((machineId, awake) => {
+    for (const listener of [...this.awakeListeners]) listener(machineId, awake);
+  });
   private readonly controllerStates = new Map<string, ControllerMachine>();
   private readonly daemonStatuses = new Map<string, DaemonStatus>();
   private readonly missingIds = new Set<string>();
@@ -648,6 +675,24 @@ export class MachineRuntime {
       refresh: async () => this.makeT3Upstream(record, await this.refreshT3Once(record.id, endpoint)),
       check: async () => this.checkT3(record, endpoint),
     };
+  }
+
+  /**
+   * The capture's freshness and sequence for the proxy (§10.4), from the controller's last answer
+   * and the sequence this runtime keeps. It never reads a capture.
+   */
+  captureState(machineId: string): { freshness: CaptureFreshness; sequence: number | null } {
+    const sequence = this.captureSequence(machineId);
+    return { freshness: captureFreshness(sequence === null ? null : { sequence }, this.controllerStates.get(machineId) ?? null), sequence };
+  }
+
+  /**
+   * Calls the listener each time a machine's connect URLs appear, with `awake` true, or go. The
+   * proxy closes the sockets the capture answers when a machine wakes. Answers a function that stops the calls.
+   */
+  onAwakeChange(listener: (machineId: string, awake: boolean) => void): () => void {
+    this.awakeListeners.add(listener);
+    return () => this.awakeListeners.delete(listener);
   }
 
   /** Asks the daemon to drain now and waits until the controller reports stopped (§9.3). */

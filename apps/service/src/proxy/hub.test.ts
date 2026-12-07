@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { MemorySecrets } from "../api/fake-deps.ts";
+import { MachineAsleepError } from "../machines/index.ts";
+import type { Capture } from "./capture-store.ts";
 import { startFakeT3, type FakeT3 } from "./fake-t3.ts";
 import { ProxyHub, ProxyNotRunningError, type ProxiedMachine } from "./hub.ts";
 import type { T3Upstream } from "./index.ts";
@@ -183,5 +185,36 @@ describe("proxy hub", () => {
 
     expect(await closed).toBe(1008);
     expect((await upstream.closed).code).toBe(1000);
+  });
+});
+
+describe("ProxyHub with a capture", () => {
+  test("each machine's proxy answers from the capture the hub reads for it", async () => {
+    const port = await freePort();
+    const reads: string[] = [];
+    const hub = new ProxyHub({
+      list: () => [{ id: "m_1", name: "box", port }],
+      machines: {
+        async t3Upstream() {
+          throw new MachineAsleepError("box");
+        },
+        captureState: () => ({ freshness: "fresh", sequence: 3 }),
+      },
+      captures: {
+        read(machineId) {
+          reads.push(machineId);
+          return { machineId, sequence: 3, capturedAt: 1, parts: { descriptor: { environmentId: "env_1", label: "t3" } }, threads: [] } as unknown as Capture;
+        },
+      },
+      tokens: new ProxyTokens({ secrets: new MemorySecrets() }),
+    });
+    cleanup.push(() => hub.stop());
+    hub.sync();
+
+    const res = await fetch(`http://127.0.0.1:${port}/.well-known/t3/environment`);
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ environmentId: "env_1", label: "box" });
+    expect(reads).toEqual(["m_1"]);
   });
 });

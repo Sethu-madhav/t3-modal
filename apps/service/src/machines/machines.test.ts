@@ -2647,6 +2647,41 @@ describe("MachineRuntime", () => {
       expect(runtime.get("dev").capture).toBe(expected);
     });
 
+    test("captureState gives the proxy the capture's freshness and sequence without reading it", async () => {
+      const created = await runningMachine(makeRuntime({ captures }));
+      captures.committed.set(created.id, 5);
+      cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, power: "stopped", sandboxId: null, endpoints: null, lastSleep: { sequence: 5, acked: true }, lastSleepOpId: "op_1" });
+      const runtime = makeRuntime({ captures });
+      await runtime.pollControllerOnce();
+      expect(runtime.captureState(created.id)).toEqual({ freshness: "fresh", sequence: 5 });
+      captures.committed.delete(created.id);
+      expect(runtime.captureState(created.id)).toEqual({ freshness: "fresh", sequence: 5 });
+    });
+
+    test("captureState says none for a machine without a capture", async () => {
+      const runtime = makeRuntime({ captures });
+      const created = await runningMachine(runtime);
+      expect(runtime.captureState(created.id)).toEqual({ freshness: "none", sequence: null });
+    });
+
+    test("onAwakeChange calls back when a machine's connect URLs go at a sleep and come back at a wake, once each", async () => {
+      const runtime = makeRuntime({ captures });
+      const created = await runningMachine(runtime);
+      const seen: Array<[string, boolean]> = [];
+      const stop = runtime.onAwakeChange((id, awake) => seen.push([id, awake]));
+      cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, power: "stopped", sandboxId: null, endpoints: null });
+      await runtime.pollControllerOnce();
+      await runtime.pollControllerOnce();
+      expect(seen).toEqual([[created.id, false]]);
+      await runtime.wake("dev");
+      await runtime.pollControllerOnce();
+      expect(seen).toEqual([[created.id, false], [created.id, true]]);
+      stop();
+      cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, power: "stopped", sandboxId: null, endpoints: null });
+      await runtime.pollControllerOnce();
+      expect(seen).toHaveLength(2);
+    });
+
     test("a runtime without captures shows none", async () => {
       const runtime = makeRuntime();
       await runningMachine(runtime);
