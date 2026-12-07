@@ -33,8 +33,8 @@ import {
   type DaemonTarget,
 } from "../daemon/index.ts";
 import { secretKeys, type SecretStore } from "../keychain/index.ts";
-import type { T3Upstream } from "../proxy/index.ts";
-import { machineAsleepMessage, sleepRefusedSentence } from "../messages.ts";
+import type { T3Upstream, UpstreamCheck } from "../proxy/index.ts";
+import { machineAsleepMessage, machineStartingMessage, sleepRefusedSentence } from "../messages.ts";
 import { DEFAULT_T3_VERSION, type LocalMachineRecord, type StateStore } from "../state/index.ts";
 
 export const SETTLED_POLL_MS = 60_000;
@@ -77,6 +77,17 @@ export class MachineAsleepError extends Error {
   constructor(machineName: string) {
     super(machineAsleepMessage(machineName));
     this.name = "MachineAsleepError";
+    this.machineName = machineName;
+  }
+}
+
+/** The controller last said the machine is starting, so its T3 has no URLs yet. */
+export class MachineStartingError extends Error {
+  readonly machineName: string;
+
+  constructor(machineName: string) {
+    super(machineStartingMessage(machineName));
+    this.name = "MachineStartingError";
     this.machineName = machineName;
   }
 }
@@ -233,6 +244,10 @@ export class MachineRuntime {
   private readonly transitioningCounts = new Map<string, number>();
   // Which of sleep and resize runs on each machine, so one can refuse while the other runs.
   private readonly powerCommands = new Map<string, { command: "sleep" | "resize"; count: number }>();
+  /** The T3 connect-token refresh running for each machine, which refreshes that arrive meanwhile join. */
+  private readonly t3Refreshes = new Map<string, Promise<Endpoint>>();
+  /** The controller check running for each machine, which checks that arrive meanwhile join. */
+  private readonly t3Checks = new Map<string, Promise<ControllerMachine>>();
   private readonly inflightWakes = new Map<string, { force: boolean; promise: Promise<MachineView> }>();
 
   private controllerRevision: string | null = null;
@@ -454,18 +469,29 @@ export class MachineRuntime {
     const record = this.resolveRecord(machineId);
     const ep = this.endpoints.get(record.id);
     if (ep === undefined) {
-      throw new MachineAsleepError(record.name);
+      throw this.notAwakeError(record);
     }
+    return this.makeT3Upstream(record, ep.t3);
+  }
+
+  /** Why the proxy can't reach a machine the runtime holds no URLs for, from the controller's last answer. */
+  private notAwakeError(record: LocalMachineRecord): Error {
+    return this.controllerStates.get(record.id)?.power === "starting"
+      ? new MachineStartingError(record.name)
+      : new MachineAsleepError(record.name);
+  }
+
+  /** The proxy's handle on one T3 endpoint. Its refresh and check remember that endpoint. */
+  private async makeT3Upstream(record: LocalMachineRecord, endpoint: Endpoint): Promise<T3Upstream> {
     const upstreamToken = await this.secrets.get(secretKeys.upstreamToken(record.id));
     if (upstreamToken === null) {
       throw new Error(`the upstream T3 token for ${record.name} is missing from the Keychain`);
     }
     return {
-      endpoint: ep.t3,
+      endpoint,
       upstreamToken,
-      refresh: async () => {
-        await this.refreshT3Endpoint(record.id);
-      },
+      refresh: async () => this.makeT3Upstream(record, await this.refreshT3Once(record.id, endpoint)),
+      check: async () => this.checkT3(record, endpoint),
     };
   }
 
@@ -1264,6 +1290,60 @@ export class MachineRuntime {
     };
   }
 
+  /**
+   * Asks the controller where the machine's T3 is now, after Modal said the sandbox at `seen` is gone
+   * or gave no answer there (§9.4).
+   */
+  private async checkT3(record: LocalMachineRecord, seen: Endpoint): Promise<UpstreamCheck> {
+    // Sockets that drop together at a sleep share one call to the controller.
+    let inflight = this.t3Checks.get(record.id);
+    if (inflight === undefined) {
+      inflight = this.cloud
+        .status(record.id)
+        .then((remote) => {
+          this.applyControllerMachine(remote);
+          return remote;
+        })
+        .finally(() => this.t3Checks.delete(record.id));
+      this.t3Checks.set(record.id, inflight);
+    }
+    const remote = await inflight;
+    const current = this.endpoints.get(record.id)?.t3;
+    if (current === undefined) {
+      return { state: remote.power === "starting" ? "starting" : "asleep" };
+    }
+    if (current.url === seen.url) {
+      return { state: "same" };
+    }
+    return { state: "moved", upstream: await this.makeT3Upstream(record, current) };
+  }
+
+  /**
+   * T3's endpoint after Modal refused `seen`. Refreshes that arrive together share one call to the
+   * controller, and a refresh for a token the runtime already replaced makes none.
+   */
+  private async refreshT3Once(machineId: string, seen: Endpoint): Promise<Endpoint> {
+    const current = this.endpoints.get(machineId)?.t3;
+    if (current !== undefined && !sameEndpoint(current, seen)) {
+      return current;
+    }
+    let inflight = this.t3Refreshes.get(machineId);
+    if (inflight === undefined) {
+      inflight = this.refreshT3Endpoint(machineId)
+        .catch((err: unknown) => {
+          // The sandbox ended, so later calls answer asleep from memory without asking Modal.
+          if (err instanceof ConflictError && err.code === "not_running") {
+            this.forgetEndpoints(machineId);
+            throw new MachineAsleepError(this.resolveRecord(machineId).name);
+          }
+          throw err;
+        })
+        .finally(() => this.t3Refreshes.delete(machineId));
+      this.t3Refreshes.set(machineId, inflight);
+    }
+    return inflight;
+  }
+
   /** Asks the controller for new connect tokens after Modal refused one, and returns T3's. */
   private async refreshT3Endpoint(machineId: string): Promise<Endpoint> {
     const refreshed = await this.cloud.endpoints(machineId);
@@ -1305,6 +1385,11 @@ export class MachineRuntime {
     const updated: LocalMachineRecord = { ...fresh, environmentId };
     this.stateStore.upsertMachine(updated);
     return updated;
+  }
+
+  private forgetEndpoints(machineId: string): void {
+    this.endpoints.delete(machineId);
+    this.daemonStatuses.delete(machineId);
   }
 
   private applyControllerMachine(machine: ControllerMachine): void {
@@ -1491,4 +1576,8 @@ export function stripConnectUrl(rawUrl: string): string {
   url.search = "";
   url.hash = "";
   return url.toString().replace(/\/+$/, "");
+}
+
+function sameEndpoint(a: Endpoint, b: Endpoint): boolean {
+  return a.url === b.url && a.token === b.token;
 }

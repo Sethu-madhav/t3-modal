@@ -185,6 +185,19 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
         // Answers the `status` query with `body` as it is, for answers T3 itself never gives.
         return new Response(url.searchParams.get("body"), { status: Number(url.searchParams.get("status")) });
       }
+      if (url.pathname === "/fake/slow-body") {
+        // Sends its headers and a first chunk at once, then the rest after `ms`.
+        const ms = Number(url.searchParams.get("ms"));
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(new TextEncoder().encode("first,"));
+            await Bun.sleep(ms);
+            controller.enqueue(new TextEncoder().encode("last"));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "Content-Type": "text/plain" } });
+      }
       if (url.pathname === "/fake/redirect") {
         // Answers 302 to the `to` query, with `cl` as Content-Location, as a redirect in T3 or Modal might.
         const headers = new Headers([["Location", url.searchParams.get("to") ?? "/"], ...cookies()]);

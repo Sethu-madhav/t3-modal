@@ -3,7 +3,7 @@ import { connect as connectTcp, type Socket } from "node:net";
 import { MemorySecrets } from "../api/fake-deps.ts";
 import { MachineAsleepError } from "../machines/index.ts";
 import { startFakeT3, startStalledUpstream, type FakeT3 } from "./fake-t3.ts";
-import { startMachineProxy, type MachineProxy } from "./index.ts";
+import { startMachineProxy, type MachineProxy, type T3Upstream } from "./index.ts";
 import { ProxyTokens } from "./tokens.ts";
 
 const CONNECT_TOKEN = "connect-token-abcdefgh";
@@ -66,7 +66,7 @@ function setup(
     ticketGate?: Promise<void>;
     /** Where t3Upstream points instead of the fake T3. */
     upstreamUrl?: string;
-    socketRetryMs?: number;
+    noAnswerRetryMs?: number;
     socketOpenTimeoutMs?: number;
     backpressureBytes?: number;
   } = {},
@@ -92,28 +92,34 @@ function setup(
         harness.upstreamCalls += 1;
         if (harness.deadCalls > 0) {
           harness.deadCalls -= 1;
-          return {
+          const dead: T3Upstream = {
             endpoint: { url: "http://127.0.0.1:1", token: CONNECT_TOKEN },
             upstreamToken: UPSTREAM_TOKEN,
-            async refresh() {},
+            refresh: async () => dead,
+            check: async () => ({ state: "same" }),
           };
+          return dead;
         }
         if (upstreamError !== null) throw upstreamError;
         if (!awake) throw new MachineAsleepError("box");
-        return {
+        // The machine never moves here, and a refresh gives the same token back.
+        const upstream: T3Upstream = {
           endpoint: { url: opts.upstreamUrl ?? t3.url, token: opts.connectToken ?? CONNECT_TOKEN },
           upstreamToken: opts.upstreamToken ?? UPSTREAM_TOKEN,
           async refresh() {
             refreshes += 1;
             if (opts.refreshError !== undefined) throw opts.refreshError;
+            return upstream;
           },
+          check: async () => ({ state: "same" }),
         };
+        return upstream;
       },
     },
     tokens,
     log: (line) => logs.push(line),
     ...(opts.clock ? { clock: opts.clock } : {}),
-    socketRetryMs: opts.socketRetryMs ?? 10,
+    noAnswerRetryMs: opts.noAnswerRetryMs ?? 10,
     ...(opts.socketOpenTimeoutMs === undefined ? {} : { socketOpenTimeoutMs: opts.socketOpenTimeoutMs }),
     ...(opts.backpressureBytes === undefined ? {} : { backpressureBytes: opts.backpressureBytes }),
   });
@@ -686,7 +692,7 @@ describe("machine proxy over HTTP", () => {
     expect(await res.json()).toMatchObject({ echo: { method, path } });
   });
 
-  test("a request body streams to T3 before T3 Code finishes sending it", async () => {
+  test("a request body over 1 MiB streams to T3 before T3 Code finishes sending it", async () => {
     const h = setup();
     const token = await h.pair();
     let sentAll = false;
@@ -696,7 +702,8 @@ describe("machine proxy over HTTP", () => {
     });
     const body = new ReadableStream<Uint8Array>({
       async start(controller) {
-        controller.enqueue(new TextEncoder().encode("first-chunk"));
+        // Over 1 MiB, so the proxy can't keep it for a retry and must stream it.
+        controller.enqueue(new TextEncoder().encode("first-chunk".padEnd(1024 * 1024 + 1, "x")));
         // The rest comes only after the answer, or after 2 s so a buffering proxy fails instead of hanging.
         await Promise.race([finished, Bun.sleep(2_000)]);
         controller.enqueue(new TextEncoder().encode("rest"));
@@ -715,7 +722,7 @@ describe("machine proxy over HTTP", () => {
     finish();
 
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ first: "first-chunk" });
+    expect(((await res.json()) as { first: string }).first).toStartWith("first-chunk");
     expect(sentAllBeforeAnswer).toBe(false);
   });
 
@@ -1117,7 +1124,7 @@ describe("machine proxy over WebSocket", () => {
   });
 
   test("T3 Code closing during the wait before the retry stops the retry", async () => {
-    const h = setup({ socketRetryMs: 200 });
+    const h = setup({ noAnswerRetryMs: 200 });
     const ticket = await proxyTicket(h, await h.pair());
     h.deadCalls = 1;
 

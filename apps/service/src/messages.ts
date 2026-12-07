@@ -26,3 +26,7 @@ export function withSentence(message: string, sentence: string): string {
 export function machineAsleepMessage(name: string): string {
   return `${name} is asleep. Run "t3modal wake ${name}", then try again.`;
 }
+
+export function machineStartingMessage(name: string): string {
+  return `${name} is waking. Try again in a moment.`;
+}

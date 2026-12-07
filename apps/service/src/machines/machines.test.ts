@@ -49,6 +49,7 @@ import {
   MachineAsleepError,
   MachineNotFoundError,
   MachineRuntime,
+  MachineStartingError,
   MachineValidationError,
   ResizeQueuedError,
   SETTLED_POLL_MS,
@@ -136,6 +137,7 @@ class FakeCloud implements Cloud {
   deleteCalls: string[] = [];
   endpointsCalls: string[] = [];
   listCalls = 0;
+  statusCalls = 0;
 
   onCreate?: (req: CreateMachineRequest) => Promise<CreateMachineResponse>;
   onWake?: (machineId: string, force: boolean) => Promise<WakeMachineResponse>;
@@ -144,6 +146,7 @@ class FakeCloud implements Cloud {
   onOp?: (opId: string) => Promise<ControllerOp>;
   onDelete?: (machineId: string) => Promise<void>;
   onStatus?: (machineId: string) => Promise<ControllerMachine>;
+  onEndpoints?: (machineId: string) => Promise<ControllerMachine>;
 
   private seq = 0;
 
@@ -215,6 +218,9 @@ class FakeCloud implements Cloud {
 
   async endpoints(machineId: string): Promise<ControllerMachine> {
     this.endpointsCalls.push(machineId);
+    if (this.onEndpoints) {
+      return this.onEndpoints(machineId);
+    }
     const m = this.machines.get(machineId);
     if (!m) throw new NotFoundError("not found");
     this.seq += 1;
@@ -255,6 +261,7 @@ class FakeCloud implements Cloud {
   }
 
   async status(machineId: string): Promise<ControllerMachine> {
+    this.statusCalls += 1;
     if (this.onStatus) {
       return this.onStatus(machineId);
     }
@@ -870,12 +877,139 @@ describe("MachineRuntime", () => {
     const before = await runtime.t3Upstream(created.id);
     cloud.endpointsCalls = [];
 
-    await before.refresh();
+    const refreshed = await before.refresh();
 
     expect(cloud.endpointsCalls).toEqual([created.id]);
+    expect(refreshed.endpoint).toEqual(cloud.machines.get(created.id)!.endpoints!.t3);
+    expect(refreshed.endpoint.token).not.toBe(before.endpoint.token);
+    expect(refreshed.upstreamToken).toBe(before.upstreamToken);
     const after = await runtime.t3Upstream(created.id);
-    expect(after.endpoint.token).not.toBe(before.endpoint.token);
-    expect(after.endpoint).toEqual(cloud.machines.get(created.id)!.endpoints!.t3);
+    expect(after.endpoint).toEqual(refreshed.endpoint);
+  });
+
+  test("3 refreshes that arrive together make 1 call to the controller's endpoints route", async () => {
+    const runtime = makeRuntime();
+    const created = await runtime.create({ name: "dev" });
+    const stale = await runtime.t3Upstream(created.id);
+    cloud.endpointsCalls = [];
+
+    const refreshed = await Promise.all([stale.refresh(), stale.refresh(), stale.refresh()]);
+
+    expect(cloud.endpointsCalls).toEqual([created.id]);
+    const tokens = new Set(refreshed.map((upstream) => upstream.endpoint.token));
+    expect([...tokens]).toEqual([cloud.machines.get(created.id)!.endpoints!.t3.token]);
+  });
+
+  test("a refresh holding a token the runtime already replaced answers the current endpoint without calling the controller", async () => {
+    const runtime = makeRuntime();
+    const created = await runtime.create({ name: "dev" });
+    const stale = await runtime.t3Upstream(created.id);
+    const first = await stale.refresh();
+    cloud.endpointsCalls = [];
+
+    const late = await stale.refresh();
+
+    expect(cloud.endpointsCalls).toEqual([]);
+    expect(late.endpoint).toEqual(first.endpoint);
+  });
+
+  test("a check against a machine running at the same URLs answers same", async () => {
+    const runtime = makeRuntime();
+    const created = await runtime.create({ name: "dev" });
+    const upstream = await runtime.t3Upstream(created.id);
+    cloud.statusCalls = 0;
+
+    expect(await upstream.check()).toEqual({ state: "same" });
+    expect(cloud.statusCalls).toBe(1);
+  });
+
+  test("a check after a wake from elsewhere answers moved with the new URLs, and the next t3Upstream gives them", async () => {
+    const runtime = makeRuntime();
+    const created = await runtime.create({ name: "dev" });
+    const old = await runtime.t3Upstream(created.id);
+    // Another laptop or the timer slept and woke the machine, so this runtime still holds the old URLs.
+    const woken = makeEndpoints("woken");
+    cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, sandboxId: "sb-woken", endpoints: woken });
+
+    const result = await old.check();
+
+    expect(result.state).toBe("moved");
+    const moved = result.state === "moved" ? result.upstream : null;
+    expect(moved?.endpoint).toEqual(woken.t3);
+    expect(moved?.upstreamToken).toBe(old.upstreamToken);
+    expect((await runtime.t3Upstream(created.id)).endpoint).toEqual(woken.t3);
+  });
+
+  test("a check against a starting machine answers starting, and the next t3Upstream throws MachineStartingError from memory", async () => {
+    const runtime = makeRuntime();
+    const created = await runtime.create({ name: "dev" });
+    const old = await runtime.t3Upstream(created.id);
+    cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, power: "starting", sandboxId: null, endpoints: null });
+
+    expect(await old.check()).toEqual({ state: "starting" });
+
+    cloud.statusCalls = 0;
+    const next = runtime.t3Upstream(created.id);
+    await expect(next).rejects.toThrow(MachineStartingError);
+    await expect(next).rejects.toThrow("dev is waking. Try again in a moment.");
+    expect(cloud.statusCalls).toBe(0);
+  });
+
+  test.each([["stopping"], ["stopped"]] as const)(
+    "a check against a %s machine answers asleep, forgets the URLs, and the next t3Upstream throws MachineAsleepError from memory",
+    async (power) => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev" });
+      const old = await runtime.t3Upstream(created.id);
+      cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, power, endpoints: null });
+
+      expect(await old.check()).toEqual({ state: "asleep" });
+
+      cloud.statusCalls = 0;
+      await expect(runtime.t3Upstream(created.id)).rejects.toThrow(MachineAsleepError);
+      expect(cloud.statusCalls).toBe(0);
+      expect(cloud.endpointsCalls).toEqual([]);
+    },
+  );
+
+  test("3 checks that arrive together make 1 call to the controller's status route", async () => {
+    const runtime = makeRuntime();
+    const created = await runtime.create({ name: "dev" });
+    const old = await runtime.t3Upstream(created.id);
+    cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, endpoints: makeEndpoints("woken") });
+    cloud.statusCalls = 0;
+
+    const results = await Promise.all([old.check(), old.check(), old.check()]);
+
+    expect(cloud.statusCalls).toBe(1);
+    expect(results.map((r) => r.state)).toEqual(["moved", "moved", "moved"]);
+    // A check that starts after the shared one ended asks the controller again.
+    await old.check();
+    expect(cloud.statusCalls).toBe(2);
+  });
+
+  test("a refresh the controller answers 409 not_running forgets the URLs, and the next t3Upstream throws MachineAsleepError", async () => {
+    const runtime = makeRuntime();
+    const created = await runtime.create({ name: "dev" });
+    const old = await runtime.t3Upstream(created.id);
+    cloud.onEndpoints = async () => {
+      throw new ConflictError("not_running", "machine is stopped");
+    };
+
+    await expect(old.refresh()).rejects.toThrow(MachineAsleepError);
+    await expect(runtime.t3Upstream(created.id)).rejects.toThrow(MachineAsleepError);
+  });
+
+  test("a refresh the controller answers 409 busy keeps the URLs and passes the error on", async () => {
+    const runtime = makeRuntime();
+    const created = await runtime.create({ name: "dev" });
+    const old = await runtime.t3Upstream(created.id);
+    cloud.onEndpoints = async () => {
+      throw new ConflictError("busy", "machine is starting");
+    };
+
+    await expect(old.refresh()).rejects.toThrow(ConflictError);
+    expect((await runtime.t3Upstream(created.id)).endpoint).toEqual(old.endpoint);
   });
 
   test("t3Upstream refuses a running machine whose upstream token is missing", async () => {
