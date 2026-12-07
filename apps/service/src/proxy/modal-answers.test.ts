@@ -214,7 +214,8 @@ describe("the proxy and Modal's 401", () => {
     expect(reachedT3(h, "/api/projects")).toBe(0);
   });
 
-  test("3 requests refused together each retry once, and all 3 reach T3", async () => {
+  test("3 requests refused together each call the stub's refresh once and retry once, and all 3 reach T3", async () => {
+    // This counts the proxy's calls to the stub. machines.test.ts shows the runtime shares them as 1 controller call.
     const h = await setup();
     h.edge.expire(h.known!.token);
 
@@ -271,6 +272,28 @@ describe("the proxy and Modal's 401", () => {
     while (!answer.includes("first-chunk") && Date.now() < deadline) await Bun.sleep(10);
     expect(answer).toStartWith("HTTP/1.1 200");
     expect(answer).toContain('{"first":"first-chunk"}');
+  });
+
+  test("a streamed body over 1 MiB that takes longer than the answer deadline to send still reaches T3", async () => {
+    const h = await setup({ answerTimeoutMs: 100 });
+    h.edge.script("slowRead");
+
+    const res = await h.get("/api/upload", { method: "POST", body: "b".repeat(MIB + 1) });
+
+    expect(res.status).toBe(200);
+    expect(h.t3.requests.filter((r) => r.path === "/api/upload").map((r) => r.body.length)).toEqual([MIB + 1]);
+    expect(h.checks).toBe(0);
+  });
+
+  test("a body of 1 MiB or less keeps the answer deadline, so a slow edge counts as no answer", async () => {
+    const h = await setup({ answerTimeoutMs: 100 });
+    h.edge.script("slowRead");
+
+    const res = await h.get("/api/upload", { method: "POST", body: "b".repeat(MIB) });
+
+    expect(res.status).toBe(502);
+    expect(((await res.json()) as { error: string }).error).toBe("upstream_unreachable");
+    expect(h.checks).toBe(1);
   });
 
   test("a chunked body that ends within 1 MiB is retried whole after a Modal 401", async () => {
@@ -454,6 +477,29 @@ describe("the proxy and Modal's 404", () => {
     expect(h.checks).toBe(0);
   });
 
+  test.each([["application/json"], ["application/json; charset=utf-8"], ["Application/JSON"], ["application/json ;charset=utf-8"]])(
+    "a HEAD 404 with the Content-Type %s is T3's own, since a HEAD answer has no body to read",
+    async (type) => {
+      const h = await setup();
+      const query = new URLSearchParams({ status: "404", body: '{"error":"not_found"}', type });
+
+      const res = await h.get(`/fake/reply?${query}`, { method: "HEAD" });
+
+      expect(res.status).toBe(404);
+      expect(h.checks).toBe(0);
+    },
+  );
+
+  test("Modal's plain-text 404 to a HEAD still runs the check", async () => {
+    const h = await setup();
+    h.edge.script("modal404");
+
+    const res = await h.get("/api/projects", { method: "HEAD" });
+
+    expect(res.status).toBe(404);
+    expect(h.checks).toBe(1);
+  });
+
   test("a check that fails answers 502 upstream_unavailable and logs only the error's name", async () => {
     const h = await setup();
     h.edge.script("modal404");
@@ -499,10 +545,11 @@ describe("the proxy and Modal's 404", () => {
   });
 
   test("a body over 1 MiB that gets no answer isn't sent again at new URLs", async () => {
-    const h = await setup({ answerTimeoutMs: 50 });
+    const h = await setup();
     const old = h.edge;
     const next = h.wakeElsewhere();
-    old.script("stall");
+    // A streamed body has no answer deadline, so its no answer here is a refused connection.
+    old.stop();
 
     const res = await h.get("/api/upload", { method: "POST", body: "b".repeat(MIB + 1) });
 

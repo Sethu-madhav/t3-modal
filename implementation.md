@@ -874,7 +874,7 @@ Modal's edge can answer a request to a connect URL in three ways. The proxy tell
 |---|---|---|
 | 401 whose body isn't T3's `EnvironmentAuthInvalidError` | The connect token is missing or no longer valid | Gets fresh tokens from `POST /machines/{id}/endpoints` and sends the request once more. A second 401 answers 502 `upstream_unavailable` |
 | 404 whose body isn't T3's JSON | The sandbox has ended. Phase 0 saw this within 2 s of the end | Runs the controller check below. The proxy doesn't match the text "Sandbox not found" |
-| No answer | A network error, or no headers within 10 s | GET, HEAD and the proxy's own upstream ticket requests try once more after 2 s. Then the proxy runs the controller check |
+| No answer | A network error, or no headers within 10 s for a request whose body is 1 MiB or less | GET, HEAD and the proxy's own upstream ticket requests try once more after 2 s. Then the proxy runs the controller check |
 
 **Fresh tokens.** 401s that arrive together share one refresh. The first starts it, the rest wait for it, then each retries once. A refresh for a token the runtime already replaced makes no call. A request body of 1 MiB or less is kept, so it can be sent again. A larger body streams, gets no retry and answers 502 after a 401. A refresh the controller answers 409 `not_running` forgets the machine's URLs and answers 503 `machine_asleep`.
 
@@ -991,7 +991,7 @@ t3boat's `docs/t3-protocol.md` describes how T3 Code talks to a T3 server. We us
 - Modal answers a request that has the token in its query with a `_modal_connect_token` Set-Cookie. #27's real-Modal test saw it on direct calls. The proxy removes it, so T3 Code never holds Modal's token. T3's own cookies pass. It also removes the token from any `Location` or `Content-Location` header. A URL on the machine's own host there becomes relative, so T3 Code follows it to the proxy.
 - The proxy passes T3 Code's own query parameters through unchanged. T3's `/ws` answers 426 without `orchestrationProtocol=2`. A request body of 1 MiB or less is kept whole so it can be sent again (§9.4). A larger one streams through, so it never sits whole in the service's memory.
 - A 401 from the connect URL whose body isn't T3's `EnvironmentAuthInvalidError` is Modal refusing its token. The proxy then fetches new connect tokens from the controller and sends the request once more (§9.4). T3's own 401 reaches T3 Code unchanged.
-- A machine that gives no answer, after the retry and the controller check of §9.4, gets 502 `upstream_unreachable`. Headers that don't come within 10 s count as no answer. A body that streams after them has no deadline. No answer or log line holds a URL, a token, a ticket or a code.
+- A machine that gives no answer, after the retry and the controller check of §9.4, gets 502 `upstream_unreachable`. Headers that don't come within 10 s count as no answer. A body that streams after them has no deadline. A request whose body is over 1 MiB has no deadline either, because sending it can take longer than 10 s and T3 may take it. Only a refused or dropped connection counts as no answer for it. No answer or log line holds a URL, a token, a ticket or a code.
 
 ### 10.3 While the machine is awake
 

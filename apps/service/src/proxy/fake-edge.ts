@@ -21,6 +21,8 @@ export type EdgeAnswer =
   | "modal502"
   /** Modal's 401, 100 ms late. */
   | "slow401"
+  /** Passes to T3, but reads the whole request body first and then waits 300 ms, as a slow upload does. */
+  | "slowRead"
   /** Handled as without a script, so a later answer can target a later request. */
   | "pass";
 
@@ -64,8 +66,7 @@ export function startFakeEdge(opts: { t3: FakeT3; t3ConnectToken: string }): Fak
   let passed = 0;
 
   /** The answer Modal gives instead of T3's, or null when the request goes on to T3. */
-  const modalAnswer = async (url: URL): Promise<Response | null> => {
-    const scripted = answers.shift();
+  const modalAnswer = async (url: URL, scripted: EdgeAnswer | undefined): Promise<Response | null> => {
     // A scripted stall wins even after the end, as a connect URL can give no answer before its 404s start.
     if (scripted === "stall") {
       return new Promise<Response>(() => {});
@@ -100,7 +101,8 @@ export function startFakeEdge(opts: { t3: FakeT3; t3ConnectToken: string }): Fak
     async fetch(req, self) {
       const url = new URL(req.url);
       seen.push(url.pathname);
-      const refused = await modalAnswer(url);
+      const scripted = answers.shift();
+      const refused = await modalAnswer(url, scripted);
       if (refused !== null) {
         return refused;
       }
@@ -117,7 +119,10 @@ export function startFakeEdge(opts: { t3: FakeT3; t3ConnectToken: string }): Fak
       const headers = new Headers(req.headers);
       headers.delete("host");
       const init: RequestInit & { duplex?: "half" } = { method: req.method, headers, redirect: "manual" };
-      if (req.body !== null && req.method !== "GET" && req.method !== "HEAD") {
+      if (scripted === "slowRead") {
+        init.body = await req.arrayBuffer();
+        await Bun.sleep(300);
+      } else if (req.body !== null && req.method !== "GET" && req.method !== "HEAD") {
         init.body = req.body;
         init.duplex = "half";
       }

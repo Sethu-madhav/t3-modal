@@ -246,16 +246,17 @@ describe("real-Modal answers through the proxy", () => {
         if (woke.status === "starting") await cloud.waitOp(woke.opId, { timeoutMs: 300_000 });
         const after = await cloud.status(record.id);
         expect(after.power).toBe("running");
-        expect(after.endpoints!.t3.url).not.toBe(oldUrl);
+        // Connect URLs are compared as booleans, so a failure never prints one.
+        expect(after.endpoints!.t3.url !== oldUrl).toBe(true);
         logIt(`woke through the controller in ${since(tWake)}, at new URLs`);
-        expect((await runtime.t3Upstream(record.id)).endpoint.url).toBe(oldUrl);
+        expect((await runtime.t3Upstream(record.id)).endpoint.url === oldUrl).toBe(true);
 
         // 3. A call through the proxy right after the wake meets Modal's 404, runs the check and reaches the machine.
         const tMoved = Date.now();
         const moved = await untilOk(sessionUrl, auth);
         logIt(`call after the wake: first answer ${moved.first}, 200 after ${moved.tries} tries in ${since(tMoved)}`);
         expect(serviceLog.some((line) => line.includes(`${machineName} moved to a new sandbox`))).toBe(true);
-        expect((await runtime.t3Upstream(record.id)).endpoint.url).toBe(after.endpoints!.t3.url);
+        expect((await runtime.t3Upstream(record.id)).endpoint.url === after.endpoints!.t3.url).toBe(true);
 
         // 4. A stale connect token gets Modal's 401, a refresh and one retry.
         runtime.replaceT3TokenForTest(record.id, `stale-${randomBytes(16).toString("hex")}`);

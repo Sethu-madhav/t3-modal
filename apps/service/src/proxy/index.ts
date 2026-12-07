@@ -270,8 +270,9 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
         init.duplex = "half";
       }
       // Headers that don't come in time count as no answer. A body that streams after them has no deadline.
+      // A streamed upload gets no deadline either, since sending it can take longer than 10 s and T3 may take it.
       const abort = new AbortController();
-      const timer = setTimeout(() => abort.abort(), answerTimeoutMs);
+      const timer = replayable ? setTimeout(() => abort.abort(), answerTimeoutMs) : undefined;
       init.signal = abort.signal;
       try {
         // The query goes on as T3 Code sent it. A proxy ticket in it is useless to T3, T3 Code never
@@ -332,7 +333,9 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
         // T3's own 404s are JSON. Any other is Modal's, which usually means the sandbox has ended.
         const text = await res.text();
         const answer = passBack(new Response(text, { status: res.status, headers: res.headers }), new URL(upstream.endpoint.url).origin);
-        if (isJsonObject(text) || checked) {
+        // A HEAD answer has no body, so T3's own 404 shows only in its JSON Content-Type.
+        const fromT3 = req.method === "HEAD" ? isJsonType(res.headers.get("content-type")) : isJsonObject(text);
+        if (fromT3 || checked) {
           return answer;
         }
         checked = true;
@@ -420,7 +423,11 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     const socket = new WebSocket(url.toString());
     socket.binaryType = "arraybuffer";
     await new Promise<void>((resolve, reject) => {
-      /** The status of a refused upgrade, from Bun's error text. The text also holds the URL, so nothing else leaves it. */
+      /**
+       * The status of a refused upgrade, from Bun's error text. The text also holds the URL, so nothing
+       * else leaves it. Checked against Bun 1.4.5, which writes "Expected 101 status code: <n>". If a
+       * later Bun rewords it, the fake-edge tests of a refused open in modal-answers.test.ts fail.
+       */
       let refusedWith: number | null = null;
       const timer = setTimeout(() => {
         socket.close();
@@ -933,6 +940,11 @@ function isJsonObject(text: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Whether a Content-Type names JSON, with or without parameters such as a charset. */
+function isJsonType(type: string | null): boolean {
+  return type?.split(";")[0]?.trim().toLowerCase() === "application/json";
 }
 
 /** Whether a 401's body is T3's own auth error, as opposed to Modal's refusal. */

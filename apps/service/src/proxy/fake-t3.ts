@@ -182,8 +182,13 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
       }
 
       if (url.pathname === "/fake/reply") {
-        // Answers the `status` query with `body` as it is, for answers T3 itself never gives.
-        return new Response(url.searchParams.get("body"), { status: Number(url.searchParams.get("status")) });
+        // Answers the `status` query with `body` as it is, and `type` as its Content-Type when given,
+        // for answers T3 itself never gives.
+        const type = url.searchParams.get("type");
+        return new Response(url.searchParams.get("body"), {
+          status: Number(url.searchParams.get("status")),
+          ...(type === null ? {} : { headers: { "Content-Type": type } }),
+        });
       }
       if (url.pathname === "/fake/slow-body") {
         // Sends its headers and a first chunk at once, then the rest after `ms`.
