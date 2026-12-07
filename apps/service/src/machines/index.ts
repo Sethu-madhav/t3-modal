@@ -475,6 +475,19 @@ export class MachineRuntime {
     return this.makeT3Upstream(record, ep.t3);
   }
 
+  /**
+   * Exists only for the real-Modal integration test of #28. It makes the runtime hold a T3 connect
+   * token Modal won't accept, so the test can watch the proxy fetch a new one. No route, command or
+   * tool reaches it, and it never logs the token.
+   */
+  replaceT3TokenForTest(machineId: string, token: string): void {
+    const ep = this.endpoints.get(machineId);
+    if (ep === undefined) {
+      throw new Error(`no in-memory T3 endpoint for machine ${machineId}`);
+    }
+    this.endpoints.set(machineId, { ...ep, t3: { url: ep.t3.url, token } });
+  }
+
   /** Why the proxy can't reach a machine the runtime holds no URLs for, from the controller's last answer. */
   private notAwakeError(record: LocalMachineRecord): Error {
     return this.controllerStates.get(record.id)?.power === "starting"

@@ -1037,6 +1037,21 @@ describe("MachineRuntime", () => {
     expect((await runtime.t3Upstream(created.id)).endpoint).toEqual(old.endpoint);
   });
 
+  test("replaceT3TokenForTest makes the runtime hold the given connect token until a refresh", async () => {
+    const runtime = makeRuntime();
+    const created = await runtime.create({ name: "dev" });
+    const before = await runtime.t3Upstream(created.id);
+
+    runtime.replaceT3TokenForTest(created.id, "stale-token");
+
+    const stale = await runtime.t3Upstream(created.id);
+    expect(stale.endpoint).toEqual({ url: before.endpoint.url, token: "stale-token" });
+    cloud.endpointsCalls = [];
+    await stale.refresh();
+    expect(cloud.endpointsCalls).toEqual([created.id]);
+    expect(() => makeRuntime().replaceT3TokenForTest(created.id, "x")).toThrow(/no in-memory T3 endpoint/);
+  });
+
   test("t3Upstream refuses a running machine whose upstream token is missing", async () => {
     const runtime = makeRuntime();
     const created = await runtime.create({ name: "dev" });
