@@ -1045,7 +1045,7 @@ The first items of the config, auth access and terminal metadata streams must be
 
 Writing a capture first deletes the machine's `.tmp` folders of every sequence, and the `.old` folder when `captures/<machineId>/` exists. So a capture whose folder a newer one deleted can't commit. Its commit throws and changes nothing. A crash between a commit's 2 renames leaves the capture in `.old` alone. `readCapture(stateDir, machineId)` then reads `.old`, and that folder stays until the next commit replaces it. `readCapture` gives #30 the parts, the threads and the sequence, or null when there is no capture or it can't be read whole.
 
-**Privacy.** The capture holds the user's project and thread text. Its log lines name only the machine, the sleep's sequence, the thread count and the bytes. Its errors hold no payload, id, URL or token.
+**Privacy.** The capture holds the user's project and thread text. It holds what T3 sends T3 Code, so sensitive settings values are already blank, and an environment value the user didn't mark sensitive stays as T3 sent it. Its log lines name only the machine, the sleep's sequence, the thread count and the bytes. Its errors hold no payload, id, URL or token.
 
 **Fresh capture.** A capture is fresh only when all of these hold:
 - the controller reports the machine `stopped`
