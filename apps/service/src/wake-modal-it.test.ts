@@ -277,7 +277,7 @@ describe("real-Modal wake from T3 Code", () => {
           env: serviceEnv,
           // The proxy's wake lines and the capture lines name only the machine, the method and sizes.
           log: (line) => {
-            if (!/wak|refresh|capture|ack/i.test(line)) return;
+            if (!/wak|refresh|capture|ack|fail|couldn't|refused/i.test(line)) return;
             serviceLogs.push(line);
             logIt(`service: ${line}`);
           },
@@ -296,6 +296,11 @@ describe("real-Modal wake from T3 Code", () => {
       const cliEnv: Record<string, string> = { T3MODAL_STATE_DIR: stateDir };
       const cloud = new ControllerCloud({ baseUrl: deployed.url, adminToken });
       run.cloud = cloud;
+      // The proxy never forces a wake, and the shared IT app may be over its budget. So the test
+      // raises the budget $20 above this month's spend, and puts it back at the end and in afterAll.
+      const budget = await step("reading the budget", LIMITS.check, () => cloud.budget());
+      run.budgetBefore = budget.monthlyUsd;
+      await cloud.setBudget(Math.ceil(budget.spentUsd) + 20);
 
       // 1. Create a machine, pair with its proxy, add a project and make 1 thread.
       const tCreate = Date.now();
@@ -374,6 +379,8 @@ describe("real-Modal wake from T3 Code", () => {
       const sendExit = await step("the send", LIMITS.send, () => waitFor(() => sender.exit(sendId), LIMITS.send));
       const sendSecs = (Date.now() - tSend) / 1000;
       logIt(`the send answered ${sendExit._tag} in ${sendSecs.toFixed(1)} s`);
+      // The cause holds only the test's own text and T3's error, never a token.
+      if (sendExit._tag !== "Success") logIt(`the send's cause: ${withoutUrls(JSON.stringify(sendExit.cause)).slice(0, 600)}`);
       expect(sendExit._tag).toBe("Success");
       expect(sendSecs).toBeLessThan(50);
       const sendClose = await step("the switch after the send", LIMITS.check, () => sender.closed);
@@ -452,7 +459,6 @@ describe("real-Modal wake from T3 Code", () => {
       expect(readCapture(stateDir, record.id)?.sequence).toBe(refreshed.lastSleep!.sequence);
 
       // 7. A budget of $0 refuses the wake a send starts, and the send answers the refusal.
-      run.budgetBefore = (await cloud.budget()).monthlyUsd;
       await cloud.setBudget(0);
       await step("the refused send", LIMITS.refused, async () => {
         const client = await openClient(base, proxyToken);
@@ -468,7 +474,7 @@ describe("real-Modal wake from T3 Code", () => {
         }
       });
       expect((await cloud.status(record.id)).power).toBe("stopped");
-      await cloud.setBudget(run.budgetBefore);
+      await cloud.setBudget(run.budgetBefore!);
       run.budgetBefore = null;
 
       // 8. Delete the machine.
