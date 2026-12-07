@@ -29,7 +29,7 @@ t3modal runs cloud machines for T3 Code in the user's own Modal workspace. This 
 | Laptop service | The Mac, as the launchd agent `dev.t3modal.service` | Runs each machine's power commands, polls the controller every 60 seconds, keeps secrets in the Keychain and shows macOS notifications. It serves the local API on `127.0.0.1:3775`, which needs the token in `~/.t3modal/api-token` | [§8](../implementation.md#8-the-laptop-service-appsservice) |
 | CLI | The Mac. It is the same `t3modal` binary as the service | Calls the local API | [§8.2](../implementation.md#82-local-api-and-cli) |
 | MCP server | Inside the laptop service, at `POST /mcp` on the local API's port | Gives coding agents 7 tools that call the local API | [§8.3](../implementation.md#83-mcp-server) |
-| Proxy | Not built. [#27](https://github.com/Sethu-madhav/t3-modal/issues/27) to [#30](https://github.com/Sethu-madhav/t3-modal/issues/30) | Will give T3 Code one stable localhost port per machine and answer from the capture while the machine sleeps | [§10](../implementation.md#10-proxy-pairing-and-capture) |
+| Proxy | The laptop service, one localhost port per machine | Gives T3 Code one stable port per machine, answers from the capture while the machine sleeps, and wakes it for a call that needs it | [§10](../implementation.md#10-proxy-pairing-and-capture) |
 | Controller | The user's Modal workspace, as the Python app `t3modal-controller` | Creates and wakes machines, saves them, and ends their sandboxes. Its timer runs due wakes, checkpoints, rollovers, cleanup and cost reads every minute, with the laptop open or closed | [§6](../implementation.md#6-the-controller-modalcontrollerapppy) |
 | Sandbox | Modal, named `m-<machineId>` on the VM runtime | One run of a machine, from a wake to the next sleep. Modal ends it after 24 hours | [§7.1](../implementation.md#71-base-image), [ADR 0004](adr/0004-vm-runtime-for-every-machine.md) |
 | `init.sh` | Each sandbox, as its first process under `tini` | Restores T3's database backup after a fresh boot, exports credentials and the git identity, and restarts T3, the daemon and `dockerd` when they exit | [§7.2](../implementation.md#72-initsh-the-supervisor) |
@@ -72,7 +72,7 @@ A sleep is a disk sleep when the memory chain is 6 days old or more, when a resi
 
 ### Wake
 
-A wake starts a new sandbox for a sleeping machine. The laptop wakes a machine with `t3modal wake`, and the controller's timer wakes one whose scheduled work is due within 2 minutes.
+A wake starts a new sandbox for a sleeping machine. The laptop wakes a machine with `t3modal wake`, the proxy wakes one when T3 Code sends it a message, and the controller's timer wakes one whose scheduled work is due within 2 minutes.
 
 - A **memory restore** continues the processes a memory sleep kept. Phase 0 measured T3 answering 0.9 to 1.7 seconds after it. The controller uses it only when the chain is under 6 days old, no resize is pending and no credential changed since the last fresh boot.
 - A **fresh boot** starts from the newest disk image with no processes running. If that image fails, the controller tries the image before it. It never falls back to the base image. After a fresh boot, the daemon reruns the terminal commands it recorded. Phase 0 measured 4.2 to 11.0 seconds for a fresh boot.

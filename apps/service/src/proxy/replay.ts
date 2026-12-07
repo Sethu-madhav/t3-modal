@@ -72,6 +72,11 @@ export function answerFromCapture(capture: Capture, tag: string, payload: Record
   return NEEDS_MACHINE.has(tag) ? { kind: "needsMachine" } : { kind: "refused" };
 }
 
+/** Whether a method is a stream, which T3 Code subscribes to again after a reconnect. */
+export function isSubscription(tag: string): boolean {
+  return SUBSCRIPTION.test(tag);
+}
+
 /** The application sequence the machine slept at: the captured shell's. */
 export function headSequence(capture: Capture): number {
   return capture.parts.shell.snapshotSequence;

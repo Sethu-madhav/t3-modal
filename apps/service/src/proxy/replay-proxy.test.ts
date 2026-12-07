@@ -217,9 +217,9 @@ describe("a sleeping machine with a fresh capture, over HTTP", () => {
     expect(h.t3.requests).toHaveLength(0);
   });
 
-  test.each<[CaptureFreshness]>([["stale"], ["none"]])("a %s capture answers the descriptor and tickets 503 machine_asleep, as before", async (freshness) => {
+  test("without a capture the descriptor, tickets and the shell answer 503 machine_asleep", async () => {
     const h = await setup();
-    h.freshness = freshness;
+    h.freshness = "none";
 
     const descriptor = await fetch(`${h.base}/.well-known/t3/environment`);
     const ticket = await h.get("/api/auth/websocket-ticket/rpc", { method: "POST" });
@@ -276,12 +276,12 @@ describe("a sleeping machine with a fresh capture, over HTTP", () => {
 });
 
 describe("the capture in the proxy's memory", () => {
-  test("a capture that stops being fresh is let go, and read again once it is fresh", async () => {
+  test("a capture the runtime no longer knows is let go, and read again once it knows it", async () => {
     const h = await setup();
     await h.get("/api/orchestration/shell");
     expect(h.reads).toBe(1);
 
-    h.freshness = "stale";
+    h.freshness = "none";
     expect((await h.get("/api/orchestration/shell")).status).toBe(503);
     h.freshness = "fresh";
     await h.get("/api/orchestration/shell");
@@ -323,10 +323,10 @@ describe("the capture in the proxy's memory", () => {
 });
 
 describe("a sleeping machine with a fresh capture, on T3 Code's socket", () => {
-  test("a stale capture closes the socket with 1012 and the asleep reason, as before", async () => {
+  test("a socket with no capture closes with 1012 and the asleep reason", async () => {
     const h = await setup();
     const ticket = await proxyTicket(h.base, h.token);
-    h.freshness = "stale";
+    h.freshness = "none";
 
     const socket = openT3CodeSocket(h.proxy.port, ticket);
     running.push(() => socket.close());

@@ -15,11 +15,13 @@ import type {
 import type { Endpoint } from "@t3modal/shared";
 import { readBodyText } from "../api/body.ts";
 import { buildConnectUrl } from "../daemon/index.ts";
+import { wakeTooSlowMessage } from "../messages.ts";
 import { MachineAsleepError, MachineStartingError } from "../machines/index.ts";
 import type { Capture, CaptureFreshness } from "./capture-store.ts";
 import { headSequence } from "./replay.ts";
-import { startReplaySocket, type ReplaySocket } from "./replay-socket.ts";
+import { startReplaySocket, type ReplayHold, type ReplaySocket, type UpstreamLink } from "./replay-socket.ts";
 import { CorruptEntryError, type ProxyTokens } from "./tokens.ts";
+import { startWakeCoordinator, type WakeCoordinator, type WakeOutcome } from "./wake.ts";
 
 /** Where the proxy reaches a machine's T3 right now. */
 export type T3Upstream = {
@@ -48,7 +50,7 @@ export type CaptureState = { freshness: CaptureFreshness; sequence: number | nul
 
 /**
  * The proxy's view of machine state. It throws MachineAsleepError for a machine with no running
- * sandbox, and MachineStartingError for one the controller last said is starting. #30 adds waking.
+ * sandbox, and MachineStartingError for one the controller last said is starting.
  */
 export type ProxyMachines = {
   t3Upstream(machineId: string): Promise<T3Upstream>;
@@ -59,6 +61,15 @@ export type ProxyMachines = {
    * function that stops the calls.
    */
   onAwakeChange?(listener: (machineId: string, awake: boolean) => void): () => void;
+  /**
+   * Wakes the machine, never forced, joining a wake that runs. With `activity` false it skips the
+   * daemon's `POST /activity`, which the proxy calls itself for a call. Without it, the proxy wakes nothing.
+   */
+  wake?(machineId: string, opts: { activity: false }): Promise<unknown>;
+  /** The daemon's `POST /activity`, after a wake for a call. */
+  activity?(machineId: string): Promise<unknown>;
+  /** Sleeps the machine if nobody used it since the refresh wake started and no agent runs (decision 10 on #30). */
+  refreshSleep?(machineId: string, wake: { startedAt: number; endedAt: number }): Promise<unknown>;
 };
 
 /** Reads a machine's committed capture from disk, or null when it has none whole. */
@@ -88,6 +99,12 @@ export type MachineProxyOptions = {
   liveCheckTimeoutMs?: number;
   /** How many bytes may wait to go out on one socket, either way, before it closes with 1012. Defaults to 8 MiB. */
   backpressureBytes?: number;
+  /** How long a send may wait for the machine to go upstream. Defaults to 50 s. */
+  sendHoldMs?: number;
+  /** How long any other call may wait for the machine. Defaults to 90 s. */
+  callHoldMs?: number;
+  /** How long after a refresh wake ends the refresh sleep runs. Defaults to 30 s. */
+  refreshSleepAfterMs?: number;
 };
 
 export type MachineProxy = {
@@ -221,6 +238,23 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
   const liveCheckTimeoutMs = opts.liveCheckTimeoutMs ?? 60_000;
   const socketOpenTimeoutMs = opts.socketOpenTimeoutMs ?? 10_000;
   const backpressureBytes = opts.backpressureBytes ?? 8 * 1024 * 1024;
+  const sendHoldMs = opts.sendHoldMs ?? 50_000;
+  const callHoldMs = opts.callHoldMs ?? 90_000;
+  const machines = opts.machines;
+  const wakeMachine = machines.wake?.bind(machines);
+  /** The machine's wake, which every call that needs the machine joins (decisions 1 to 11 on #30). */
+  const coordinator: WakeCoordinator | null =
+    wakeMachine === undefined
+      ? null
+      : startWakeCoordinator({
+          machineName: opts.machine.name,
+          wake: () => wakeMachine(opts.machine.id, { activity: false }),
+          activity: async () => machines.activity?.(opts.machine.id),
+          refreshSleep: async (wake) => machines.refreshSleep?.(opts.machine.id, wake),
+          log,
+          clock,
+          ...(opts.refreshSleepAfterMs === undefined ? {} : { refreshSleepAfterMs: opts.refreshSleepAfterMs }),
+        });
   /** T3 Code's open sockets on this proxy. */
   const clients = new Set<ServerWebSocket<ClientSocketData>>();
   /** Tickets issued to T3 Code for opening a socket to this proxy. In memory only. The WebSocket route spends them. */
@@ -229,13 +263,14 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
   let loaded: { sequence: number | null; capture: Capture | null } | null = null;
 
   /**
-   * The capture that answers for the sleeping machine, or null when it isn't fresh. Freshness comes
-   * from the runtime's memory, so only a new sequence reads the disk.
+   * The capture that answers for the sleeping machine, or null when there is none. A stale capture
+   * answers too, while a refresh wake runs or after it was refused (decisions 9 and 11 on #30).
+   * Freshness comes from the runtime's memory, so only a new sequence reads the disk.
    */
-  const freshCapture = (): Capture | null => {
+  const servableCapture = (): Capture | null => {
     const state = opts.machines.captureState?.(opts.machine.id);
-    // A fresh capture always has a sequence. One that isn't fresh is let go, since it may never be again.
-    if (opts.captures === undefined || state === undefined || state.freshness !== "fresh") {
+    // A capture always has a sequence. One the runtime no longer knows is let go.
+    if (opts.captures === undefined || state === undefined || state.freshness === "none") {
       loaded = null;
       return null;
     }
@@ -248,12 +283,12 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
 
   /**
    * The capture's answer to an HTTP request for a sleeping machine: the descriptor with the machine's
-   * name, and the shell. Any other request throws the asleep error it came with.
+   * name, and the shell. Any other request throws the error it came with, or the wake's state.
    */
-  const answerFromCaptureOrThrow = (req: Request, err: MachineAsleepError): Response => {
-    const capture = freshCapture();
+  const answerFromCaptureOrThrow = (req: Request, err: Error): Response => {
+    const capture = servableCapture();
     const url = new URL(req.url);
-    if (capture === null || req.method !== "GET") throw err;
+    if (capture === null || req.method !== "GET") return throwWakeState(err);
     if (url.pathname === DESCRIPTOR_PATH) {
       return jsonResponse(200, { ...capture.parts.descriptor, label: opts.machine.name });
     }
@@ -264,7 +299,25 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
         ? jsonResponse(200, { resumable: true })
         : jsonResponse(200, capture.parts.shell);
     }
+    return throwWakeState(err);
+  };
+
+  /**
+   * Throws what a request the capture can't answer gets: machine_starting while the proxy's wake
+   * runs, the refusal of the last refresh wake while its 30 minutes last, or else the error itself.
+   */
+  const throwWakeState = (err: Error): never => {
+    if (coordinator?.waking) throw new MachineStartingError(opts.machine.name);
+    const refused = coordinator?.refused;
+    if (refused != null) throw new WakeRefusedError(refused.code, refused.message);
     throw err;
+  };
+
+  /** The first connect to a sleeping machine whose capture isn't fresh starts a refresh wake (decision 9 on #30). */
+  const refreshIfStale = (err: unknown): void => {
+    if (coordinator === null || !(err instanceof MachineAsleepError)) return;
+    if (opts.machines.captureState?.(opts.machine.id).freshness === "fresh") return;
+    coordinator.refresh();
   };
 
   /** null when the request carries one of the machine's proxy tokens, else T3's own 401 answer. */
@@ -640,7 +693,8 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     try {
       opened = await openUpstreamWithRetries(client);
     } catch (err) {
-      const capture = err instanceof MachineAsleepError && client.data.path === RPC_SOCKET_PATH ? freshCapture() : null;
+      if (client.data.path === RPC_SOCKET_PATH) refreshIfStale(err);
+      const capture = isAsleepOrStarting(err) && client.data.path === RPC_SOCKET_PATH ? servableCapture() : null;
       if (capture !== null) {
         answerSocketFromCapture(client, capture);
         return;
@@ -677,8 +731,37 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     client.data.pendingBytes = 0;
   };
 
+  /** The proxy's socket to the woken T3, for the calls a replay socket held. */
+  const openLink = async (client: ServerWebSocket<ClientSocketData>): Promise<UpstreamLink> => {
+    const opened = await openUpstreamWithRetries(client);
+    if (opened === null) throw new UpstreamSocketError("T3 Code's socket closed");
+    const { socket } = opened;
+    return {
+      send: (frame) => socket.send(frame),
+      onFrame(listener) {
+        socket.addEventListener("message", (event) => {
+          if (typeof event.data === "string") listener(withoutDirectEndpoints(event.data));
+        });
+      },
+      onClose(listener) {
+        socket.addEventListener("close", () => listener());
+      },
+      close: () => socket.close(1000),
+    };
+  };
+
   /** Answers T3 Code's socket from the capture, starting with the frames it sent meanwhile (§10.4). */
   const answerSocketFromCapture = (client: ServerWebSocket<ClientSocketData>, capture: Capture): void => {
+    const hold: ReplayHold | undefined =
+      coordinator === null
+        ? undefined
+        : {
+            wakeFor: (call) => coordinator.wakeFor(call),
+            openUpstream: () => openLink(client),
+            switchToLive: () => client.close(UPSTREAM_GONE, wokeReason()),
+            sendDeadlineMs: sendHoldMs,
+            callDeadlineMs: callHoldMs,
+          };
     const replay = startReplaySocket({
       capture,
       machineName: opts.machine.name,
@@ -686,6 +769,7 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
         // 0 means Bun dropped the frame. A lost frame would leave T3 Code's state wrong.
         if (client.send(frame) === 0) client.close(UPSTREAM_GONE, "T3 Code fell behind the capture");
       },
+      ...(hold === undefined ? {} : { hold }),
     });
     client.data.replay = replay;
     client.data.replayEnvironmentId = capture.parts.descriptor.environmentId;
@@ -790,20 +874,53 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
       try {
         await opts.machines.t3Upstream(opts.machine.id);
       } catch (err) {
-        if (!(err instanceof MachineAsleepError) || freshCapture() === null) throw err;
+        if (!isAsleepOrStarting(err) || servableCapture() === null) throw err;
       }
       return issueTicket((ticketMatch[1] as TicketUse | undefined) ?? "any");
     }
     return forwardOrCapture(req);
   };
 
-  /** Forwards the request, or answers it from the capture when the machine sleeps (§10.4). */
+  /**
+   * Forwards the request, or answers it from the capture when the machine sleeps (§10.4). The
+   * descriptor may start a refresh wake, and a write outside auth waits for a wake (#30).
+   */
   const forwardOrCapture = async (req: Request): Promise<Response> => {
     try {
       return await forward(req);
     } catch (err) {
-      if (err instanceof MachineAsleepError) return answerFromCaptureOrThrow(req, err);
-      throw err;
+      if (!isAsleepOrStarting(err)) throw err;
+      const url = new URL(req.url);
+      if (req.method === "GET" && url.pathname === DESCRIPTOR_PATH) refreshIfStale(err);
+      if (coordinator !== null && !SAFE_METHODS.has(req.method) && !url.pathname.startsWith("/api/auth/")) {
+        return holdWrite(coordinator, req, url, err);
+      }
+      return answerFromCaptureOrThrow(req, err);
+    }
+  };
+
+  /**
+   * Holds a write until the machine wakes, for up to 90 s from its arrival, then forwards it
+   * (decision 7 on #30). A body over 1 MiB can't be kept for the wait, so it answers as before. A
+   * write whose client gave up during the wait is dropped, so nothing reaches T3 that nobody awaits.
+   */
+  const holdWrite = async (wake: WakeCoordinator, req: Request, url: URL, err: Error): Promise<Response> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tooSlow = new Promise<WakeOutcome>((resolve) => {
+      timer = setTimeout(
+        () => resolve({ ok: false, code: "wake_failed", message: wakeTooSlowMessage(opts.machine.name, Math.round(callHoldMs / 1000)) }),
+        callHoldMs,
+      );
+    });
+    try {
+      const body = await retryableBody(req);
+      if (body instanceof ReadableStream) throw err;
+      const outcome = await Promise.race([wake.wakeFor(`${req.method} ${loggedPath(url.pathname)}`), tooSlow]);
+      if (req.signal.aborted) throw err;
+      if (!outcome.ok) throw new WakeRefusedError(outcome.code, outcome.message);
+      return await forward(new Request(req.url, { method: req.method, headers: req.headers, body }));
+    } finally {
+      clearTimeout(timer);
     }
   };
 
@@ -818,6 +935,9 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     }
     if (err instanceof CheckFailedError) {
       return jsonResponse(502, { error: "upstream_unavailable", message: err.message });
+    }
+    if (err instanceof WakeRefusedError) {
+      return jsonResponse(err.code === "budget_exceeded" ? 402 : 503, { error: err.code, message: err.message });
     }
     if (err instanceof CorruptEntryError) {
       log(`the Keychain entry with ${name}'s pairings is corrupt`);
@@ -842,6 +962,9 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     }
   };
 
+  /** Why a socket the capture answered closes once the machine is up. */
+  const wokeReason = (): string => `${opts.machine.name} woke, so T3 Code reconnects to it`;
+
   /** The running wait for the woken T3. Another wake or a sleep cancels it. */
   let liveWait: { cancelled: boolean } | null = null;
 
@@ -858,7 +981,8 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     }
     if (wait.cancelled) return;
     for (const client of clients) {
-      if (client.data.replay !== null) client.close(UPSTREAM_GONE, `${opts.machine.name} woke, so T3 Code reconnects to it`);
+      // A socket with held calls closes itself once T3 answered them.
+      if (client.data.replay !== null && !client.data.replay.holding) client.close(UPSTREAM_GONE, wokeReason());
     }
   };
 
@@ -932,6 +1056,7 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
         log(`T3 Code's socket ${loggedPath(client.data.path)} on ${opts.machine.name} closed after ${methods}`);
         // Always 1000. T3 Code's own close code means nothing to T3, which only needs to let go.
         client.data.upstream?.close(1000);
+        client.data.replay?.close();
         // The capture can hold about 10 MiB, so it goes with the last socket it answers. A connect reads it again.
         if (client.data.replay !== null && ![...clients].some((other) => other.data.replay !== null)) loaded = null;
       },
@@ -951,6 +1076,7 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     },
     stop(): void {
       stopWatching?.();
+      coordinator?.stop();
       if (liveWait !== null) liveWait.cancelled = true;
       server.stop(true);
     },
@@ -1049,6 +1175,22 @@ async function retryableBody(req: Request): Promise<Uint8Array | ReadableStream<
       return reader.cancel(reason);
     },
   });
+}
+
+/** A wake the budget refused, failed, or that took longer than the call could wait. */
+class WakeRefusedError extends Error {
+  readonly code: "wake_failed" | "budget_exceeded";
+
+  constructor(code: "wake_failed" | "budget_exceeded", message: string) {
+    super(message);
+    this.name = "WakeRefusedError";
+    this.code = code;
+  }
+}
+
+/** The machine sleeps, or is waking. A capture can answer for it in both. */
+function isAsleepOrStarting(err: unknown): err is MachineAsleepError | MachineStartingError {
+  return err instanceof MachineAsleepError || err instanceof MachineStartingError;
 }
 
 /** The controller couldn't say where the machine is, after Modal answered 404 or nothing. */

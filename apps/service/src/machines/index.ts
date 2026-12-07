@@ -187,6 +187,11 @@ export type CreateOptions = {
 
 export type WakeOptions = {
   force?: boolean;
+  /**
+   * false skips the daemon's `POST /activity` at the end of the wake. The proxy's wake passes it and
+   * calls `activity` itself only for a call, so a refresh wake doesn't count as use (#30).
+   */
+  activity?: boolean;
 };
 
 export type DeleteOptions = {
@@ -330,7 +335,9 @@ export class MachineRuntime {
   private readonly t3Refreshes = new Map<string, Promise<Endpoint>>();
   /** The controller check running for each machine, which checks that arrive meanwhile join. */
   private readonly t3Checks = new Map<string, Promise<ControllerMachine>>();
-  private readonly inflightWakes = new Map<string, { force: boolean; promise: Promise<MachineView> }>();
+  private readonly inflightWakes = new Map<string, { force: boolean; activity: boolean; promise: Promise<MachineView> }>();
+  /** When this runtime last called the daemon's `POST /activity` for each machine. The refresh sleep reads it. */
+  private readonly lastActivityAt = new Map<string, number>();
 
   private controllerRevision: string | null = null;
   private polling = false;
@@ -503,30 +510,38 @@ export class MachineRuntime {
       throw new ConflictError("busy", `machine ${record.id} is currently starting`);
     }
     const force = Boolean(opts.force);
+    const activity = opts.activity ?? true;
 
     const inflight = this.inflightWakes.get(record.id);
     if (inflight !== undefined) {
+      let woken: MachineView;
       if (!force || inflight.force) {
-        return inflight.promise;
-      }
-      // Caller passed force: true while a non-forced wake is running; retry forced only on budget block.
-      try {
-        return await inflight.promise;
-      } catch (err) {
-        if (err instanceof Error && err.name === "BudgetExceededError") {
-          return this.wake(record.id, { force: true });
+        woken = await inflight.promise;
+      } else {
+        // Caller passed force: true while a non-forced wake is running; retry forced only on budget block.
+        try {
+          woken = await inflight.promise;
+        } catch (err) {
+          if (err instanceof Error && err.name === "BudgetExceededError") {
+            return this.wake(record.id, { force: true });
+          }
+          throw err;
         }
-        throw err;
       }
+      // A joiner that counts as use tells the daemon itself when the wake it joined didn't, such as
+      // the proxy's refresh wake. Otherwise the refresh sleep would put the machine back to sleep.
+      if (!activity || inflight.activity) return woken;
+      await this.activity(record.id);
+      return this.get(record.id);
     }
 
-    const promise = this.runWake(record, force).finally(() => {
+    const promise = this.runWake(record, force, activity).finally(() => {
       if (this.inflightWakes.get(record.id)?.promise === promise) {
         this.inflightWakes.delete(record.id);
       }
       this.rescheduleControllerPoll();
     });
-    this.inflightWakes.set(record.id, { force, promise });
+    this.inflightWakes.set(record.id, { force, activity, promise });
     this.rescheduleControllerPoll();
     return promise;
   }
@@ -701,6 +716,28 @@ export class MachineRuntime {
   onAwakeChange(listener: (machineId: string, awake: boolean) => void): () => void {
     this.awakeListeners.add(listener);
     return () => this.awakeListeners.delete(listener);
+  }
+
+  /** Tells the machine's daemon about a call, as the end of a wake does, so the call counts as use (§9.2). */
+  async activity(machineId: string): Promise<void> {
+    const target = await this.daemonTarget(machineId);
+    this.lastActivityAt.set(machineId, this.clock());
+    this.daemonStatuses.set(machineId, await this.daemon.activity(target));
+  }
+
+  /**
+   * The refresh sleep (decision 10 on #30). Sleeps the machine only when no agent runs, nothing
+   * through this runtime counted as use since the refresh wake started, and the daemon has been idle
+   * since it ended. The daemon floors `idleSecs`, so 1 s of slack is allowed. Answers whether it
+   * slept. The sleep's drain refreshes the capture.
+   */
+  async refreshSleep(machineId: string, wake: { startedAt: number; endedAt: number }): Promise<boolean> {
+    if ((this.lastActivityAt.get(machineId) ?? -Infinity) >= wake.startedAt) return false;
+    const st = await this.daemon.status(await this.daemonTarget(machineId));
+    const working = st.busy || st.agentsUnknown || st.workingThreads > 0 || st.workingSubagents > 0;
+    if (working || (st.idleSecs + 1) * 1000 < this.clock() - wake.endedAt) return false;
+    await this.sleep(machineId);
+    return true;
   }
 
   /** Asks the daemon to drain now and waits until the controller reports stopped (§9.3). */
@@ -1257,7 +1294,7 @@ export class MachineRuntime {
     }
   }
 
-  private async runWake(record: LocalMachineRecord, force: boolean): Promise<MachineView> {
+  private async runWake(record: LocalMachineRecord, force: boolean, activity: boolean): Promise<MachineView> {
     const machineSecret = await this.secrets.get(secretKeys.machineSecret(record.id));
     if (machineSecret === null) {
       throw new Error(`machine secret for ${record.id} is missing from Keychain`);
@@ -1299,7 +1336,8 @@ export class MachineRuntime {
           throw new MachineNotFoundError(record.id);
         }
 
-        const activeStatus = await this.daemon.activity(this.makeDaemonTarget(record.id, machineSecret));
+        if (activity) this.lastActivityAt.set(record.id, this.clock());
+        const activeStatus = activity ? await this.daemon.activity(this.makeDaemonTarget(record.id, machineSecret)) : initialStatus;
         if (this.isDeleted(record.id)) {
           throw new MachineNotFoundError(record.id);
         }

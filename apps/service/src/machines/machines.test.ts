@@ -2187,6 +2187,174 @@ describe("MachineRuntime", () => {
     });
   });
 
+  describe("the proxy's wake", () => {
+    test("a wake with activity false calls no /activity, and activity calls it once", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev" });
+      await cloud.terminate(created.id);
+      daemon.activityCalls = 0;
+
+      const woken = await runtime.wake(created.id, { activity: false });
+      expect(woken.power).toBe("running");
+      expect(daemon.activityCalls).toBe(0);
+
+      await runtime.activity(created.id);
+      expect(daemon.activityCalls).toBe(1);
+    });
+
+    test("the proxy's wake of a stopping machine waits for stopped, then wakes it", async () => {
+      const runtime = makeRuntime();
+      const created = await runtime.create({ name: "dev" });
+      cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, power: "stopping" });
+      let statusReads = 0;
+      cloud.onStatus = async (id) => {
+        statusReads += 1;
+        const cur = cloud.machines.get(id)!;
+        if (statusReads < 2 || cur.power !== "stopping") return cur;
+        const stopped = { ...cur, power: "stopped" as const, sandboxId: null, endpoints: null };
+        cloud.machines.set(id, stopped);
+        return stopped;
+      };
+      daemon.activityCalls = 0;
+
+      const woken = await runtime.wake(created.id, { activity: false });
+
+      expect(woken.power).toBe("running");
+      expect(cloud.wakeCalls).toHaveLength(2);
+      expect(daemon.activityCalls).toBe(0);
+    });
+
+    /** A running machine whose controller reports it stopped once the daemon drains. */
+    async function drainableMachine(runtime: MachineRuntime): Promise<string> {
+      const created = await runtime.create({ name: "dev" });
+      daemon.drainHandler = async () => {
+        const m = cloud.machines.get(created.id)!;
+        cloud.machines.set(created.id, { ...m, power: "stopped", sandboxId: null, endpoints: null, stoppedAt: now });
+        return makeDaemonStatus({ phase: "draining" });
+      };
+      return created.id;
+    }
+
+    /** A refresh wake that started 35 s ago and ended 30 s ago, after the machine's last use. */
+    function refreshWakeTimes(): { startedAt: number; endedAt: number } {
+      now += 1_000;
+      const startedAt = now;
+      now += 5_000;
+      const endedAt = now;
+      now += 30_000;
+      return { startedAt, endedAt };
+    }
+
+    test("refreshSleep sleeps the machine when no agent runs and the idle time covers the time since the wake", async () => {
+      const runtime = makeRuntime();
+      const id = await drainableMachine(runtime);
+      const wake = refreshWakeTimes();
+      daemon.statusHandler = async () => makeDaemonStatus({ idleSecs: 30 });
+
+      expect(await runtime.refreshSleep(id, wake)).toBe(true);
+      expect(daemon.drainCalls).toEqual([{ wakeAfter: false }]);
+      expect(runtime.get(id).power).toBe("stopped");
+    });
+
+    test("refreshSleep allows 1 s for the daemon flooring idleSecs", async () => {
+      const runtime = makeRuntime();
+      const id = await drainableMachine(runtime);
+      const wake = refreshWakeTimes();
+      daemon.statusHandler = async () => makeDaemonStatus({ idleSecs: 29 });
+
+      expect(await runtime.refreshSleep(id, wake)).toBe(true);
+    });
+
+    test.each<[string, Partial<DaemonStatus>]>([
+      ["the daemon is busy", { busy: true }],
+      ["the daemon can't tell whether agents run", { agentsUnknown: true }],
+      ["a thread works", { workingThreads: 1 }],
+      ["a subagent works", { workingSubagents: 1 }],
+      ["the idle time is over 1 s shorter than the time since the wake", { idleSecs: 28 }],
+    ])("refreshSleep leaves the machine awake when %s", async (_why, status) => {
+      const runtime = makeRuntime();
+      const id = await drainableMachine(runtime);
+      const wake = refreshWakeTimes();
+      daemon.statusHandler = async () => makeDaemonStatus({ idleSecs: 30, ...status });
+
+      expect(await runtime.refreshSleep(id, wake)).toBe(false);
+      expect(daemon.drainCalls).toEqual([]);
+    });
+
+    test("a CLI wake that joins the proxy's refresh wake calls POST /activity once, so the refresh sleep leaves the machine awake", async () => {
+      const runtime = makeRuntime();
+      const id = await drainableMachine(runtime);
+      await cloud.terminate(id);
+      now += 1_000;
+      const startedAt = now;
+      daemon.activityCalls = 0;
+
+      const refresh = runtime.wake(id, { activity: false });
+      const cli = runtime.wake("dev");
+      await Promise.all([refresh, cli]);
+      expect(daemon.activityCalls).toBe(1);
+
+      const endedAt = now;
+      now += 30_000;
+      daemon.statusHandler = async () => makeDaemonStatus({ idleSecs: 60 });
+      expect(await runtime.refreshSleep(id, { startedAt, endedAt })).toBe(false);
+      expect(daemon.drainCalls).toEqual([]);
+    });
+
+    test("the proxy's activity call for a send that joined the refresh wake keeps the refresh sleep from sleeping the machine", async () => {
+      const runtime = makeRuntime();
+      const id = await drainableMachine(runtime);
+      await cloud.terminate(id);
+      now += 1_000;
+      const startedAt = now;
+
+      await runtime.wake(id, { activity: false });
+      await runtime.activity(id);
+
+      const endedAt = now;
+      now += 30_000;
+      daemon.statusHandler = async () => makeDaemonStatus({ idleSecs: 60 });
+      expect(await runtime.refreshSleep(id, { startedAt, endedAt })).toBe(false);
+    });
+
+    test("two racing wakes that both count as use call POST /activity once", async () => {
+      const runtime = makeRuntime();
+      const id = await drainableMachine(runtime);
+      await cloud.terminate(id);
+      daemon.activityCalls = 0;
+
+      await Promise.all([runtime.wake("dev"), runtime.wake("dev")]);
+
+      expect(daemon.activityCalls).toBe(1);
+    });
+
+    test("a refresh wake that joins a CLI wake leaves the machine awake, since the CLI wake counted as use", async () => {
+      const runtime = makeRuntime();
+      const id = await drainableMachine(runtime);
+      await cloud.terminate(id);
+      now += 1_000;
+      const startedAt = now;
+
+      await Promise.all([runtime.wake("dev"), runtime.wake(id, { activity: false })]);
+
+      const endedAt = now;
+      now += 30_000;
+      daemon.statusHandler = async () => makeDaemonStatus({ idleSecs: 60 });
+      expect(await runtime.refreshSleep(id, { startedAt, endedAt })).toBe(false);
+    });
+
+    test("a joiner without the activity call adds none", async () => {
+      const runtime = makeRuntime();
+      const id = await drainableMachine(runtime);
+      await cloud.terminate(id);
+      daemon.activityCalls = 0;
+
+      await Promise.all([runtime.wake(id, { activity: false }), runtime.wake(id, { activity: false })]);
+
+      expect(daemon.activityCalls).toBe(0);
+    });
+  });
+
   describe("capture at a drain", () => {
     let captures: FakeCaptures;
 

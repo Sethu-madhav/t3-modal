@@ -4,12 +4,12 @@
 
 Cloud machines for [T3 Code](https://t3.codes) running on [Modal](https://modal.com) Sandboxes.
 
-A machine sleeps when no one uses it, so it costs money only while it works. Until the proxy wakes machines for T3 Code in [#30](https://github.com/Sethu-madhav/t3-modal/issues/30), a machine wakes on `t3modal wake` or when its scheduled work is due. Everything runs in your own Modal workspace under your own Modal login. There is no hosted service in between.
+A machine sleeps when no one uses it, so it costs money only while it works. A machine wakes on `t3modal wake`, when its scheduled work is due, or when T3 Code sends it a message. Everything runs in your own Modal workspace under your own Modal login. There is no hosted service in between.
 
 ## Status
 
 > [!NOTE]
-> **Work in progress.** You can create, wake, sleep, resize and delete machines from the CLI and the MCP server today. T3 Code pairs with a machine and chats with it while it is awake. A sleeping machine doesn't wake for T3 Code yet.
+> **Work in progress.** You can create, wake, sleep, resize and delete machines from the CLI and the MCP server today. T3 Code pairs with a machine, shows a sleeping machine's projects and threads, and wakes it to send a message.
 
 What works today:
 
@@ -18,7 +18,8 @@ What works today:
 - The laptop service and the `t3modal` CLI, with a launchd agent, the Keychain and macOS notifications.
 - The MCP server, for coding agents on your laptop.
 - A localhost proxy for each machine, which T3 Code pairs with through `t3modal pair`.
-- A capture of each machine's T3 state at every sleep, which `t3modal status` shows as fresh, stale or none. While a machine sleeps with a fresh capture, its proxy answers T3 Code from it, so T3 Code shows the machine's projects and threads.
+- A capture of each machine's T3 state at every sleep, which `t3modal status` shows as fresh, stale or none. While a machine sleeps, its proxy answers T3 Code from the capture, so T3 Code shows the machine's projects and threads.
+- Waking a sleeping machine from T3 Code. A message waits up to 50 s while the machine wakes, then goes through. A project change, a settings change or a new terminal waits up to 90 s. A stale or missing capture wakes the machine at most once per 30 minutes, and the machine sleeps again 30 s later if nobody used it.
 - Shared Claude Code and GitHub credentials for every machine, and projects with their `.env` files.
 - Costs per machine and a monthly budget.
 
@@ -27,7 +28,6 @@ What isn't built yet:
 | Missing | Issue |
 |---|---|
 | `t3modal setup` is not built. It will install everything on a clean Mac | [#25](https://github.com/Sethu-madhav/t3-modal/issues/25) |
-| Waking a sleeping machine when T3 Code sends it a message, and refreshing a stale capture | [#30](https://github.com/Sethu-madhav/t3-modal/issues/30) |
 | Signing in one machine with its own Claude Code or GitHub login | [#32](https://github.com/Sethu-madhav/t3-modal/issues/32) |
 | Getting a new daemon onto machines that already exist | [#59](https://github.com/Sethu-madhav/t3-modal/issues/59) |
 
@@ -182,7 +182,7 @@ You need macOS, [Bun](https://bun.sh), [uv](https://docs.astral.sh/uv/) and a [M
 3. Paste the link into Host. T3 Code fills in the pairing code from it.
 4. Click "Add environment".
 
-T3 Code then talks to the machine through its proxy on `127.0.0.1`. The pairing lasts until `t3modal pair <name> --revoke` or `t3modal delete <name>`. Several T3 Code installs can pair with one machine. While the machine sleeps, T3 Code shows an error that says to run `t3modal wake <name>`.
+T3 Code then talks to the machine through its proxy on `127.0.0.1`. The pairing lasts until `t3modal pair <name> --revoke` or `t3modal delete <name>`. Several T3 Code installs can pair with one machine. While the machine sleeps, T3 Code shows its projects and threads from the capture. Sending a message wakes it. If the budget refuses the wake, T3 Code shows the error and the command to override it.
 
 ## Use it from an agent
 
