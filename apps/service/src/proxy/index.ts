@@ -790,8 +790,8 @@ async function retryableBody(req: Request): Promise<Uint8Array | ReadableStream<
   if (req.body === null) {
     return null;
   }
-  const declared = Number(req.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > RETRY_BODY_LIMIT) {
+  // A missing or unreadable length is NaN or 0, and reads on below.
+  if (Number(req.headers.get("content-length")) > RETRY_BODY_LIMIT) {
     return req.body;
   }
   const reader = req.body.getReader();

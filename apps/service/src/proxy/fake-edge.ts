@@ -17,6 +17,10 @@ export type EdgeAnswer =
   | "modal404"
   /** No headers ever come back. */
   | "stall"
+  /** A Modal error that is neither a refusal nor an ended sandbox. */
+  | "modal502"
+  /** Modal's 401, 100 ms late. */
+  | "slow401"
   /** Handled as without a script, so a later answer can target a later request. */
   | "pass";
 
@@ -68,6 +72,13 @@ export function startFakeEdge(opts: { t3: FakeT3; t3ConnectToken: string }): Fak
     }
     if (ended || scripted === "modal404") {
       return new Response(SANDBOX_NOT_FOUND, { status: 404, headers: { "Content-Type": "text/plain" } });
+    }
+    if (scripted === "modal502") {
+      return new Response("Bad Gateway", { status: 502, headers: { "Content-Type": "text/plain" } });
+    }
+    if (scripted === "slow401") {
+      await Bun.sleep(100);
+      return new Response("Unauthorized", { status: 401, headers: { "Content-Type": "text/plain" } });
     }
     if (scripted === "modal401" || !tokens.has(url.searchParams.get("_modal_connect_token") ?? "")) {
       return new Response("Unauthorized", { status: 401, headers: { "Content-Type": "text/plain" } });

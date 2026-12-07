@@ -898,6 +898,9 @@ describe("MachineRuntime", () => {
     expect(cloud.endpointsCalls).toEqual([created.id]);
     const tokens = new Set(refreshed.map((upstream) => upstream.endpoint.token));
     expect([...tokens]).toEqual([cloud.machines.get(created.id)!.endpoints!.t3.token]);
+    // A refresh that starts after the shared one ended asks the controller again.
+    await refreshed[0]!.refresh();
+    expect(cloud.endpointsCalls).toEqual([created.id, created.id]);
   });
 
   test("a refresh holding a token the runtime already replaced answers the current endpoint without calling the controller", async () => {
@@ -971,6 +974,28 @@ describe("MachineRuntime", () => {
       expect(cloud.endpointsCalls).toEqual([]);
     },
   );
+
+  test("a refresh that keeps the URL and changes only the token still counts as replaced for a late refresh", async () => {
+    const runtime = makeRuntime();
+    const created = await runtime.create({ name: "dev" });
+    const stale = await runtime.t3Upstream(created.id);
+    let seq = 0;
+    cloud.onEndpoints = async (machineId) => {
+      const m = cloud.machines.get(machineId)!;
+      seq += 1;
+      const t3 = { url: m.endpoints!.t3.url, token: `same-url-token-${seq}` };
+      const refreshed = { ...m, endpoints: { ...m.endpoints!, t3 } };
+      cloud.machines.set(machineId, refreshed);
+      return refreshed;
+    };
+
+    const first = await stale.refresh();
+    const late = await stale.refresh();
+
+    expect(first.endpoint).toEqual({ url: stale.endpoint.url, token: "same-url-token-1" });
+    expect(late.endpoint).toEqual(first.endpoint);
+    expect(cloud.endpointsCalls).toEqual([created.id]);
+  });
 
   test("3 checks that arrive together make 1 call to the controller's status route", async () => {
     const runtime = makeRuntime();

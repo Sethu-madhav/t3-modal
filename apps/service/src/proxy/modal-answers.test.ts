@@ -4,6 +4,7 @@
  * stub that acts as MachineRuntime does. machines.test.ts tests the runtime's own side.
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { connect as connectTcp } from "node:net";
 import { MemorySecrets } from "../api/fake-deps.ts";
 import type { Endpoint } from "@t3modal/shared";
 import { MachineAsleepError, MachineStartingError } from "../machines/index.ts";
@@ -39,6 +40,8 @@ type Harness = {
   checkGate: Promise<void> | null;
   /** When set, check() throws it. */
   checkError: Error | null;
+  /** When set, refresh() throws it. */
+  refreshError: Error | null;
   /** The endpoint the runtime holds, or null once a check found the machine not running. */
   known: Endpoint | null;
   /** The controller's view of the machine. */
@@ -72,6 +75,12 @@ async function setup(opts: Partial<Omit<MachineProxyOptions, "machine" | "machin
       upstreamToken: UPSTREAM_TOKEN,
       async refresh() {
         h.refreshes += 1;
+        if (h.refreshError !== null) throw h.refreshError;
+        // As the controller's 409 not_running does, a refresh for a machine that isn't running forgets its URLs.
+        if (h.power !== "running") {
+          h.known = null;
+          throw new MachineAsleepError("box");
+        }
         // As the runtime does, a refresh for a token already replaced answers the current one.
         if (h.known !== null && h.known.url === endpoint.url && h.known.token === endpoint.token) {
           h.known = { url: endpoint.url, token: edges.get(endpoint.url)!.issueToken() };
@@ -134,6 +143,7 @@ async function setup(opts: Partial<Omit<MachineProxyOptions, "machine" | "machin
     checks: 0,
     checkGate: null,
     checkError: null,
+    refreshError: null,
     known: actual,
     power: "running",
     wakeElsewhere() {
@@ -177,6 +187,18 @@ describe("the proxy and Modal's 401", () => {
     expect(await res.json()).toMatchObject({ echo: { method: "GET", path: "/api/projects" } });
     expect(h.refreshes).toBe(1);
     expect(reachedT3(h, "/api/projects")).toBe(1);
+  });
+
+  test("a Modal 401 for a machine the controller finds stopped answers 503 machine_asleep", async () => {
+    const h = await setup();
+    h.edge.script("modal401");
+    h.power = "stopped";
+
+    const res = await h.get("/api/projects");
+
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: string }).error).toBe("machine_asleep");
+    expect(h.known).toBeNull();
   });
 
   test("a second Modal 401 after the retry answers 502 upstream_unavailable", async () => {
@@ -227,6 +249,28 @@ describe("the proxy and Modal's 401", () => {
     expect(await res.json()).toEqual(UPSTREAM_UNAVAILABLE);
     expect(h.edge.seen).toEqual(["/api/upload"]);
     expect(reachedT3(h, "/api/upload")).toBe(0);
+  });
+
+  test("a body that declares over 1 MiB streams to T3 at once, before 1 MiB of it arrives", async () => {
+    const h = await setup();
+    const socket = connectTcp(h.proxy.port, "127.0.0.1");
+    running.push(() => socket.destroy());
+    let answer = "";
+    socket.on("data", (chunk) => {
+      answer += chunk.toString("latin1");
+    });
+    await new Promise<void>((resolve) => socket.once("connect", () => resolve()));
+
+    // Only the first 11 bytes of the declared 2 MiB are ever sent.
+    socket.write(
+      `POST /fake/first-chunk HTTP/1.1\r\nHost: 127.0.0.1:${h.proxy.port}\r\nAuthorization: Bearer ${h.token}\r\n` +
+        `Content-Length: ${2 * MIB}\r\n\r\nfirst-chunk`,
+    );
+
+    const deadline = Date.now() + 2_000;
+    while (!answer.includes("first-chunk") && Date.now() < deadline) await Bun.sleep(10);
+    expect(answer).toStartWith("HTTP/1.1 200");
+    expect(answer).toContain('{"first":"first-chunk"}');
   });
 
   test("a chunked body that ends within 1 MiB is retried whole after a Modal 401", async () => {
@@ -308,6 +352,21 @@ describe("the proxy and no answer", () => {
     expect(h.t3.requests.filter((r) => r.path === "/api/send").map((r) => r.body)).toEqual(["hello"]);
   });
 
+  test("a request runs at most 1 check after no answer, so no answer at the new URLs answers 502", async () => {
+    const h = await setup({ answerTimeoutMs: 50 });
+    const old = h.edge;
+    const next = h.wakeElsewhere();
+    old.script("stall", "stall");
+    next.script("stall");
+
+    const res = await h.get("/api/projects");
+
+    expect(res.status).toBe(502);
+    expect(((await res.json()) as { error: string }).error).toBe("upstream_unreachable");
+    expect(next.seen).toEqual(["/api/projects"]);
+    expect(h.checks).toBe(1);
+  });
+
   test("a GET that gets no answer twice runs the check, and a machine found asleep answers 503 machine_asleep", async () => {
     const h = await setup({ answerTimeoutMs: 50 });
     h.sleep();
@@ -370,6 +429,19 @@ describe("the proxy and Modal's 404", () => {
     expect(h.edge.seen).toEqual(["/api/projects"]);
     expect(h.checks).toBe(1);
   });
+
+  test.each([["Sandbox not found"], ["null"], ['"gone"'], ["42"], [""]])(
+    "a 404 with the body %p isn't T3's JSON, so it runs the check",
+    async (body) => {
+      const h = await setup();
+      const query = new URLSearchParams({ status: "404", body });
+
+      const res = await h.get(`/fake/reply?${query}`);
+
+      expect(res.status).toBe(404);
+      expect(h.checks).toBe(1);
+    },
+  );
 
   test("T3's own JSON 404 passes through without a check", async () => {
     const h = await setup();
@@ -550,6 +622,64 @@ describe("the proxy's sockets and Modal's answers", () => {
     expect(next.seen).toEqual(["/api/auth/websocket-ticket/rpc", "/ws"]);
   });
 
+  test("an upstream socket that gets no answer twice runs the check, and opens at the new URLs", async () => {
+    const h = await setup({ socketOpenTimeoutMs: 50 });
+    const old = h.edge;
+    const next = h.wakeElsewhere();
+    old.script("stall", "stall");
+    const client = await openSocket(h);
+
+    await roundTrip(h, client, "hello");
+    expect(h.checks).toBe(1);
+    expect(next.seen).toEqual(["/api/auth/websocket-ticket/rpc", "/ws"]);
+  });
+
+  test("a socket runs at most 1 check, so a Modal 404 at the new URLs closes it with 1012", async () => {
+    const h = await setup();
+    const next = h.wakeElsewhere();
+    next.script("modal404");
+    const client = await openSocket(h);
+
+    expect((await client.closed).code).toBe(1012);
+    expect(h.checks).toBe(1);
+  });
+
+  test.each([
+    ["the ticket request", ["modal502"]],
+    ["the socket open", ["pass", "modal502"]],
+  ] as const)("a Modal 502 to %s closes with 1012, with no retry and no check", async (_label, answers) => {
+    const h = await setup();
+    h.edge.script(...answers);
+    const client = await openSocket(h);
+
+    expect(await client.closed).toEqual({ code: 1012, reason: "the machine's T3 isn't reachable" });
+    expect(h.edge.seen).toHaveLength(answers.length);
+    expect(h.checks).toBe(0);
+    expect(h.refreshes).toBe(0);
+  });
+
+  test("a socket whose refresh fails closes with 1012 and logs that Modal refused it", async () => {
+    const h = await setup();
+    h.edge.script("modal401");
+    h.refreshError = new TypeError("controller down");
+    const client = await openSocket(h);
+
+    expect((await client.closed).code).toBe(1012);
+    expect(h.logs.some((line) => line.includes("couldn't open a socket to box: ModalRefusedError"))).toBe(true);
+  });
+
+  test("a socket T3 Code closed before Modal refused its ticket fetches no new tokens", async () => {
+    const h = await setup();
+    h.edge.script("slow401");
+    const client = await openSocket(h);
+    await client.opened;
+    client.ws.close(1000);
+
+    await Bun.sleep(200);
+    expect(h.edge.seen).toEqual(["/api/auth/websocket-ticket/rpc"]);
+    expect(h.refreshes).toBe(0);
+  });
+
   test("a socket open that gets a Modal 404 runs the check too", async () => {
     const h = await setup();
     h.edge.script("pass", "modal404");
@@ -599,6 +729,30 @@ describe("the proxy when an upstream socket drops", () => {
     expect(ticket.status).toBe(503);
     expect(((await ticket.json()) as { error: string }).error).toBe("machine_asleep");
     expect(h.checks).toBe(1);
+  });
+
+  test("a drop when the check finds the machine starting closes with the waking reason", async () => {
+    const h = await setup();
+    const client = await openSocket(h);
+    await roundTrip(h, client, "hello");
+
+    h.sleep("starting");
+
+    expect(await client.closed).toEqual({ code: 1012, reason: "box is waking. Try again in a moment." });
+  });
+
+  test("a drop whose check fails still closes with 1012, and logs only the error's name", async () => {
+    const h = await setup();
+    const client = await openSocket(h);
+    await roundTrip(h, client, "hello");
+    h.checkError = new TypeError(`down ${h.known!.token}`);
+    const token = h.known!.token;
+
+    h.sleep();
+
+    expect(await client.closed).toEqual({ code: 1012, reason: "the machine's T3 closed the socket" });
+    expect(h.logs.some((line) => line.includes("TypeError"))).toBe(true);
+    expect(h.logs.join("\n")).not.toContain(token);
   });
 
   test("a check on a drop that takes too long doesn't hold the close", async () => {
