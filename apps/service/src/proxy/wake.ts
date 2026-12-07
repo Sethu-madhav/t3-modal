@@ -18,8 +18,8 @@ export type WakeCoordinatorOptions = {
   wake(): Promise<unknown>;
   /** The daemon's `POST /activity`. */
   activity(): Promise<unknown>;
-  /** Sleeps the machine if nobody used it since `wokeAt`, the clock's time when the refresh wake ended. */
-  refreshSleep(wokeAt: number): Promise<unknown>;
+  /** Sleeps the machine if nobody used it since the refresh wake started, by the clock's times. */
+  refreshSleep(wake: { startedAt: number; endedAt: number }): Promise<unknown>;
   log(line: string): void;
   clock?: () => number;
   /** How long after a refresh wake ends the refresh sleep runs. Defaults to 30 s. */
@@ -52,6 +52,8 @@ export function startWakeCoordinator(opts: WakeCoordinatorOptions): WakeCoordina
   let lastRefreshAt: number | null = null;
   let refused: WakeFailure | null = null;
   let sleepTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Set by stop, so a refresh wake still running then schedules no sleep. */
+  let stopped = false;
 
   const outcomeOf = (err: unknown): WakeOutcome => {
     if (err instanceof BudgetExceededError) {
@@ -63,6 +65,7 @@ export function startWakeCoordinator(opts: WakeCoordinatorOptions): WakeCoordina
 
   const start = (kind: RunningWake["kind"]): RunningWake => {
     const wake: RunningWake = { kind, outcome: Promise.resolve({ ok: true }) };
+    const startedAt = clock();
     wake.outcome = (async (): Promise<WakeOutcome> => {
       try {
         await opts.wake();
@@ -78,10 +81,10 @@ export function startWakeCoordinator(opts: WakeCoordinatorOptions): WakeCoordina
         } catch (err) {
           opts.log(`telling ${name}'s daemon about the call failed with ${errorName(err)}`);
         }
-      } else {
-        const wokeAt = clock();
+      } else if (!stopped) {
+        const endedAt = clock();
         sleepTimer = setTimeout(() => {
-          opts.refreshSleep(wokeAt).catch((err: unknown) => opts.log(`the refresh sleep of ${name} failed with ${errorName(err)}`));
+          opts.refreshSleep({ startedAt, endedAt }).catch((err: unknown) => opts.log(`the refresh sleep of ${name} failed with ${errorName(err)}`));
         }, sleepAfterMs);
       }
       return { ok: true };
@@ -120,6 +123,7 @@ export function startWakeCoordinator(opts: WakeCoordinatorOptions): WakeCoordina
       return lastRefreshAt !== null && clock() - lastRefreshAt < REFRESH_EVERY_MS ? refused : null;
     },
     stop() {
+      stopped = true;
       clearTimeout(sleepTimer);
     },
   };

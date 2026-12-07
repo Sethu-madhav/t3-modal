@@ -2235,16 +2235,34 @@ describe("MachineRuntime", () => {
       return created.id;
     }
 
+    /** A refresh wake that started 35 s ago and ended 30 s ago, after the machine's last use. */
+    function refreshWakeTimes(): { startedAt: number; endedAt: number } {
+      now += 1_000;
+      const startedAt = now;
+      now += 5_000;
+      const endedAt = now;
+      now += 30_000;
+      return { startedAt, endedAt };
+    }
+
     test("refreshSleep sleeps the machine when no agent runs and the idle time covers the time since the wake", async () => {
       const runtime = makeRuntime();
       const id = await drainableMachine(runtime);
-      const wokeAt = now;
-      now += 30_000;
+      const wake = refreshWakeTimes();
       daemon.statusHandler = async () => makeDaemonStatus({ idleSecs: 30 });
 
-      expect(await runtime.refreshSleep(id, wokeAt)).toBe(true);
+      expect(await runtime.refreshSleep(id, wake)).toBe(true);
       expect(daemon.drainCalls).toEqual([{ wakeAfter: false }]);
       expect(runtime.get(id).power).toBe("stopped");
+    });
+
+    test("refreshSleep allows 1 s for the daemon flooring idleSecs", async () => {
+      const runtime = makeRuntime();
+      const id = await drainableMachine(runtime);
+      const wake = refreshWakeTimes();
+      daemon.statusHandler = async () => makeDaemonStatus({ idleSecs: 29 });
+
+      expect(await runtime.refreshSleep(id, wake)).toBe(true);
     });
 
     test.each<[string, Partial<DaemonStatus>]>([
@@ -2252,16 +2270,88 @@ describe("MachineRuntime", () => {
       ["the daemon can't tell whether agents run", { agentsUnknown: true }],
       ["a thread works", { workingThreads: 1 }],
       ["a subagent works", { workingSubagents: 1 }],
-      ["the idle time is shorter than the time since the wake", { idleSecs: 29 }],
+      ["the idle time is over 1 s shorter than the time since the wake", { idleSecs: 28 }],
     ])("refreshSleep leaves the machine awake when %s", async (_why, status) => {
       const runtime = makeRuntime();
       const id = await drainableMachine(runtime);
-      const wokeAt = now;
-      now += 30_000;
+      const wake = refreshWakeTimes();
       daemon.statusHandler = async () => makeDaemonStatus({ idleSecs: 30, ...status });
 
-      expect(await runtime.refreshSleep(id, wokeAt)).toBe(false);
+      expect(await runtime.refreshSleep(id, wake)).toBe(false);
       expect(daemon.drainCalls).toEqual([]);
+    });
+
+    test("a CLI wake that joins the proxy's refresh wake calls POST /activity once, so the refresh sleep leaves the machine awake", async () => {
+      const runtime = makeRuntime();
+      const id = await drainableMachine(runtime);
+      await cloud.terminate(id);
+      now += 1_000;
+      const startedAt = now;
+      daemon.activityCalls = 0;
+
+      const refresh = runtime.wake(id, { activity: false });
+      const cli = runtime.wake("dev");
+      await Promise.all([refresh, cli]);
+      expect(daemon.activityCalls).toBe(1);
+
+      const endedAt = now;
+      now += 30_000;
+      daemon.statusHandler = async () => makeDaemonStatus({ idleSecs: 60 });
+      expect(await runtime.refreshSleep(id, { startedAt, endedAt })).toBe(false);
+      expect(daemon.drainCalls).toEqual([]);
+    });
+
+    test("the proxy's activity call for a send that joined the refresh wake keeps the refresh sleep from sleeping the machine", async () => {
+      const runtime = makeRuntime();
+      const id = await drainableMachine(runtime);
+      await cloud.terminate(id);
+      now += 1_000;
+      const startedAt = now;
+
+      await runtime.wake(id, { activity: false });
+      await runtime.activity(id);
+
+      const endedAt = now;
+      now += 30_000;
+      daemon.statusHandler = async () => makeDaemonStatus({ idleSecs: 60 });
+      expect(await runtime.refreshSleep(id, { startedAt, endedAt })).toBe(false);
+    });
+
+    test("two racing wakes that both count as use call POST /activity once", async () => {
+      const runtime = makeRuntime();
+      const id = await drainableMachine(runtime);
+      await cloud.terminate(id);
+      daemon.activityCalls = 0;
+
+      await Promise.all([runtime.wake("dev"), runtime.wake("dev")]);
+
+      expect(daemon.activityCalls).toBe(1);
+    });
+
+    test("a refresh wake that joins a CLI wake leaves the machine awake, since the CLI wake counted as use", async () => {
+      const runtime = makeRuntime();
+      const id = await drainableMachine(runtime);
+      await cloud.terminate(id);
+      now += 1_000;
+      const startedAt = now;
+
+      await Promise.all([runtime.wake("dev"), runtime.wake(id, { activity: false })]);
+
+      const endedAt = now;
+      now += 30_000;
+      daemon.statusHandler = async () => makeDaemonStatus({ idleSecs: 60 });
+      expect(await runtime.refreshSleep(id, { startedAt, endedAt })).toBe(false);
+    });
+
+    test("a joiner without the activity call adds none", async () => {
+      const runtime = makeRuntime();
+      const id = await drainableMachine(runtime);
+      await cloud.terminate(id);
+      daemon.activityCalls = 0;
+
+      await Promise.all([runtime.wake(id, { activity: false }), runtime.wake(id, { activity: false })]);
+
+      expect(daemon.activityCalls).toBe(0);
     });
   });
 

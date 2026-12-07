@@ -6,7 +6,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { BudgetExceededError } from "../cloud/index.ts";
 import { startWakeCoordinator, type WakeCoordinator } from "./wake.ts";
 
-type Calls = { wakes: number; activities: number; sleeps: number[]; logs: string[] };
+type Calls = { wakes: number; activities: number; sleeps: Array<{ startedAt: number; endedAt: number }>; logs: string[] };
 
 const stops: Array<() => void> = [];
 afterEach(() => {
@@ -39,8 +39,8 @@ function setup(opts: { wake?: () => Promise<void>; activity?: () => Promise<void
       order.push("activity");
       if (opts.activity !== undefined) return opts.activity();
     },
-    refreshSleep: async (wokeAt) => {
-      calls.sleeps.push(wokeAt);
+    refreshSleep: async (wake) => {
+      calls.sleeps.push(wake);
     },
     log: (line) => calls.logs.push(line),
     clock: () => now,
@@ -152,6 +152,7 @@ describe("waking a machine for a call", () => {
 describe("the refresh wake and sleep", () => {
   test("a refresh wake logs 1 line, calls no activity and sleeps the machine 30 s after it ends", async () => {
     const h = setup();
+    const startedAt = h.now();
     expect(h.coordinator.refresh()).toBe(true);
     expect(h.coordinator.waking).toBe(true);
     h.advance(5_000);
@@ -161,7 +162,7 @@ describe("the refresh wake and sleep", () => {
 
     expect(h.calls.sleeps).toEqual([]);
     await Bun.sleep(SLEEP_AFTER_MS * 2);
-    expect(h.calls.sleeps).toEqual([endedAt]);
+    expect(h.calls.sleeps).toEqual([{ startedAt, endedAt }]);
     expect(h.calls.activities).toBe(0);
     expect(h.calls.logs).toEqual(["waking box to refresh its capture"]);
   });
@@ -247,6 +248,16 @@ describe("the refresh wake and sleep", () => {
     h.finish();
     await Bun.sleep(5);
     h.coordinator.stop();
+    await Bun.sleep(SLEEP_AFTER_MS * 2);
+
+    expect(h.calls.sleeps).toEqual([]);
+  });
+
+  test("stop during a refresh wake keeps its end from scheduling the refresh sleep", async () => {
+    const h = setup();
+    h.coordinator.refresh();
+    h.coordinator.stop();
+    h.finish();
     await Bun.sleep(SLEEP_AFTER_MS * 2);
 
     expect(h.calls.sleeps).toEqual([]);

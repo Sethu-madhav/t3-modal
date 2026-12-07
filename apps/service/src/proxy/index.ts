@@ -68,8 +68,8 @@ export type ProxyMachines = {
   wake?(machineId: string, opts: { activity: false }): Promise<unknown>;
   /** The daemon's `POST /activity`, after a wake for a call. */
   activity?(machineId: string): Promise<unknown>;
-  /** Sleeps the machine if no agent runs and the daemon has been idle since `wokeAt` (decision 10 on #30). */
-  refreshSleep?(machineId: string, wokeAt: number): Promise<unknown>;
+  /** Sleeps the machine if nobody used it since the refresh wake started and no agent runs (decision 10 on #30). */
+  refreshSleep?(machineId: string, wake: { startedAt: number; endedAt: number }): Promise<unknown>;
 };
 
 /** Reads a machine's committed capture from disk, or null when it has none whole. */
@@ -250,7 +250,7 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
           machineName: opts.machine.name,
           wake: () => wakeMachine(opts.machine.id, { activity: false }),
           activity: async () => machines.activity?.(opts.machine.id),
-          refreshSleep: async (wokeAt) => machines.refreshSleep?.(opts.machine.id, wokeAt),
+          refreshSleep: async (wake) => machines.refreshSleep?.(opts.machine.id, wake),
           log,
           clock,
           ...(opts.refreshSleepAfterMs === undefined ? {} : { refreshSleepAfterMs: opts.refreshSleepAfterMs }),
@@ -901,7 +901,8 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
 
   /**
    * Holds a write until the machine wakes, for up to 90 s from its arrival, then forwards it
-   * (decision 7 on #30). A body over 1 MiB can't be kept for the wait, so it answers as before.
+   * (decision 7 on #30). A body over 1 MiB can't be kept for the wait, so it answers as before. A
+   * write whose client gave up during the wait is dropped, so nothing reaches T3 that nobody awaits.
    */
   const holdWrite = async (wake: WakeCoordinator, req: Request, url: URL, err: Error): Promise<Response> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -915,6 +916,7 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
       const body = await retryableBody(req);
       if (body instanceof ReadableStream) throw err;
       const outcome = await Promise.race([wake.wakeFor(`${req.method} ${loggedPath(url.pathname)}`), tooSlow]);
+      if (req.signal.aborted) throw err;
       if (!outcome.ok) throw new WakeRefusedError(outcome.code, outcome.message);
       return await forward(new Request(req.url, { method: req.method, headers: req.headers, body }));
     } finally {
@@ -1175,7 +1177,6 @@ async function retryableBody(req: Request): Promise<Uint8Array | ReadableStream<
   });
 }
 
-/** The controller couldn't say where the machine is, after Modal answered 404 or nothing. */
 /** A wake the budget refused, failed, or that took longer than the call could wait. */
 class WakeRefusedError extends Error {
   readonly code: "wake_failed" | "budget_exceeded";
@@ -1192,6 +1193,7 @@ function isAsleepOrStarting(err: unknown): err is MachineAsleepError | MachineSt
   return err instanceof MachineAsleepError || err instanceof MachineStartingError;
 }
 
+/** The controller couldn't say where the machine is, after Modal answered 404 or nothing. */
 class CheckFailedError extends Error {
   constructor(machineName: string) {
     super(`t3modal couldn't check on ${machineName}. Try again in a moment.`);

@@ -35,7 +35,7 @@ type Harness = {
   logs: string[];
   wakes: Array<{ activity: false }>;
   activities: number;
-  refreshSleeps: number[];
+  refreshSleeps: Array<{ startedAt: number; endedAt: number }>;
   /** The machine's state behind the proxy. */
   freshness: CaptureFreshness;
   get(path: string, init?: RequestInit): Promise<Response>;
@@ -106,7 +106,7 @@ async function setup(
     logs,
     wakes: [] as Array<{ activity: false }>,
     activities: 0,
-    refreshSleeps: [] as number[],
+    refreshSleeps: [] as Array<{ startedAt: number; endedAt: number }>,
     freshness: opts.freshness ?? "fresh",
   } as Harness;
   const proxy = startMachineProxy({
@@ -140,8 +140,8 @@ async function setup(
       async activity() {
         h.activities += 1;
       },
-      async refreshSleep(_id, wokeAt) {
-        h.refreshSleeps.push(wokeAt);
+      async refreshSleep(_id, wake) {
+        h.refreshSleeps.push(wake);
       },
     },
     captures: { read: (machineId) => readCapture(stateDir, machineId) },
@@ -275,6 +275,20 @@ describe("an HTTP write to a sleeping machine", () => {
     expect(h.wakes).toHaveLength(1);
     expect(h.activities).toBe(1);
     expect(h.logs).toContain("waking box for POST /api/projects/:id/mutate");
+  });
+
+  test("a held write whose client gave up is never forwarded", async () => {
+    const h = await setup({ wakeMs: 80 });
+    const abort = new AbortController();
+
+    const res = h.get("/api/projects/p1/mutate", { method: "POST", body: "{}", signal: abort.signal }).catch(() => null);
+    await Bun.sleep(20);
+    abort.abort();
+    await res;
+    await Bun.sleep(150);
+
+    expect(h.wakes).toHaveLength(1);
+    expect(h.t3.requests.filter((r) => r.path.includes("/mutate"))).toEqual([]);
   });
 
   test("a write answers 503 wake_failed when the machine isn't up within 90 s", async () => {
