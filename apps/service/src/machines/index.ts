@@ -260,8 +260,13 @@ export class MachineRuntime {
   private readonly onControllerPoll: (machines: readonly ControllerMachine[]) => void;
   private readonly captures: RuntimeCaptures | null;
   private captureEnabled = true;
-  /** The capture running for each machine, with the drain's sequence. */
+  /** The capture running or waiting to run for each machine, with the drain's sequence. */
   private readonly runningCaptures = new Map<string, { sequence: number; abort: AbortController }>();
+  /**
+   * When each machine's last capture settles. A new capture waits for it, so a machine has one
+   * capture at a time and an aborted one is done with its folder before the next one writes.
+   */
+  private readonly captureSettled = new Map<string, Promise<void>>();
   /** The last drain sequence a capture started for, per machine, so each drain gets one capture. */
   private readonly capturedSequences = new Map<string, number>();
 
@@ -543,7 +548,17 @@ export class MachineRuntime {
     if (st.phase !== "draining" || sequence === null || this.captures === null || !this.captureEnabled) return;
     if (this.capturedSequences.get(record.id) === sequence) return;
     this.capturedSequences.set(record.id, sequence);
-    void this.runCapture(this.captures, record, sequence, machineSecret);
+    const entry = { sequence, abort: new AbortController() };
+    this.runningCaptures.set(record.id, entry);
+    // The budget starts when the laptop sees draining, even while an old capture settles.
+    const deadlineAt = this.clock() + CAPTURE_BUDGET_MS;
+    const captures = this.captures;
+    const before = this.captureSettled.get(record.id) ?? Promise.resolve();
+    const settled = before.then(() => this.runCapture(captures, record, entry, deadlineAt, machineSecret));
+    this.captureSettled.set(record.id, settled);
+    void settled.then(() => {
+      if (this.captureSettled.get(record.id) === settled) this.captureSettled.delete(record.id);
+    });
   }
 
   /**
@@ -551,13 +566,19 @@ export class MachineRuntime {
    * over. A capture that fails or is aborted sends no ack, so the daemon sleeps after its wait and
    * the capture is stale. An ack with no answer still commits, since the controller's `acked` decides.
    */
-  private async runCapture(captures: RuntimeCaptures, record: LocalMachineRecord, sequence: number, machineSecret: string): Promise<void> {
-    const entry = { sequence, abort: new AbortController() };
-    this.runningCaptures.set(record.id, entry);
+  private async runCapture(
+    captures: RuntimeCaptures,
+    record: LocalMachineRecord,
+    entry: { sequence: number; abort: AbortController },
+    deadlineAt: number,
+    machineSecret: string,
+  ): Promise<void> {
+    const { sequence } = entry;
     const signal = entry.abort.signal;
-    const deadlineAt = this.clock() + CAPTURE_BUDGET_MS;
     let pending: PendingCapture | null = null;
     try {
+      // Aborted while an old capture settled, so it never starts.
+      if (signal.aborted) return;
       const upstream = await this.t3Upstream(record.id);
       pending = await captures.run({ machine: { id: record.id, name: record.name }, sequence, upstream, deadlineAt, signal });
       if (signal.aborted) {

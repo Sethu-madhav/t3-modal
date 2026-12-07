@@ -1064,7 +1064,7 @@ No clocks are compared. t3boat compared the controller's `stoppedAt` with the ca
 
 That 409 means a person's use cancelled the drain, so the new capture is discarded and the old one stays. An ack with no answer still commits, because the controller's `lastSleep.acked` decides freshness. A capture that fails or runs out of time sends no ack. The daemon then sleeps after its 30 s wait with `acked: false`, and the capture is stale. An ack ends the daemon's wait at once, so a sleep can be up to 30 s faster.
 
-**Abandoning a capture.** A daemon status with no drain, or with another sequence, aborts the running capture. So do deleting the machine and stopping the service. An aborted capture sends no ack and leaves nothing on disk. `t3modal delete` removes the machine's capture folder.
+**Abandoning a capture.** A daemon status with no drain, or with another sequence, aborts the running capture. So do deleting the machine and stopping the service. An aborted capture sends no ack and leaves nothing on disk. `t3modal delete` removes the machine's capture folder. A machine has one capture at a time. A new drain's capture waits until the aborted one settles, and its 20 s still count from when the laptop saw `draining`. A capture aborted while it waits never starts.
 
 **Status.** Freshness is computed for each view from the controller's last answer. `t3modal status` shows it (§8.2).
 
