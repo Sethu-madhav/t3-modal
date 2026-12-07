@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { MemorySecrets } from "../api/fake-deps.ts";
 import { startFakeT3, type FakeT3 } from "./fake-t3.ts";
 import { ProxyHub, ProxyNotRunningError, type ProxiedMachine } from "./hub.ts";
+import type { T3Upstream } from "./index.ts";
 import { ProxyTokens } from "./tokens.ts";
 
 const CONNECT_TOKEN = "connect-token-abcdefgh";
@@ -19,7 +20,17 @@ function makeHub(machines: ProxiedMachine[]) {
   const logs: string[] = [];
   const hub = new ProxyHub({
     list: () => machines,
-    machines: { async t3Upstream() { return { endpoint: { url: t3.url, token: CONNECT_TOKEN }, upstreamToken: UPSTREAM_TOKEN, async refresh() {} }; } },
+    machines: {
+      async t3Upstream() {
+        const upstream: T3Upstream = {
+          endpoint: { url: t3.url, token: CONNECT_TOKEN },
+          upstreamToken: UPSTREAM_TOKEN,
+          refresh: async () => upstream,
+          check: async () => ({ state: "same" }),
+        };
+        return upstream;
+      },
+    },
     tokens,
     log: (line) => logs.push(line),
   });

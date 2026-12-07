@@ -15,7 +15,7 @@ import type {
 import type { Endpoint } from "@t3modal/shared";
 import { readBodyText } from "../api/body.ts";
 import { buildConnectUrl } from "../daemon/index.ts";
-import { MachineAsleepError } from "../machines/index.ts";
+import { MachineAsleepError, MachineStartingError } from "../machines/index.ts";
 import { CorruptEntryError, type ProxyTokens } from "./tokens.ts";
 
 /** Where the proxy reaches a machine's T3 right now. */
@@ -24,13 +24,25 @@ export type T3Upstream = {
   endpoint: Endpoint;
   /** The upstream T3 token from provisioning. */
   upstreamToken: string;
-  /** Asks the controller for a new connect token, after Modal refused this one. */
-  refresh(): Promise<void>;
+  /** Asks the controller for a new connect token, after Modal refused this one, and answers the new upstream. */
+  refresh(): Promise<T3Upstream>;
+  /** Asks the controller for the machine's state, after Modal answered 404 or nothing at this endpoint. */
+  check(): Promise<UpstreamCheck>;
 };
+
+/** What the controller says about a machine whose endpoint Modal answered 404 or nothing for (§9.4). */
+export type UpstreamCheck =
+  /** Running at the URL the proxy already used, so Modal's answer stands. */
+  | { state: "same" }
+  /** Running at new URLs, for example after a wake from elsewhere. */
+  | { state: "moved"; upstream: T3Upstream }
+  | { state: "starting" }
+  /** Stopping or stopped. The runtime has forgotten its URLs. */
+  | { state: "asleep" };
 
 /**
  * The proxy's view of machine state. It throws MachineAsleepError for a machine with no running
- * sandbox. #28 changes this one call to wake the machine instead.
+ * sandbox, and MachineStartingError for one the controller last said is starting. #30 adds waking.
  */
 export type ProxyMachines = {
   t3Upstream(machineId: string): Promise<T3Upstream>;
@@ -42,8 +54,12 @@ export type MachineProxyOptions = {
   tokens: ProxyTokens;
   log?: (line: string) => void;
   clock?: () => number;
-  /** How long to wait before trying an upstream socket that gave no answer once more. Defaults to 2 s (§9.4). */
-  socketRetryMs?: number;
+  /** How long to wait before trying a request or upstream socket that gave no answer once more. Defaults to 2 s (§9.4). */
+  noAnswerRetryMs?: number;
+  /** How long a forwarded request may wait for the answer's headers before it counts as no answer. Defaults to 10 s. */
+  answerTimeoutMs?: number;
+  /** How long the controller check after an upstream socket drops may hold T3 Code's socket open. Defaults to 5 s. */
+  dropCheckTimeoutMs?: number;
   /** How long the upstream ticket request, and then the upstream socket's open, may each take. Defaults to 10 s. */
   socketOpenTimeoutMs?: number;
   /** How many bytes may wait to go out on one socket, either way, before it closes with 1012. Defaults to 8 MiB. */
@@ -125,7 +141,9 @@ const EXCHANGE_FIELDS = {
 export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
   const log = opts.log ?? (() => {});
   const clock = opts.clock ?? (() => Date.now());
-  const socketRetryMs = opts.socketRetryMs ?? 2_000;
+  const noAnswerRetryMs = opts.noAnswerRetryMs ?? 2_000;
+  const answerTimeoutMs = opts.answerTimeoutMs ?? 10_000;
+  const dropCheckTimeoutMs = opts.dropCheckTimeoutMs ?? 5_000;
   const socketOpenTimeoutMs = opts.socketOpenTimeoutMs ?? 10_000;
   const backpressureBytes = opts.backpressureBytes ?? 8 * 1024 * 1024;
   /** T3 Code's open sockets on this proxy. */
@@ -155,13 +173,44 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     return jsonResponse(200, { ticket, expiresAt: new Date(expiresAt).toISOString() });
   };
 
-  /** After Modal refused the connect token, asks for new ones. A failure is logged by its kind only. */
-  const renewConnectToken = async (upstream: T3Upstream, what: string): Promise<void> => {
+  /**
+   * After Modal refused the connect token, asks for new ones. A failure is logged by its kind only,
+   * and answers null. A machine the controller found asleep throws MachineAsleepError.
+   */
+  const renewConnectToken = async (upstream: T3Upstream, what: string): Promise<T3Upstream | null> => {
     log(`Modal refused the connection to ${opts.machine.name} for ${what}`);
     try {
-      await upstream.refresh();
+      return await upstream.refresh();
     } catch (err) {
+      if (err instanceof MachineAsleepError) throw err;
       log(`fetching a new connect token for ${opts.machine.name} failed: ${errorName(err)}`);
+      return null;
+    }
+  };
+
+  /**
+   * Asks the controller about the machine after Modal answered 404 or nothing (§9.4). Answers the
+   * upstream at new URLs, or null when the machine runs at the same ones. Throws MachineStartingError
+   * or MachineAsleepError for a machine that isn't running, which answer 503.
+   */
+  const checkMachine = async (upstream: T3Upstream, what: string): Promise<T3Upstream | null> => {
+    let result: UpstreamCheck;
+    try {
+      result = await upstream.check();
+    } catch (err) {
+      log(`checking on ${opts.machine.name} for ${what} failed: ${errorName(err)}`);
+      throw new CheckFailedError(opts.machine.name);
+    }
+    switch (result.state) {
+      case "same":
+        return null;
+      case "moved":
+        log(`${opts.machine.name} moved to a new sandbox, so ${what} goes there`);
+        return result.upstream;
+      case "starting":
+        throw new MachineStartingError(opts.machine.name);
+      case "asleep":
+        throw new MachineAsleepError(opts.machine.name);
     }
   };
 
@@ -198,48 +247,113 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
 
   /** Sends the request on to the machine's T3 with the upstream token and Modal's connect token. */
   const forward = async (req: Request): Promise<Response> => {
-    const upstream = await opts.machines.t3Upstream(opts.machine.id);
+    let upstream = await opts.machines.t3Upstream(opts.machine.id);
     const url = new URL(req.url);
+    const what = `${req.method} ${url.pathname}`;
     const headers = new Headers();
     for (const [name, value] of req.headers) {
       if (!DROPPED_REQUEST_HEADERS.has(name.toLowerCase())) {
         headers.append(name, value);
       }
     }
-    headers.set("Authorization", `Bearer ${upstream.upstreamToken}`);
-    const init: RequestInit & { duplex?: "half" } = { method: req.method, headers, redirect: "manual" };
-    if (req.body !== null && req.method !== "GET" && req.method !== "HEAD") {
-      // The body streams through, so a large upload never sits whole in the service's memory.
-      init.body = req.body;
-      init.duplex = "half";
-    }
-    let res: Response;
-    try {
-      // The query goes on as T3 Code sent it. A proxy ticket in it is useless to T3, T3 Code never
-      // puts the proxy token in a query, and buildConnectUrl overwrites any _modal_connect_token.
-      res = await fetch(buildConnectUrl(upstream.endpoint, `${url.pathname}${url.search}`), init);
-    } catch {
-      // A fixed message, since the error's text can hold the connect URL and its token.
-      log(`no answer from ${opts.machine.name} for ${req.method} ${url.pathname}`);
-      return jsonResponse(502, {
-        error: "upstream_unreachable",
-        message: `${opts.machine.name} didn't answer. Try again in a moment.`,
-      });
-    }
-    if (res.status === 401) {
-      // T3 answers a bad bearer token with its own JSON error. Any other 401 is Modal refusing the
-      // connect token, which T3 Code can't fix, so the proxy asks for a new one. #28 adds the retry.
-      const text = await res.text();
-      if (isT3AuthError(text)) {
-        return passBack(new Response(text, { status: res.status, headers: res.headers }), new URL(upstream.endpoint.url).origin);
+    const body = req.method === "GET" || req.method === "HEAD" ? null : await retryableBody(req);
+    const replayable = !(body instanceof ReadableStream);
+    /** One try at the machine. null means no answer. */
+    const send = async (to: T3Upstream): Promise<Response | null> => {
+      headers.set("Authorization", `Bearer ${to.upstreamToken}`);
+      const init: RequestInit & { duplex?: "half" } = { method: req.method, headers, redirect: "manual" };
+      if (body instanceof Uint8Array) {
+        init.body = body;
+      } else if (body !== null) {
+        // A large body streams through, so it never sits whole in the service's memory.
+        init.body = body;
+        init.duplex = "half";
       }
-      await renewConnectToken(upstream, `${req.method} ${url.pathname}`);
-      return jsonResponse(502, {
-        error: "upstream_unavailable",
-        message: `Modal refused the connection to ${opts.machine.name}. Try again in a moment.`,
-      });
+      // Headers that don't come in time count as no answer. A body that streams after them has no deadline.
+      // A streamed upload gets no deadline either, since sending it can take longer than 10 s and T3 may take it.
+      const abort = new AbortController();
+      const timer = replayable ? setTimeout(() => abort.abort(), answerTimeoutMs) : undefined;
+      init.signal = abort.signal;
+      try {
+        // The query goes on as T3 Code sent it. A proxy ticket in it is useless to T3, T3 Code never
+        // puts the proxy token in a query, and buildConnectUrl overwrites any _modal_connect_token.
+        return await fetch(buildConnectUrl(to.endpoint, `${url.pathname}${url.search}`), init);
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    let refreshed = false;
+    let retriedNoAnswer = false;
+    let checked = false;
+    for (;;) {
+      const res = await send(upstream);
+      if (res === null && !retriedNoAnswer && SAFE_METHODS.has(req.method)) {
+        // Phase 0 saw a connect URL give no answer once. Only a request that can't have changed anything goes again.
+        retriedNoAnswer = true;
+        await Bun.sleep(noAnswerRetryMs);
+        continue;
+      }
+      if (res === null) {
+        // A fixed message, since the error's text can hold the connect URL and its token.
+        log(`no answer from ${opts.machine.name} for ${what}`);
+        // The sandbox may have ended. Only new URLs make sending again safe, since the old sandbox is gone.
+        const moved = checked ? null : await checkMachine(upstream, what);
+        checked = true;
+        if (moved !== null && replayable) {
+          upstream = moved;
+          continue;
+        }
+        return jsonResponse(502, {
+          error: "upstream_unreachable",
+          message: `${opts.machine.name} didn't answer. Try again in a moment.`,
+        });
+      }
+      if (res.status === 401) {
+        // T3 answers a bad bearer token with its own JSON error. Any other 401 is Modal refusing the
+        // connect token, which T3 Code can't fix, so the proxy asks for a new one and tries once more.
+        const text = await res.text();
+        if (isT3AuthError(text)) {
+          return passBack(new Response(text, { status: res.status, headers: res.headers }), new URL(upstream.endpoint.url).origin);
+        }
+        // A streamed body is spent, so the new token serves only the next request.
+        const renewed = refreshed ? null : await renewConnectToken(upstream, what);
+        if (renewed === null || !replayable) {
+          return jsonResponse(502, {
+            error: "upstream_unavailable",
+            message: `Modal refused the connection to ${opts.machine.name}. Try again in a moment.`,
+          });
+        }
+        refreshed = true;
+        upstream = renewed;
+        continue;
+      }
+      if (res.status === 404) {
+        // T3's own 404s are JSON. Any other is Modal's, which usually means the sandbox has ended.
+        const text = await res.text();
+        const answer = passBack(new Response(text, { status: res.status, headers: res.headers }), new URL(upstream.endpoint.url).origin);
+        // A HEAD answer has no body, so T3's own 404 shows only in its JSON Content-Type.
+        const fromT3 = req.method === "HEAD" ? isJsonType(res.headers.get("content-type")) : isJsonObject(text);
+        if (fromT3 || checked) {
+          return answer;
+        }
+        checked = true;
+        const moved = await checkMachine(upstream, what);
+        if (moved === null) {
+          return answer;
+        }
+        if (!replayable) {
+          return jsonResponse(502, {
+            error: "upstream_unreachable",
+            message: `${opts.machine.name} moved to a new sandbox. Try again in a moment.`,
+          });
+        }
+        upstream = moved;
+        continue;
+      }
+      return passBack(res, new URL(upstream.endpoint.url).origin);
     }
-    return passBack(res, new URL(upstream.endpoint.url).origin);
   };
 
   /** T3 Code shows the descriptor's label as the environment's name, so it becomes the machine's name. */
@@ -265,36 +379,40 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
   /** A ticket for the machine's own T3, through the connect URL. A T3 older than ticket uses gets the bare path. */
   const upstreamTicket = async (upstream: T3Upstream, use: "rpc" | "media"): Promise<string> => {
     // A request past its deadline aborts, and counts as no answer.
-    const ask = (path: string) =>
-      fetch(buildConnectUrl(upstream.endpoint, path), {
+    const ask = async (path: string): Promise<{ res: Response; text: string }> => {
+      const res = await fetch(buildConnectUrl(upstream.endpoint, path), {
         method: "POST",
         headers: { Authorization: `Bearer ${upstream.upstreamToken}` },
         signal: AbortSignal.timeout(socketOpenTimeoutMs),
       });
-    let res: Response;
+      return { res, text: await res.text() };
+    };
+    let answer: { res: Response; text: string };
     try {
-      res = await ask(`/api/auth/websocket-ticket/${use}`);
-      if (res.status === 404) {
-        res = await ask("/api/auth/websocket-ticket");
+      answer = await ask(`/api/auth/websocket-ticket/${use}`);
+      // T3's own JSON 404 means a T3 without ticket uses. Modal's 404 means the sandbox has ended.
+      if (answer.res.status === 404 && isJsonObject(answer.text)) {
+        answer = await ask("/api/auth/websocket-ticket");
       }
     } catch {
       throw new NoAnswerError("no answer to the upstream ticket request");
     }
-    if (res.status === 401 && !isT3AuthError(await res.text())) {
-      // Modal refused the connect token, so the next socket gets a new one. #28 adds the retry.
-      await renewConnectToken(upstream, "a socket ticket");
-      throw new UpstreamSocketError("Modal refused the connect token");
+    const { res, text } = answer;
+    if (res.status === 401 && !isT3AuthError(text)) {
+      throw new ModalRefusedError("Modal refused the connect token");
+    }
+    if (res.status === 404 && !isJsonObject(text)) {
+      throw new ModalGoneError("Modal answered 404 to the ticket request");
     }
     if (!res.ok) {
       throw new UpstreamSocketError(`T3 refused a ticket with ${res.status}`);
     }
-    return ((await res.json()) as { ticket: string }).ticket;
+    return (JSON.parse(text) as { ticket: string }).ticket;
   };
 
   /** Opens the proxy's own socket to the machine's T3 for one socket from T3 Code. */
-  const openUpstream = async (client: ServerWebSocket<ClientSocketData>): Promise<WebSocket> => {
+  const openUpstream = async (client: ServerWebSocket<ClientSocketData>, upstream: T3Upstream): Promise<WebSocket> => {
     const { path, query } = client.data;
-    const upstream = await opts.machines.t3Upstream(opts.machine.id);
     const ticket = await upstreamTicket(upstream, path === RPC_SOCKET_PATH ? "rpc" : "media");
     const params = new URLSearchParams(query);
     for (const name of UPSTREAM_SOCKET_DROPPED_PARAMS) params.delete(name);
@@ -305,6 +423,12 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     const socket = new WebSocket(url.toString());
     socket.binaryType = "arraybuffer";
     await new Promise<void>((resolve, reject) => {
+      /**
+       * The status of a refused upgrade, from Bun's error text. The text also holds the URL, so nothing
+       * else leaves it. Checked against Bun 1.4.5, which writes "Expected 101 status code: <n>". If a
+       * later Bun rewords it, the fake-edge tests of a refused open in modal-answers.test.ts fail.
+       */
+      let refusedWith: number | null = null;
       const timer = setTimeout(() => {
         socket.close();
         reject(new NoAnswerError("the upstream socket didn't open in time"));
@@ -318,10 +442,28 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
         { once: true },
       );
       socket.addEventListener(
+        "error",
+        (event) => {
+          const match = /Expected 101 status code: (\d{3})/.exec((event as ErrorEvent).message ?? "");
+          if (match !== null) refusedWith = Number(match[1]);
+        },
+        { once: true },
+      );
+      socket.addEventListener(
         "close",
         () => {
           clearTimeout(timer);
-          reject(new NoAnswerError("the upstream socket closed before it opened"));
+          // Bun shows no body for a refused upgrade, so a 401 can't be told apart from T3's. T3 just
+          // issued the ticket, so the 401 is taken as Modal's (§10.3).
+          if (refusedWith === 401) {
+            reject(new ModalRefusedError("Modal refused the upstream socket"));
+          } else if (refusedWith === 404) {
+            reject(new ModalGoneError("Modal answered 404 to the upstream socket"));
+          } else if (refusedWith !== null) {
+            reject(new UpstreamSocketError(`the upstream socket was refused with ${refusedWith}`));
+          } else {
+            reject(new NoAnswerError("the upstream socket closed before it opened"));
+          }
         },
         { once: true },
       );
@@ -329,34 +471,68 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     return socket;
   };
 
+  /**
+   * Opens the upstream socket for T3 Code's socket. A refused connect token gets new tokens once, no
+   * answer gets one more try after 2 s, and an ended sandbox or a second no answer asks the controller
+   * once where the machine is (§9.4, §10.3).
+   */
+  const openUpstreamWithRetries = async (
+    client: ServerWebSocket<ClientSocketData>,
+  ): Promise<{ socket: WebSocket; upstream: T3Upstream } | null> => {
+    let upstream = await opts.machines.t3Upstream(opts.machine.id);
+    let refreshed = false;
+    let retriedNoAnswer = false;
+    let checked = false;
+    for (;;) {
+      try {
+        return { socket: await openUpstream(client, upstream), upstream };
+      } catch (err) {
+        if (client.data.closed) {
+          return null;
+        }
+        if (err instanceof ModalRefusedError && !refreshed) {
+          refreshed = true;
+          const renewed = await renewConnectToken(upstream, "a socket");
+          if (renewed === null) throw err;
+          upstream = renewed;
+          continue;
+        }
+        if (err instanceof NoAnswerError && !retriedNoAnswer) {
+          // Phase 0 once saw a connect URL give no answer right after a socket closed, so try once more.
+          retriedNoAnswer = true;
+          await Bun.sleep(noAnswerRetryMs);
+          if (client.data.closed) return null;
+          // A poll meanwhile may have brought new URLs.
+          upstream = await opts.machines.t3Upstream(opts.machine.id);
+          continue;
+        }
+        if ((err instanceof ModalGoneError || err instanceof NoAnswerError) && !checked) {
+          checked = true;
+          const moved = await checkMachine(upstream, "a socket");
+          if (moved === null) throw err;
+          upstream = moved;
+          continue;
+        }
+        throw err;
+      }
+    }
+  };
+
   /** Joins T3 Code's socket to a new upstream socket, or closes it with 1012 so T3 Code reconnects. */
   const connect = async (client: ServerWebSocket<ClientSocketData>): Promise<void> => {
-    let socket: WebSocket;
+    let opened: { socket: WebSocket; upstream: T3Upstream } | null;
     try {
-      try {
-        socket = await openUpstream(client);
-      } catch (err) {
-        // Phase 0 once saw a connect URL give no answer right after a socket closed, so try once more.
-        if (!(err instanceof NoAnswerError) || client.data.closed) {
-          throw err;
-        }
-        await Bun.sleep(socketRetryMs);
-        if (client.data.closed) {
-          return;
-        }
-        socket = await openUpstream(client);
-      }
+      opened = await openUpstreamWithRetries(client);
     } catch (err) {
       log(`couldn't open a socket to ${opts.machine.name}: ${errorName(err)}`);
-      // The ticket route already refuses a sleeping machine, so this one fell asleep in between.
-      // 1012 makes T3 Code back off and try again. #28 wakes the machine instead (§10.3).
-      const reason =
-        err instanceof MachineAsleepError
-          ? `Machine is asleep. Run "t3modal wake ${opts.machine.name}".`
-          : "the machine's T3 isn't reachable";
-      client.close(UPSTREAM_GONE, reason);
+      // 1012 makes T3 Code back off and try again.
+      client.close(UPSTREAM_GONE, closeReason(err));
       return;
     }
+    if (opened === null) {
+      return;
+    }
+    const { socket, upstream } = opened;
     if (client.data.closed) {
       socket.close(1000);
       return;
@@ -370,11 +546,52 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
       }
     });
     socket.addEventListener("close", () => {
-      client.close(UPSTREAM_GONE, "the machine's T3 closed the socket");
+      // When T3 Code closed first, the machine only let go.
+      if (!client.data.closed) {
+        void closeAfterDrop(client, upstream);
+      }
     });
     client.data.upstream = socket;
     for (const frame of client.data.pending.splice(0)) socket.send(frame);
     client.data.pendingBytes = 0;
+  };
+
+  /**
+   * Closes T3 Code's socket with 1012 after its upstream dropped. The controller check runs first, so
+   * T3 Code's reconnect meets the machine's real state. A check that takes too long closes anyway.
+   */
+  const closeAfterDrop = async (client: ServerWebSocket<ClientSocketData>, upstream: T3Upstream): Promise<void> => {
+    let reason = "the machine's T3 closed the socket";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), dropCheckTimeoutMs);
+    });
+    try {
+      const result = await Promise.race([upstream.check(), timedOut]);
+      if (result === "timeout") {
+        log(`checking on ${opts.machine.name} after a socket dropped took too long`);
+      } else if (result.state === "asleep") {
+        reason = closeReason(new MachineAsleepError(opts.machine.name));
+      } else if (result.state === "starting") {
+        reason = closeReason(new MachineStartingError(opts.machine.name));
+      }
+    } catch (err) {
+      log(`checking on ${opts.machine.name} after a socket dropped failed: ${errorName(err)}`);
+    } finally {
+      clearTimeout(timer);
+    }
+    client.close(UPSTREAM_GONE, reason);
+  };
+
+  /** Why T3 Code's socket closed, in words T3 Code may show. No error's own text goes in. */
+  const closeReason = (err: unknown): string => {
+    if (err instanceof MachineAsleepError) {
+      return `Machine is asleep. Run "t3modal wake ${opts.machine.name}".`;
+    }
+    if (err instanceof MachineStartingError) {
+      return err.message;
+    }
+    return "the machine's T3 isn't reachable";
   };
 
   /** Answers one request, checking in order: Origin, Host, a socket's ticket, the open routes, then a proxy token. */
@@ -432,6 +649,12 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
     const name = opts.machine.name;
     if (err instanceof MachineAsleepError) {
       return jsonResponse(503, { error: "machine_asleep", message: err.message });
+    }
+    if (err instanceof MachineStartingError) {
+      return jsonResponse(503, { error: "machine_starting", message: err.message });
+    }
+    if (err instanceof CheckFailedError) {
+      return jsonResponse(502, { error: "upstream_unavailable", message: err.message });
     }
     if (err instanceof CorruptEntryError) {
       log(`the Keychain entry with ${name}'s pairings is corrupt`);
@@ -559,10 +782,82 @@ const REVOKED = 1008;
 const MAX_PENDING_FRAMES = 1_000;
 const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 
+/** Requests that can't change anything on the machine, so the proxy may send them again after no answer. */
+const SAFE_METHODS = new Set(["GET", "HEAD"]);
+
+/** A request body this size or smaller is kept whole, so the proxy can send it again (§9.4). */
+export const RETRY_BODY_LIMIT = 1024 * 1024;
+
+/**
+ * The request's body whole when it is at most RETRY_BODY_LIMIT bytes, so it can be sent again.
+ * A larger body comes back as a stream that holds the bytes read so far and then the rest, and
+ * can be sent once. A request without a body answers null.
+ */
+async function retryableBody(req: Request): Promise<Uint8Array | ReadableStream<Uint8Array> | null> {
+  if (req.body === null) {
+    return null;
+  }
+  // A missing or unreadable length is NaN or 0, and reads on below.
+  if (Number(req.headers.get("content-length")) > RETRY_BODY_LIMIT) {
+    return req.body;
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (size <= RETRY_BODY_LIMIT) {
+    const { done, value } = await reader.read();
+    if (done) {
+      return Buffer.concat(chunks, size);
+    }
+    chunks.push(value);
+    size += value.byteLength;
+  }
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+    },
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) {
+        controller.close();
+      } else {
+        controller.enqueue(value);
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+}
+
+/** The controller couldn't say where the machine is, after Modal answered 404 or nothing. */
+class CheckFailedError extends Error {
+  constructor(machineName: string) {
+    super(`t3modal couldn't check on ${machineName}. Try again in a moment.`);
+    this.name = "CheckFailedError";
+  }
+}
+
 class UpstreamSocketError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "UpstreamSocketError";
+  }
+}
+
+/** Modal refused the connect token with a 401 that isn't T3's. */
+class ModalRefusedError extends UpstreamSocketError {
+  constructor(message: string) {
+    super(message);
+    this.name = "ModalRefusedError";
+  }
+}
+
+/** Modal answered 404 with a body that isn't T3's, which usually means the sandbox has ended. */
+class ModalGoneError extends UpstreamSocketError {
+  constructor(message: string) {
+    super(message);
+    this.name = "ModalGoneError";
   }
 }
 
@@ -635,6 +930,21 @@ function withCors(res: Response, origin: string | null): Response {
   headers.set("Access-Control-Allow-Origin", origin);
   headers.set("Vary", "Origin");
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
+/** Whether an answer's body is a JSON object, as every error T3 itself sends is. */
+function isJsonObject(text: string): boolean {
+  try {
+    const body = JSON.parse(text) as unknown;
+    return typeof body === "object" && body !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a Content-Type names JSON, with or without parameters such as a charset. */
+function isJsonType(type: string | null): boolean {
+  return type?.split(";")[0]?.trim().toLowerCase() === "application/json";
 }
 
 /** Whether a 401's body is T3's own auth error, as opposed to Modal's refusal. */

@@ -305,7 +305,7 @@ The behaviour is a per-machine setting, on by default. `t3modal settings <name> 
 
 ## 5. Architecture
 
-The proxy's wakes, its capture and `~/.t3modal/venv` aren't built yet (#25, #28 to #30). The README lists what works today.
+The proxy's wakes, its capture and `~/.t3modal/venv` aren't built yet (#25, #29, #30). The README lists what works today.
 
 ```
                   User's Mac                                        User's Modal workspace
@@ -668,7 +668,7 @@ Provisioning installs only the daemon that `/opt/t3modal` holds. A machine that 
 ### 8.1 Parts
 
 One Bun process, started at login by a launchd agent, `~/Library/LaunchAgents/dev.t3modal.service.plist`. It holds:
-- The **proxy**, with one localhost port per machine (§10). T3 Code pairs with it and chats through it while the machine is awake. Waking a machine and answering from the capture come in #28 to #30.
+- The **proxy**, with one localhost port per machine (§10). T3 Code pairs with it and chats through it while the machine is awake. It tells Modal's answers apart from T3's (§9.4). Saving the capture, answering from it and waking a machine come in #29 and #30.
 - The **machine runtime**: power states, wake, sleep, resize, polling (§9).
 - The **local API** on `127.0.0.1`, used by the CLI and the MCP server, and later by the tray.
 - The **MCP server**.
@@ -868,13 +868,23 @@ Rules carried over from t3boat:
 
 ### 9.4 Detecting a sleeping machine in the proxy
 
-Modal's edge can answer a request to a connect URL in three ways. The proxy tells them apart from T3's own answers, whose bodies are T3's JSON (ADR 0003):
+Modal's edge can answer a request to a connect URL in three ways. The proxy tells them apart from T3's own answers, whose bodies are T3's JSON (ADR 0003). The proxy never wakes a machine. #30 adds waking, from the one place the controller check below answers `asleep`.
 
 | Answer | Meaning | What the proxy does |
 |---|---|---|
-| 404 "Sandbox not found" | The sandbox has ended. Phase 0 saw this within 2 s of the end | Asks the controller for the machine's state and current URLs, and wakes the machine only if it isn't running |
-| 401 | The connect token is missing or no longer valid | Gets fresh tokens from `POST /machines/{id}/endpoints` and retries once |
-| No answer | A network error | Retries once after 2 s, then acts as for a 404 |
+| 401 whose body isn't T3's `EnvironmentAuthInvalidError` | The connect token is missing or no longer valid | Gets fresh tokens from `POST /machines/{id}/endpoints` and sends the request once more. A second 401 answers 502 `upstream_unavailable` |
+| 404 whose body isn't T3's JSON | The sandbox has ended. Phase 0 saw this within 2 s of the end | Runs the controller check below. The proxy doesn't match the text "Sandbox not found" |
+| No answer | A network error, or no headers within 10 s for a request whose body is 1 MiB or less | GET, HEAD and the proxy's own upstream ticket requests try once more after 2 s. Then the proxy runs the controller check |
+
+**Fresh tokens.** 401s that arrive together share one refresh. The first starts it, the rest wait for it, then each retries once. A refresh for a token the runtime already replaced makes no call. A request body of 1 MiB or less is kept, so it can be sent again. A larger body streams, gets no retry and answers 502 after a 401. A refresh the controller answers 409 `not_running` forgets the machine's URLs and answers 503 `machine_asleep`.
+
+**The controller check.** `T3Upstream.check()` calls `GET /machines/{id}`, the runtime takes in what it answers, and the proxy gets one of four results. Checks that arrive together share one call. A request runs at most one check.
+- **Same URLs.** The machine runs where the proxy already sent the request. A 404 passes back unchanged. After no answer, the proxy answers 502 `upstream_unreachable`.
+- **New URLs**, for example after a wake from another laptop or the timer. The proxy takes them and sends the request again. A request that skipped the no-answer retry is sent again only here, because the old sandbox has ended. A streamed body can't be sent again, so it answers 502 `upstream_unreachable`.
+- **Starting.** 503 `machine_starting`, "<name> is waking. Try again in a moment." Later calls answer the same from memory until a check or poll changes the state.
+- **Stopping or stopped.** 503 `machine_asleep`, naming `t3modal wake <name>`. The runtime forgets its connect URLs at once, so later calls answer from memory without touching Modal or the controller.
+
+A check that fails answers 502 `upstream_unavailable` and logs only the error's name. T3 Code treats 502 and 503 as temporary and tries again, backing off from 250 ms to 5 minutes.
 
 URLs change at every wake, including a memory restore.
 
@@ -940,7 +950,7 @@ If an agent is working, `t3modal delete` refuses unless given `--anyway`. Then i
 
 ## 10. Proxy, pairing and capture
 
-#27 built pairing and forwarding while a machine is awake. #28 adds Modal's answers and wakes, #29 the capture refresh, and #30 answering from the capture. The code is in `apps/service/src/proxy`:
+#27 built pairing and forwarding while a machine is awake. #28 added Modal's answers (§9.4). #29 adds the capture refresh, and #30 answering from the capture and waking a machine from T3 Code. The code is in `apps/service/src/proxy`:
 - `index.ts` is one machine's proxy, for HTTP and WebSockets.
 - `tokens.ts` holds pairing codes and proxy tokens.
 - `hub.ts` runs one proxy per machine. The service starts it at startup and stops it at shutdown.
@@ -973,15 +983,15 @@ t3boat's `docs/t3-protocol.md` describes how T3 Code talks to a T3 server. We us
 - The descriptor, `GET /.well-known/t3/environment`, and `POST /oauth/token` need no token. The descriptor's `label` becomes the machine's name, which T3 Code shows.
 - Every other route needs a valid proxy token as `Bearer`, in any case. Without one, T3's own 401 answers and nothing reaches the machine.
 - `POST /api/auth/websocket-ticket/rpc`, `/media` and the bare path answer the proxy's own ticket, which lasts 60 s and opens one socket. An `rpc` ticket opens only `/ws`, a `media` ticket only other paths, and a bare-path ticket either.
-- A sleeping machine gets 503 `machine_asleep`, whose message says to run `t3modal wake <name>`. Nothing wakes it. #28 changes the one call, `MachineRuntime.t3Upstream`, to wake it instead.
+- A sleeping machine gets 503 `machine_asleep`, whose message says to run `t3modal wake <name>`. A starting one gets 503 `machine_starting`. Nothing wakes it. #30 adds waking.
 
 **Forwarding**
 - The proxy talks to the machine with the upstream token from provisioning, through the machine's connect URL. T3 Code's `Authorization`, `Cookie`, `Origin`, `Host` and hop-by-hop headers stay at the proxy.
 - The proxy adds Modal's connect token to every upstream request as the `_modal_connect_token` query parameter. It can't use the `Authorization` header, because T3 uses that header for its own bearer token, and Phase 0 showed T3 then sees no session.
 - Modal answers a request that has the token in its query with a `_modal_connect_token` Set-Cookie. #27's real-Modal test saw it on direct calls. The proxy removes it, so T3 Code never holds Modal's token. T3's own cookies pass. It also removes the token from any `Location` or `Content-Location` header. A URL on the machine's own host there becomes relative, so T3 Code follows it to the proxy.
-- The proxy passes T3 Code's own query parameters through unchanged. T3's `/ws` answers 426 without `orchestrationProtocol=2`. Request bodies stream through, so they never sit whole in the service's memory.
-- A 401 from the connect URL whose body isn't T3's `EnvironmentAuthInvalidError` is Modal refusing its token. The proxy then fetches new connect tokens from the controller and answers 502 `upstream_unavailable`. T3's own 401 reaches T3 Code unchanged. #28 adds the retry.
-- A machine that gives no answer gets 502 `upstream_unreachable`. No answer or log line holds a URL, a token, a ticket or a code.
+- The proxy passes T3 Code's own query parameters through unchanged. T3's `/ws` answers 426 without `orchestrationProtocol=2`. A request body of 1 MiB or less is kept whole so it can be sent again (§9.4). A larger one streams through, so it never sits whole in the service's memory.
+- A 401 from the connect URL whose body isn't T3's `EnvironmentAuthInvalidError` is Modal refusing its token. The proxy then fetches new connect tokens from the controller and sends the request once more (§9.4). T3's own 401 reaches T3 Code unchanged.
+- A machine that gives no answer, after the retry and the controller check of §9.4, gets 502 `upstream_unreachable`. Headers that don't come within 10 s count as no answer. A body that streams after them has no deadline. A request whose body is over 1 MiB has no deadline either, because sending it can take longer than 10 s and T3 may take it. Only a refused or dropped connection counts as no answer for it. No answer or log line holds a URL, a token, a ticket or a code.
 
 ### 10.3 While the machine is awake
 
@@ -989,10 +999,12 @@ t3boat's `docs/t3-protocol.md` describes how T3 Code talks to a T3 server. We us
 - For each socket from T3 Code, the proxy asks T3 for its own ticket of the same use, through the connect URL. A T3 without ticket uses gets asked at the bare path after a 404. Then the proxy opens its own socket to the same path, with T3 Code's other parameters, the connect token and no `frameParts`. T3 then sends each frame whole.
 - Frames from T3 Code go to T3 unchanged and in order. Frames that arrive before the upstream socket opens wait for it, up to 1,000 frames or 8 MiB. One more closes T3 Code's socket with 1012.
 - Frames from T3 go to T3 Code whole. T3 0.1.10 sends `directEndpoints` in its config, which #27's real-Modal test saw through a connect URL. The proxy removes it at any depth, so T3 Code never bypasses the proxy for an address that changes at every wake. Other frames pass byte for byte.
-- When the upstream socket drops, the proxy closes T3 Code's socket with 1012, and T3 Code reconnects and subscribes again. When T3 Code closes its socket, the proxy closes the upstream one with 1000, whatever code T3 Code used.
+- When the upstream socket drops, the proxy runs the controller check of §9.4, then closes T3 Code's socket with 1012. T3 Code reconnects about 250 ms later and subscribes again, so the check first lets that reconnect meet the right state. The check gets 5 s, and a check that runs out closes the socket anyway. When T3 Code closes its socket, the proxy closes the upstream one with 1000, whatever code T3 Code used, and runs no check.
 - No frame is dropped silently. Each side may hold 8 MiB that hasn't gone out. Past that, toward T3 Code or toward T3, the proxy closes T3 Code's socket with 1012. A frame from T3 Code while the upstream socket is closing is dropped, and that close then closes T3 Code's socket with 1012.
-- In Phase 0, a connect URL once gave no answer right after a socket closed. So an upstream open that gets no answer is tried once more after 2 s, unless T3 Code closed meanwhile. The upstream ticket request and the socket's open each have 10 s, and running out counts as no answer. A refusal isn't tried again. A ticket request that Modal refuses with 401 fetches new connect tokens first, then closes T3 Code's socket with 1012.
-- A machine that falls asleep between T3 Code's ticket and its socket closes the socket with 1012 and the reason `Machine is asleep. Run "t3modal wake <name>".` T3 Code backs off and tries again. #28 wakes the machine instead.
+- In Phase 0, a connect URL once gave no answer right after a socket closed. So an upstream open that gets no answer is tried once more after 2 s, unless T3 Code closed meanwhile. The upstream ticket request and the socket's open each have 10 s, and running out counts as no answer. A second no answer runs the controller check of §9.4.
+- A Modal 401 to the ticket request or the socket's open fetches new connect tokens and tries once more with a new ticket. Bun's WebSocket client shows only the status of a refused upgrade, never its body. So a 401 on the socket's open counts as Modal's. T3 issued the ticket moments before, so T3 refusing it is close to impossible.
+- A Modal 404 to the ticket request or the socket's open runs the controller check. New URLs open the socket there. A T3 without ticket uses answers its own JSON 404, which still means the bare path. Any other refusal isn't tried again.
+- A machine that falls asleep between T3 Code's ticket and its socket closes the socket with 1012 and the reason `Machine is asleep. Run "t3modal wake <name>".` A starting machine closes it with `<name> is waking. Try again in a moment.` T3 Code backs off and tries again. #30 wakes the machine instead.
 - In Phase 0, an idle WebSocket through a connect URL stayed open for 30 minutes and then answered a ping, so the proxy sends no protocol pings either way. T3 Code sends an RPC ping every 5 s, which flows through. A client that sends nothing for 120 s is dropped.
 - #29 and #30 change what happens when the upstream drops at a sleep or rollover. The proxy then keeps T3 Code's socket open and answers from the capture.
 

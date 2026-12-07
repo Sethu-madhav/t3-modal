@@ -4,7 +4,7 @@
 
 Cloud machines for [T3 Code](https://t3.codes) running on [Modal](https://modal.com) Sandboxes.
 
-A machine sleeps when no one uses it, so it costs money only while it works. Until the proxy wakes machines for T3 Code in [#28](https://github.com/Sethu-madhav/t3-modal/issues/28), a machine wakes on `t3modal wake` or when its scheduled work is due. Everything runs in your own Modal workspace under your own Modal login. There is no hosted service in between.
+A machine sleeps when no one uses it, so it costs money only while it works. Until the proxy wakes machines for T3 Code in [#30](https://github.com/Sethu-madhav/t3-modal/issues/30), a machine wakes on `t3modal wake` or when its scheduled work is due. Everything runs in your own Modal workspace under your own Modal login. There is no hosted service in between.
 
 ## Status
 
@@ -26,9 +26,8 @@ What isn't built yet:
 | Missing | Issue |
 |---|---|
 | `t3modal setup` is not built. It will install everything on a clean Mac | [#25](https://github.com/Sethu-madhav/t3-modal/issues/25) |
-| Waking a sleeping machine when T3 Code sends it a message | [#28](https://github.com/Sethu-madhav/t3-modal/issues/28) |
 | Saving the capture while a machine drains | [#29](https://github.com/Sethu-madhav/t3-modal/issues/29) |
-| Answering T3 Code from the capture while a machine sleeps | [#30](https://github.com/Sethu-madhav/t3-modal/issues/30) |
+| Answering T3 Code from the capture while a machine sleeps, and waking it when T3 Code sends it a message | [#30](https://github.com/Sethu-madhav/t3-modal/issues/30) |
 | Signing in one machine with its own Claude Code or GitHub login | [#32](https://github.com/Sethu-madhav/t3-modal/issues/32) |
 | Getting a new daemon onto machines that already exist | [#59](https://github.com/Sethu-madhav/t3-modal/issues/59) |
 

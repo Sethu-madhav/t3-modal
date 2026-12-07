@@ -22,7 +22,11 @@ export function withSentence(message: string, sentence: string): string {
   return `${message}${message.endsWith(".") ? "" : "."} ${sentence}`;
 }
 
-/** What the proxy tells T3 Code about a sleeping machine. The proxy wakes nothing (#28 adds waking). */
+/** What the proxy tells T3 Code about a sleeping machine. The proxy wakes nothing (#30 adds waking). */
 export function machineAsleepMessage(name: string): string {
   return `${name} is asleep. Run "t3modal wake ${name}", then try again.`;
+}
+
+export function machineStartingMessage(name: string): string {
+  return `${name} is waking. Try again in a moment.`;
 }
