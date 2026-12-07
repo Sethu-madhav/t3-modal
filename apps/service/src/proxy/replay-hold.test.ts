@@ -399,15 +399,25 @@ describe("a wake that fails", () => {
     expect(h.switched()).toBe(1);
   });
 
-  test("an upstream socket that drops before an Exit answers the unanswered calls wake_failed and switches", async () => {
+  test("an upstream socket that drops answers the calls still held wake_failed and switches", async () => {
     const h = setup();
-    const first = h.request("projects.mutate");
+    h.request("projects.mutate");
     const second = h.request("server.updateSettings");
     await h.woke(ok);
     h.link.drop();
 
-    expect(h.exitOf(first)?.exit?._tag).toBe("Failure");
     expect(h.exitOf(second)?.exit?._tag).toBe("Failure");
+    expect(h.switched()).toBe(1);
+  });
+
+  test("an upstream socket that drops after a send went leaves the send unanswered, so T3 Code resends it with the same commandId", async () => {
+    const h = setup();
+    const send = h.send("hello");
+    await h.woke(ok);
+    expect(h.link.sent.map((f) => f.id)).toEqual([send]);
+    h.link.drop();
+
+    expect(h.exitOf(send)).toBeUndefined();
     expect(h.switched()).toBe(1);
   });
 });

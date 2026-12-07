@@ -165,11 +165,16 @@ export function startReplaySocket(opts: ReplaySocketOptions): ReplaySocket {
     pump();
   };
 
-  /** T3's socket dropped. Every call without an answer fails, and T3 Code reconnects to the live machine. */
+  /**
+   * T3's socket dropped. The calls still held fail. A forwarded call T3 may have taken gets no answer,
+   * so T3 Code counts the 1012 close as a lost socket and resends it with the same `commandId`, which
+   * T3 answers from its receipt. A failure would make T3 Code put the draft back, and a resend from
+   * the person would send the message twice.
+   */
   const onUpstreamClose = (): void => {
     if (closed || link === null) return;
     const message = wakeFailedMessage(opts.machineName);
-    for (const call of [...forwarded.values(), ...held.splice(0)]) failCall(call, "WakeFailedError", message);
+    for (const call of held.splice(0)) failCall(call, "WakeFailedError", message);
     forwarded.clear();
     inFlight = null;
     finish();
