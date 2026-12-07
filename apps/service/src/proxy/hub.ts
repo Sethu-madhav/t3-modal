@@ -2,7 +2,7 @@
  * Runs one proxy per machine, each on the machine's own localhost port (implementation.md §10.2),
  * and hands out pairing links for them.
  */
-import { startMachineProxy, type MachineProxy, type ProxyMachines } from "./index.ts";
+import { startMachineProxy, type MachineProxy, type ProxyCaptures, type ProxyMachines } from "./index.ts";
 import type { ProxyTokens, RevokeResult } from "./tokens.ts";
 
 export type ProxiedMachine = { id: string; name: string; port: number };
@@ -14,6 +14,8 @@ export type ProxyHubOptions = {
   list: () => ProxiedMachine[];
   machines: ProxyMachines;
   tokens: ProxyTokens;
+  /** Where each proxy reads its machine's capture, to answer T3 Code while the machine sleeps (§10.4). */
+  captures?: ProxyCaptures;
   log?: (line: string) => void;
 };
 
@@ -58,7 +60,13 @@ export class ProxyHub {
       try {
         this.proxies.set(
           machine.id,
-          startMachineProxy({ machine, machines: this.opts.machines, tokens: this.opts.tokens, log: this.log }),
+          startMachineProxy({
+            machine,
+            machines: this.opts.machines,
+            tokens: this.opts.tokens,
+            ...(this.opts.captures === undefined ? {} : { captures: this.opts.captures }),
+            log: this.log,
+          }),
         );
         this.blocked.delete(machine.id);
       } catch {

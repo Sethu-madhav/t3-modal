@@ -20,6 +20,19 @@ import type { ControllerMachine } from "@t3modal/shared";
 const CAPTURE_VERSION = 1;
 const MACHINE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
+/**
+ * The flags T3 Code v0.1.10 sends on a cold, socket-only thread open, when the server pages
+ * snapshots as v0.1.10 does (`packages/client-runtime/src/state/threads.ts`).
+ */
+export const THREAD_FLAGS = {
+  requestCompletionMarker: true,
+  acceptBoundedSnapshot: true,
+  acceptDeferredWork: true,
+  acceptCompactTurnItems: true,
+  acceptCompactIds: true,
+  acceptDedupedBodies: true,
+} as const;
+
 /** T3's answers to the 6 connect calls a capture holds besides its threads, as T3 sent them. */
 export type CaptureParts = {
   /** `GET /.well-known/t3/environment`, with T3's own label. */

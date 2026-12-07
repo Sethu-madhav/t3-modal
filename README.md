@@ -18,7 +18,7 @@ What works today:
 - The laptop service and the `t3modal` CLI, with a launchd agent, the Keychain and macOS notifications.
 - The MCP server, for coding agents on your laptop.
 - A localhost proxy for each machine, which T3 Code pairs with through `t3modal pair`.
-- A capture of each machine's T3 state at every sleep, which `t3modal status` shows as fresh, stale or none.
+- A capture of each machine's T3 state at every sleep, which `t3modal status` shows as fresh, stale or none. While a machine sleeps with a fresh capture, its proxy answers T3 Code from it, so T3 Code shows the machine's projects and threads.
 - Shared Claude Code and GitHub credentials for every machine, and projects with their `.env` files.
 - Costs per machine and a monthly budget.
 
@@ -27,7 +27,7 @@ What isn't built yet:
 | Missing | Issue |
 |---|---|
 | `t3modal setup` is not built. It will install everything on a clean Mac | [#25](https://github.com/Sethu-madhav/t3-modal/issues/25) |
-| Answering T3 Code from the capture while a machine sleeps, and waking it when T3 Code sends it a message | [#30](https://github.com/Sethu-madhav/t3-modal/issues/30) |
+| Waking a sleeping machine when T3 Code sends it a message, and refreshing a stale capture | [#30](https://github.com/Sethu-madhav/t3-modal/issues/30) |
 | Signing in one machine with its own Claude Code or GitHub login | [#32](https://github.com/Sethu-madhav/t3-modal/issues/32) |
 | Getting a new daemon onto machines that already exist | [#59](https://github.com/Sethu-madhav/t3-modal/issues/59) |
 

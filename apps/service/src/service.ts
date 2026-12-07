@@ -15,7 +15,7 @@ import { BunKeychain, DEFAULT_KEYCHAIN_SERVICE, secretKeys, type SecretStore } f
 import { MachineRuntime } from "./machines/index.ts";
 import { Notices, serviceNotifier, type Notifier } from "./notices/index.ts";
 import { captureMachine } from "./proxy/capture.ts";
-import { readCaptureSequence, removeCapture } from "./proxy/capture-store.ts";
+import { readCapture, readCaptureSequence, removeCapture } from "./proxy/capture-store.ts";
 import { ProxyHub } from "./proxy/hub.ts";
 import { ProxyTokens } from "./proxy/tokens.ts";
 import {
@@ -138,6 +138,8 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
     list: () => stateStore.load().machines.map(({ id, name, port }) => ({ id, name, port })),
     machines: runtime,
     tokens: new ProxyTokens({ secrets, log }),
+    // A sleeping machine's proxy answers T3 Code from its capture (§10.4).
+    captures: { read: (machineId) => readCapture(stateDir, machineId) },
     log,
   });
   proxies.sync();

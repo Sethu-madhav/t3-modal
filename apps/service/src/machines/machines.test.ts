@@ -2647,6 +2647,62 @@ describe("MachineRuntime", () => {
       expect(runtime.get("dev").capture).toBe(expected);
     });
 
+    test("captureState gives the proxy the capture's freshness and sequence", async () => {
+      const created = await runningMachine(makeRuntime({ captures }));
+      captures.committed.set(created.id, 5);
+      cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, power: "stopped", sandboxId: null, endpoints: null, lastSleep: { sequence: 5, acked: true }, lastSleepOpId: "op_1" });
+      const runtime = makeRuntime({ captures });
+      await runtime.pollControllerOnce();
+      expect(runtime.captureState(created.id)).toEqual({ freshness: "fresh", sequence: 5 });
+    });
+
+    test("captureState says none for a machine without a capture", async () => {
+      const runtime = makeRuntime({ captures });
+      const created = await runningMachine(runtime);
+      expect(runtime.captureState(created.id)).toEqual({ freshness: "none", sequence: null });
+    });
+
+    test("onAwakeChange calls back when a machine's connect URLs go at a sleep and come back at a wake, once each", async () => {
+      const runtime = makeRuntime({ captures });
+      const created = await runningMachine(runtime);
+      const seen: Array<[string, boolean]> = [];
+      const stop = runtime.onAwakeChange((id, awake) => seen.push([id, awake]));
+      cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, power: "stopped", sandboxId: null, endpoints: null });
+      await runtime.pollControllerOnce();
+      await runtime.pollControllerOnce();
+      expect(seen).toEqual([[created.id, false]]);
+      await runtime.wake("dev");
+      await runtime.pollControllerOnce();
+      expect(seen).toEqual([[created.id, false], [created.id, true]]);
+      stop();
+      cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, power: "stopped", sandboxId: null, endpoints: null });
+      await runtime.pollControllerOnce();
+      expect(seen).toHaveLength(2);
+    });
+
+    test("a listener that throws skips neither the other listeners nor the runtime's own update, and logs one line naming the machine", async () => {
+      const logs: string[] = [];
+      const runtime = makeRuntime({ captures, log: (line) => logs.push(line) });
+      const created = await runningMachine(runtime);
+      cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, power: "stopped", sandboxId: null, endpoints: null });
+      await runtime.pollControllerOnce();
+      const seen: boolean[] = [];
+      runtime.onAwakeChange(() => {
+        throw new Error("a listener's own failure with https://secret.example/?token=abc");
+      });
+      runtime.onAwakeChange((_id, awake) => seen.push(awake));
+      const before = logs.length;
+      // The controller renamed the machine meanwhile, which the update after the listeners writes to state.json.
+      cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, name: "dev2" });
+      const woke = await runtime.wake("dev");
+
+      expect(woke.power).toBe("running");
+      expect(seen).toEqual([true]);
+      expect(runtime.get("dev2").id).toBe(created.id);
+      const failures = logs.slice(before).filter((line) => line.includes("listener"));
+      expect(failures).toEqual(["a listener for dev's wake or sleep failed with Error"]);
+    });
+
     test("a runtime without captures shows none", async () => {
       const runtime = makeRuntime();
       await runningMachine(runtime);
