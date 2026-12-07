@@ -305,7 +305,7 @@ The behaviour is a per-machine setting, on by default. `t3modal settings <name> 
 
 ## 5. Architecture
 
-The proxy's wakes and `~/.t3modal/venv` aren't built yet (#25, #30). The README lists what works today.
+`~/.t3modal/venv` isn't built yet (#25). The README lists what works today.
 
 ```
                   User's Mac                                        User's Modal workspace
@@ -668,7 +668,7 @@ Provisioning installs only the daemon that `/opt/t3modal` holds. A machine that 
 ### 8.1 Parts
 
 One Bun process, started at login by a launchd agent, `~/Library/LaunchAgents/dev.t3modal.service.plist`. It holds:
-- The **proxy**, with one localhost port per machine (§10). T3 Code pairs with it and chats through it while the machine is awake. It tells Modal's answers apart from T3's (§9.4). It saves a capture at every drain, and answers T3 Code from a fresh capture while the machine sleeps (§10.4). Waking a machine from T3 Code comes later in #30.
+- The **proxy**, with one localhost port per machine (§10). T3 Code pairs with it and chats through it while the machine is awake. It tells Modal's answers apart from T3's (§9.4). It saves a capture at every drain, answers T3 Code from the capture while the machine sleeps, and wakes the machine for a call that needs it (§10.4).
 - The **machine runtime**: power states, wake, sleep, resize, polling (§9).
 - The **local API** on `127.0.0.1`, used by the CLI and the MCP server, and later by the tray.
 - The **MCP server**.
@@ -841,7 +841,7 @@ Power states: `unknown`, `starting`, `running`, `standby`, `stopping`, `stopped`
 2. Keep the new connect URLs and tokens in memory. They never go to the state file or the Keychain (§8.5).
 3. Poll `GET {t3Url}/.well-known/t3/environment` until the environment id matches.
 4. If the daemon's `provisioned` in `GET /status` names another T3 version or revision, call `/provision`. A run that upgrades the daemon records nothing, so the laptop calls `/provision` again once the new daemon answers (§7.4).
-5. Tell the daemon about the activity that caused the wake, then send any messages the proxy held (§10.4).
+5. Tell the daemon about the activity that caused the wake with `POST /activity`, then send any messages the proxy held (§10.4). The proxy's wake passes `activity: false` and calls `POST /activity` itself, once, only for a call. So a refresh wake doesn't count as use.
 
 In Phase 0, T3 answered 0.9 to 1.7 s after a memory restore. A fresh boot on the VM runtime took 4.2 to 11.0 s, 5.1 s typical. The controller's cold start, usually 3 to 7 s, and the provisioning check come on top. The proxy holds T3 Code's message meanwhile, so the user doesn't resend it.
 
@@ -868,7 +868,7 @@ Rules carried over from t3boat:
 
 ### 9.4 Detecting a sleeping machine in the proxy
 
-Modal's edge can answer a request to a connect URL in three ways. The proxy tells them apart from T3's own answers, whose bodies are T3's JSON (ADR 0003). The proxy never wakes a machine. #30 adds waking, from the one place the controller check below answers `asleep`.
+Modal's edge can answer a request to a connect URL in three ways. The proxy tells them apart from T3's own answers, whose bodies are T3's JSON (ADR 0003). The checks below never wake a machine. A machine they find asleep or starting answers from the capture, and a call that needs the machine wakes it (§10.4).
 
 | Answer | Meaning | What the proxy does |
 |---|---|---|
@@ -986,7 +986,7 @@ t3boat's `docs/t3-protocol.md` describes how T3 Code talks to a T3 server. We us
 - The descriptor, `GET /.well-known/t3/environment`, and `POST /oauth/token` need no token. The descriptor's `label` becomes the machine's name, which T3 Code shows.
 - Every other route needs a valid proxy token as `Bearer`, in any case. Without one, T3's own 401 answers and nothing reaches the machine.
 - `POST /api/auth/websocket-ticket/rpc`, `/media` and the bare path answer the proxy's own ticket, which lasts 60 s and opens one socket. An `rpc` ticket opens only `/ws`, a `media` ticket only other paths, and a bare-path ticket either.
-- A sleeping machine with a fresh capture gets the capture's answers (§10.4). Without one, it gets 503 `machine_asleep`, whose message says to run `t3modal wake <name>`. A starting one gets 503 `machine_starting`. Nothing wakes it. Part B of #30 adds waking.
+- A sleeping or starting machine with a capture gets the capture's answers (§10.4). Without one, it gets 503 `machine_asleep`, whose message says to run `t3modal wake <name>`, or 503 `machine_starting` while a wake runs. A write and the first connect can wake it (§10.4).
 
 **Forwarding**
 - The proxy talks to the machine with the upstream token from provisioning, through the machine's connect URL. T3 Code's `Authorization`, `Cookie`, `Origin`, `Host` and hop-by-hop headers stay at the proxy.
@@ -1007,12 +1007,12 @@ t3boat's `docs/t3-protocol.md` describes how T3 Code talks to a T3 server. We us
 - In Phase 0, a connect URL once gave no answer right after a socket closed. So an upstream open that gets no answer is tried once more after 2 s, unless T3 Code closed meanwhile. The upstream ticket request and the socket's open each have 10 s, and running out counts as no answer. A second no answer runs the controller check of §9.4.
 - A Modal 401 to the ticket request or the socket's open fetches new connect tokens and tries once more with a new ticket. Bun's WebSocket client shows only the status of a refused upgrade, never its body. So a 401 on the socket's open counts as Modal's. T3 issued the ticket moments before, so T3 refusing it is close to impossible.
 - A Modal 404 to the ticket request or the socket's open runs the controller check. New URLs open the socket there. A T3 without ticket uses answers its own JSON 404, which still means the bare path. Any other refusal isn't tried again.
-- A machine that falls asleep between T3 Code's ticket and its socket closes the socket with 1012 and the reason `Machine is asleep. Run "t3modal wake <name>".` A starting machine closes it with `<name> is waking. Try again in a moment.` T3 Code backs off and tries again. A fresh capture answers the socket instead (§10.4). Part B of #30 wakes the machine.
+- A machine that falls asleep between T3 Code's ticket and its socket closes the socket with 1012 and the reason `Machine is asleep. Run "t3modal wake <name>".` A starting machine closes it with `<name> is waking. Try again in a moment.` T3 Code backs off and tries again. A capture answers the socket instead (§10.4).
 - The proxy logs what T3 Code calls, to answer open question 15 (§18). Each request logs one line with its method and its path, such as `GET /api/orchestration/threads/:id/bounded`. Each socket logs one line when it closes, listing the RPC methods T3 Code called on it once each, in first-seen order. Pings and acks aren't methods, so T3 Code's ping every 5 s adds nothing. A path keeps only the words of T3's routes and shows every other segment as `:id`. No line holds a query, a payload, a token or an id.
 - In Phase 0, an idle WebSocket through a connect URL stayed open for 30 minutes and then answered a ping, so the proxy sends no protocol pings either way. T3 Code sends an RPC ping every 5 s, which flows through. A client that sends nothing for 120 s is dropped.
 - The proxy switches T3 Code between the capture and the live machine by closing its socket with 1012 (decision 12 on #30). T3 Code reconnects about 250 ms later and subscribes again with the sequences it holds.
   - A sleep or rollover under a live socket drops the upstream, which closes T3 Code's socket as above. Its reconnect meets the capture once the controller reports `stopped` with a fresh capture.
-  - A wake closes every socket the capture answers, once the woken T3 listens. The runtime's `onAwakeChange` tells the proxy when it holds the machine's connect URLs, which the controller reports before T3 may listen. So the capture keeps answering, and the proxy asks for the descriptor through the new URL every 1 s. It closes the capture's sockets once the descriptor names the capture's environment id, or after 60 s. Another wake during the wait starts it again, and a sleep cancels it. That covers `t3modal wake`, a due wake, a wake from another laptop and part B's wakes.
+  - A wake closes every socket the capture answers, once the woken T3 listens. A socket with held calls is skipped, and closes itself once T3 answered them (§10.4). The runtime's `onAwakeChange` tells the proxy when it holds the machine's connect URLs, which the controller reports before T3 may listen. So the capture keeps answering, and the proxy asks for the descriptor through the new URL every 1 s. It closes the capture's sockets once the descriptor names the capture's environment id, or after 60 s. Another wake during the wait starts it again, and a sleep cancels it. That covers `t3modal wake`, a due wake, a wake from another laptop and part B's wakes.
   - The runtime calls each listener in a try/catch, so a listener that throws skips neither the others nor its own update of `state.json`. It logs 1 line naming the machine.
 
 ### 10.4 While the machine sleeps
@@ -1077,7 +1077,7 @@ That 409 means a person's use cancelled the drain, so the new capture is discard
 **Status.** Freshness is computed for each view from the controller's last answer and the capture's sequence. The runtime reads each machine's sequence once, from `capture.json` alone, and then keeps it from its own commits and deletes. So a view never parses a capture's threads. `t3modal status` shows freshness (§8.2).
 
 **Answering from the capture.** #30's part A answers T3 Code for a machine that sleeps with a fresh capture (decisions 1 to 5 on #30). The rules follow T3 v0.1.10's own resume rules in `apps/server/src/ws.ts`, so T3 Code can't tell the capture from a machine with nothing new.
-- **Which capture.** The proxy asks the runtime's `captureState` on each call. It gives the freshness and sequence from memory, so no call reads a file. The proxy reads the capture with `readCapture` once per sequence. It lets the capture go when it stops being fresh and when the last socket it answers closes. So a connect after a sleep parses up to about 10 MiB once, synchronously. A stale or missing capture answers as before: 503 `machine_asleep`, or 1012 with the asleep reason. Part B adds the refresh wake and serves a stale capture outside it.
+- **Which capture.** The proxy asks the runtime's `captureState` on each call. It gives the freshness and sequence from memory, so no call reads a file. The proxy reads the capture with `readCapture` once per sequence. It lets the capture go when the runtime no longer knows one and when the last socket it answers closes. So a connect after a sleep parses up to about 10 MiB once, synchronously. A fresh capture and a stale one both answer, while the machine sleeps and while it wakes. A stale one also starts a refresh wake, below. With no capture, the machine answers 503 `machine_asleep`, or 1012 with the asleep reason.
 - **HTTP.** The descriptor answers with the machine's name as its label and no asleep marker. Tickets are issued. `GET /api/orchestration/shell` answers the captured shell, or `{resumable: true}` when `resumeFrom` equals its `snapshotSequence`, whatever omit flags T3 Code sends. Every other request answers 503 `machine_asleep`, including the bounded thread snapshot. T3 Code then counts the thread as unavailable over HTTP and subscribes on the socket, which the capture answers.
 - **The socket.** It speaks Effect RPC as T3 does. A stream sends one item per chunk, and the next waits for T3 Code's ack. An interrupt ends a stream. A ping gets a pong, since T3 Code drops a socket that sends nothing for 15 s.
   - `subscribeServerConfig`, `subscribeServerLifecycle`, `subscribeAuthAccess` and `subscribeTerminalMetadata` send their captured items and stay open with nothing more.
@@ -1088,12 +1088,28 @@ That 409 means a person's use cancelled the drain, so the new capture is discard
   - Every other stream, such as `subscribeVcsStatus`, stays open with no items.
   - A call that needs the machine is one part B wakes it for. These are every `orchestration.dispatchCommand` but `thread.visit`, `orchestration.subscribeThread` for a thread the capture can't serve, and these methods from T3 v0.1.10's `rpc.ts`: `orchestration.launchThread`, `projects.mutate`, `server.updateSettings`, `assets.persistChatAttachments`, `terminal.open`, `terminal.write`, `terminal.resize`, `terminal.clear` and `terminal.close`.
   - Every other call is refused and never wakes the machine, such as `orchestration.getTurnItem`, the `pullRequests` reads and `orchestration.searchThreadStream`. A method that is new in a later T3 is refused too, so it can't wake a machine.
-  - Part A answers both alike, in the request's own exit, and keeps the socket up. A command fails with T3's `OrchestrationV2DispatchCommandError`, and any other call with a defect of `{name, message}`. T3 Code shows the message of either in the thread. The message is the 503's, naming `t3modal wake <name>`.
+  - A refusal answers in the request's own exit and keeps the socket up. A command fails with T3's `OrchestrationV2DispatchCommandError`, and any other call with a defect of `{name, message}`. T3 Code shows the message of either in the thread. The message is the 503's, naming `t3modal wake <name>`.
+  - `terminal.attach` and `terminal.observe` stay refused. T3 Code v0.1.10 keeps each thread's terminal drawer open or shut in `localStorage`. A thread whose drawer was open mounts its terminal when it opens, which subscribes to `attach` with no click. So waking for it would wake the machine on a read. `terminal.open` comes only from a person's action, so it wakes.
 - **Logs.** A refusal writes no log line, so a thread subscribe T3 Code retries every 250 ms adds none. The call log still writes 1 line per socket (§10.3). No line holds the capture's text.
 
-**Calls that wake the machine.** Part B of #30 holds a send for up to 50 s and every other write for up to 90 s while it wakes the machine. It then forwards the held calls and closes T3 Code's socket with 1012 (decisions 6 to 8 on #30). A stale or missing capture gets a refresh wake at most once per 30 minutes (decisions 9 to 11).
+**Calls that wake the machine.** #30's part B holds a call that needs the machine while it wakes the machine, then sends it on (decisions 1 to 8 on #30). The code is in `proxy/wake.ts` and `proxy/replay-socket.ts`.
+- **One wake.** Each machine's proxy runs 1 wake at a time, and every held call joins it. It calls the runtime's `wake` without force, so wakes that race with the CLI, the timer or another laptop merge in `MachineRuntime.wake`. A machine in `stopping` waits for `stopped`, then wakes.
+- **Deadlines.** A send, `message.dispatch`, may wait 50 s, under T3 Code's 60 s. Every other call may wait 90 s. The time runs from the call's arrival until its frame goes on the upstream socket, so the upstream ticket and the socket's open count too. A call still waiting at its deadline answers `wake_failed` and is never sent, since T3 Code has given up on it and a later resend would make a duplicate. The wake runs on, and the later held calls still go. Once a call went upstream, T3's answer passes back whenever it comes. T3 answers a send at once, since it queues the command.
+- **Answers.** A wake the budget refuses answers `budget_exceeded`: `<name> didn't wake.`, the budget sentence, then `Run "t3modal wake <name> --force" to override.` The proxy never forces a wake. A wake that fails answers `wake_failed`: `<name> failed to wake. Run "t3modal status <name>" to see why.` A call past its deadline answers `wake_failed`: `<name> didn't wake within 50 s.` or `90 s`, and the same sentence. Over RPC these go in the call's exit as above, with the defect named `BudgetExceededError` or `WakeFailedError`. Over HTTP, `budget_exceeded` answers 402 and `wake_failed` 503.
+- **After the wake.** The proxy calls the daemon's `POST /activity` once. Then the socket opens 1 upstream socket and sends the held calls in order, each after the previous one's exit, with T3 Code's own request ids. The upstream socket serves only this client, so the ids can't clash. T3's chunks and exits for those ids pass back, and T3 Code's acks and interrupts for them go upstream. A call that needs the machine and arrives meanwhile joins the end of the queue. The capture keeps answering reads until the last exit is back. Then the socket closes with 1012, and T3 Code reconnects to the live machine.
+- **Held streams.** A held stream, such as `subscribeThread` for a thread the capture lacks, isn't sent on. The 1012 close answers it, since T3 Code subscribes again after it reconnects.
+- **Failures.** An interrupt of a held call answers `Interrupt` and sends nothing. An upstream socket that fails to open, or drops before an exit, answers each unanswered call `wake_failed` and closes with 1012. T3 Code then resends a send with the same `commandId`, and T3 replays its receipt. T3 Code closing its socket drops its held calls, and the wake runs on.
+- **HTTP.** POST, PUT and DELETE outside `/api/auth/` hold for 90 s, then go through the normal forwarding. A body of 1 MiB or less is kept for the wait. A larger one answers 503 `machine_asleep` and wakes nothing. Reads stay 503, and auth writes never wake.
+- **Logs.** A wake writes 1 line naming the machine and the first call, such as `waking box for orchestration.dispatchCommand message.dispatch` or `waking box for POST /api/projects/:id/mutate`. A call that joins a refresh wake writes `<call> joined box's refresh wake`. A failure logs only the error's name. There is no notification.
 
-Opening T3 Code therefore doesn't wake machines, and sending a message does. The early wake is for later.
+**The refresh wake.** A stale or missing capture refreshes itself (decisions 9 to 11 on #30).
+- The first descriptor request or RPC socket to a sleeping machine whose capture isn't fresh starts a refresh wake. With a stale capture, T3 Code gets the capture meanwhile. With none, every call answers 503 `machine_starting` until the machine is up.
+- A refresh wake doesn't call `POST /activity`. A call that joins it makes it a call wake, which does, and has no refresh sleep.
+- 30 s after the refresh wake ends, the proxy calls the runtime's `refreshSleep`. It reads the daemon's status and sleeps the machine in the default mode only if `busy`, `agentsUnknown`, `workingThreads` and `workingSubagents` show no work, and `idleSecs` covers the whole time since the wake ended. The sleep's drain leaves a fresh capture. It is tried once. A refused or failed one leaves the machine to the daemon's own idle rule.
+- A machine gets at most 1 refresh wake per 30 minutes, and a refresh wake is never forced. Inside that window, a stale capture answers as it is, and no capture answers 503 `machine_asleep`. After a refresh wake the budget refused, no capture answers 402 `budget_exceeded` for the rest of the window.
+- The refresh state lives in the proxy's memory only. A restart allows 1 more refresh wake, and loses a pending refresh sleep. The daemon's idle rule then sleeps the machine, after about 5 idle minutes and up to 1 hour of standby.
+
+Opening T3 Code therefore doesn't wake a machine whose capture is fresh, and sending a message does. A stale or missing capture costs at most 1 short wake per 30 minutes.
 
 ---
 
