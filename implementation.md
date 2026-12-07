@@ -954,6 +954,8 @@ If an agent is working, `t3modal delete` refuses unless given `--anyway`. Then i
 - `index.ts` is one machine's proxy, for HTTP and WebSockets.
 - `tokens.ts` holds pairing codes and proxy tokens.
 - `hub.ts` runs one proxy per machine. The service starts it at startup and stops it at shutdown.
+- `capture.ts` makes the capture's calls, and `capture-store.ts` keeps captures on disk and decides freshness (§10.4).
+- `rpc-client.ts` is a small client for T3's RPC socket, enough to read the first items of a stream.
 
 ### 10.1 T3's protocol
 
@@ -1005,18 +1007,57 @@ t3boat's `docs/t3-protocol.md` describes how T3 Code talks to a T3 server. We us
 - A Modal 401 to the ticket request or the socket's open fetches new connect tokens and tries once more with a new ticket. Bun's WebSocket client shows only the status of a refused upgrade, never its body. So a 401 on the socket's open counts as Modal's. T3 issued the ticket moments before, so T3 refusing it is close to impossible.
 - A Modal 404 to the ticket request or the socket's open runs the controller check. New URLs open the socket there. A T3 without ticket uses answers its own JSON 404, which still means the bare path. Any other refusal isn't tried again.
 - A machine that falls asleep between T3 Code's ticket and its socket closes the socket with 1012 and the reason `Machine is asleep. Run "t3modal wake <name>".` A starting machine closes it with `<name> is waking. Try again in a moment.` T3 Code backs off and tries again. #30 wakes the machine instead.
+- The proxy logs what T3 Code calls, to answer open question 15 (§18). Each request logs one line with its method and its path, such as `GET /api/orchestration/threads/:id/bounded`. Each socket logs one line when it closes, listing the RPC methods T3 Code called on it once each, in first-seen order. Pings and acks aren't methods, so T3 Code's ping every 5 s adds nothing. A path keeps only the words of T3's routes and shows every other segment as `:id`. No line holds a query, a payload, a token or an id.
 - In Phase 0, an idle WebSocket through a connect URL stayed open for 30 minutes and then answered a ping, so the proxy sends no protocol pings either way. T3 Code sends an RPC ping every 5 s, which flows through. A client that sends nothing for 120 s is dropped.
 - #29 and #30 change what happens when the upstream drops at a sleep or rollover. The proxy then keeps T3 Code's socket open and answers from the capture.
 
 ### 10.4 While the machine sleeps
 
-The capture holds the answers to the read calls T3 Code makes when it connects. T3 Code's source shows `GET /api/auth/session`, a WebSocket ticket, then `subscribeServerConfig`, `server.probe` and `orchestration.subscribeShell`, which loads the projects and thread list. Subscriptions send their current state first, so the capture replays that and keeps the stream open. The config must keep the machine's environment id. Phase 4 records a full connect to list every call.
+The capture holds the answers to the read calls T3 Code makes when it connects. The decisions on #29 set what it holds and when it counts as fresh. #29 builds the capture, and #30 answers from it.
 
-- **Capture refresh.** During `draining`, the proxy makes those calls itself on the upstream connection, stores the answers in `~/.t3modal/captures/<machineId>/`, and acknowledges to the daemon with the sleep's sequence number.
-- **Fresh capture.** A capture is fresh only if its sequence matches the controller's `lastSleep.sequence` and the controller's `stoppedAt` came after it. This is t3boat's rule.
+**What T3 Code calls.** T3 Code v0.1.10's source makes these calls on connect, in order:
+1. the descriptor
+2. a ticket
+3. `subscribeServerConfig`
+4. HTTP `GET /api/orchestration/shell`
+5. `orchestration.subscribeShell`, `subscribeServerLifecycle`, `subscribeAuthAccess` and `subscribeTerminalMetadata`
+6. per thread on view, `orchestration.subscribeThread` and `subscribeVcsStatus`
+7. `server.probe` on foreground and network changes
+
+It doesn't call `GET /api/auth/session` for a remote environment. The proxy's call log (§10.3) records a real connect to check this list.
+
+**What the capture holds.** The proxy makes every call itself and doesn't record T3 Code's traffic. It uses HTTP for the descriptor and the shell. For the streams it asks T3 for an `rpc` ticket and opens its own socket. It sends Effect RPC requests, acks each chunk so T3 sends the next, and interrupts each stream once it has what it needs. Then it closes the socket. A capture holds 7 parts:
+1. the descriptor, with T3's own label
+2. the first `subscribeServerConfig` item, subscribed with T3 Code's flags `environmentThemes`, `usageLimitSources` and `usageLimitsCommand`, with `directEndpoints` removed at any depth
+3. the HTTP shell snapshot, with its `snapshotSequence`
+4. the `subscribeServerLifecycle` events up to and including `ready`
+5. the first `subscribeAuthAccess` item
+6. the first `subscribeTerminalMetadata` item
+7. the threads
+
+The first items of the config, auth access and terminal metadata streams must be snapshots, or the capture fails. `server.probe` and `subscribeVcsStatus` aren't captured. #30 decides what they get.
+
+**Threads.** The capture takes the 10 most recently updated threads that aren't archived, by the shell's `updatedAt`. It fetches them 4 at a time with `orchestration.subscribeThread` and the flags T3 Code v0.1.10 sends on a cold open: `requestCompletionMarker`, `acceptBoundedSnapshot`, `acceptDeferredWork`, `acceptCompactTurnItems`, `acceptCompactIds` and `acceptDedupedBodies`. It keeps each thread's items up to and including `synchronized`, so #30 can replay them as T3 sent them. That is at most about 10 MiB per machine. A thread T3 can't load is left out.
+
+**Time.** The capture gets 20 s from the moment the laptop sees `draining`. The other 6 parts must arrive within it, or the capture fails and saves nothing. Threads still loading at the end are left out, and the capture is saved with the rest. A Modal 401 gets new connect tokens once per capture. Any other failure fails the capture, because 20 s leaves no room for the proxy's 2 s retry and controller check. A capture never counts as a person's use. Reading the shell or subscribing to a thread adds no `thread.visited` event, which only T3 Code's explicit `thread.visit` command makes, so it can't cancel the drain.
+
+**Storage.** A capture is written to `~/.t3modal/captures/<machineId>.tmp/`, holding `capture.json` and `threads/<threadId>.json`, with each file fsynced. Thread ids are escaped as file names, so none leaves the folder. A commit then moves the old `captures/<machineId>/` aside to `.old`, renames `.tmp` into its place and deletes `.old`, in one synchronous step that no other read in the service sees halfway. Folders are 0700 and files 0600, with no encryption. Only the newest capture is kept. A leftover `.tmp` or `.old` folder is deleted at the next capture. `readCapture(stateDir, machineId)` gives #30 the parts, the threads and the sequence, or null when there is no capture or it can't be read whole.
+
+**Privacy.** The capture holds the user's project and thread text. Its log lines name only the machine, the sleep's sequence, the thread count and the bytes. Its errors hold no payload, id, URL or token.
+
+**Fresh capture.** A capture is fresh only when all of these hold:
+- the controller reports the machine `stopped`
+- `lastSleep.sequence` equals the capture's sequence
+- `lastSleep.acked` is true
+- `lastSleepOpId` is set
+
+No clocks are compared. t3boat compared the controller's `stoppedAt` with the capture's time, which clock skew can break. Its rule also counted a capture as fresh after a wake, a run and a crash, because Cleanup keeps `lastSleep`. A crash or a takeover ends the sandbox without a sleep and clears `lastSleepOpId`, so the capture goes stale. Freshness is computed when needed and never stored.
+
+The drain hook, the ack and `t3modal status`'s capture line come in #29's second PR.
+
 - **Answering from the capture.** When T3 Code connects to a sleeping machine with a fresh capture, the proxy answers those reads from it. Subscriptions get the captured state and no updates.
 - **Calls that wake the machine.** Any other call holds its messages for up to 90 seconds. Those include sending a message, opening a terminal and opening a thread the capture doesn't include. During the hold, the proxy wakes the machine and then forwards them in order. If the wake fails or takes too long, the proxy returns an error that T3 Code shows.
-- **Stale or missing capture.** Any call wakes the machine.
+- **Stale or missing capture.** #30 decides what a stale capture does. A missing capture wakes the machine on any call.
 
 Opening T3 Code therefore doesn't wake machines, and sending a message does. The early wake is for later.
 
@@ -1349,7 +1390,7 @@ t3-modal/
 ├─ apps/
 │  ├─ service/                  # laptop service and CLI, compiled to the t3modal binary
 │  │  └─ src/                   # accounts/, api/, cli/, cloud/, daemon/, github/, keychain/, launchd/, machines/, mcp/, notices/, projects/, state/
-│  │                             # proxy/ holds the proxies, their token store and their hub. Planned: capture/ (#29, #30), setup/ (#25)
+│  │                             # proxy/ holds the proxies, their token store, their hub and the capture (#29). Planned: setup/ (#25)
 │  └─ daemon/                   # runs on each machine; bundled to daemon.mjs for Node 22
 ├─ packages/
 │  ├─ shared/                   # controller and daemon API types, shared by service and daemon
