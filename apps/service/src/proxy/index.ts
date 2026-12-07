@@ -42,7 +42,7 @@ export type UpstreamCheck =
 
 /**
  * The proxy's view of machine state. It throws MachineAsleepError for a machine with no running
- * sandbox. #28 changes this one call to wake the machine instead.
+ * sandbox, and MachineStartingError for one the controller last said is starting. #30 adds waking.
  */
 export type ProxyMachines = {
   t3Upstream(machineId: string): Promise<T3Upstream>;

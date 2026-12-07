@@ -463,7 +463,8 @@ export class MachineRuntime {
 
   /**
    * Where the proxy reaches the machine's T3 now: its connect endpoint and upstream token. A machine
-   * this runtime hasn't seen running throws MachineAsleepError. #28 makes this wake it instead.
+   * this runtime holds no URLs for throws MachineStartingError when the controller last said starting,
+   * and MachineAsleepError otherwise. #30 adds waking.
    */
   async t3Upstream(machineId: string): Promise<T3Upstream> {
     const record = this.resolveRecord(machineId);
