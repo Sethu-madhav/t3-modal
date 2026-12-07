@@ -187,6 +187,11 @@ export type CreateOptions = {
 
 export type WakeOptions = {
   force?: boolean;
+  /**
+   * false skips the daemon's `POST /activity` at the end of the wake. The proxy's wake passes it and
+   * calls `activity` itself only for a call, so a refresh wake doesn't count as use (#30).
+   */
+  activity?: boolean;
 };
 
 export type DeleteOptions = {
@@ -520,7 +525,7 @@ export class MachineRuntime {
       }
     }
 
-    const promise = this.runWake(record, force).finally(() => {
+    const promise = this.runWake(record, force, opts.activity ?? true).finally(() => {
       if (this.inflightWakes.get(record.id)?.promise === promise) {
         this.inflightWakes.delete(record.id);
       }
@@ -701,6 +706,25 @@ export class MachineRuntime {
   onAwakeChange(listener: (machineId: string, awake: boolean) => void): () => void {
     this.awakeListeners.add(listener);
     return () => this.awakeListeners.delete(listener);
+  }
+
+  /** Tells the machine's daemon about a call, as the end of a wake does, so the call counts as use (§9.2). */
+  async activity(machineId: string): Promise<void> {
+    const target = await this.daemonTarget(machineId);
+    this.daemonStatuses.set(machineId, await this.daemon.activity(target));
+  }
+
+  /**
+   * The refresh sleep (decision 10 on #30). Sleeps the machine only when no agent runs and the daemon
+   * has been idle since `wokeAt`, the clock's time when the refresh wake ended. Answers whether it slept.
+   * The sleep's drain refreshes the capture.
+   */
+  async refreshSleep(machineId: string, wokeAt: number): Promise<boolean> {
+    const st = await this.daemon.status(await this.daemonTarget(machineId));
+    const working = st.busy || st.agentsUnknown || st.workingThreads > 0 || st.workingSubagents > 0;
+    if (working || st.idleSecs * 1000 < this.clock() - wokeAt) return false;
+    await this.sleep(machineId);
+    return true;
   }
 
   /** Asks the daemon to drain now and waits until the controller reports stopped (§9.3). */
@@ -1257,7 +1281,7 @@ export class MachineRuntime {
     }
   }
 
-  private async runWake(record: LocalMachineRecord, force: boolean): Promise<MachineView> {
+  private async runWake(record: LocalMachineRecord, force: boolean, activity: boolean): Promise<MachineView> {
     const machineSecret = await this.secrets.get(secretKeys.machineSecret(record.id));
     if (machineSecret === null) {
       throw new Error(`machine secret for ${record.id} is missing from Keychain`);
@@ -1299,7 +1323,7 @@ export class MachineRuntime {
           throw new MachineNotFoundError(record.id);
         }
 
-        const activeStatus = await this.daemon.activity(this.makeDaemonTarget(record.id, machineSecret));
+        const activeStatus = activity ? await this.daemon.activity(this.makeDaemonTarget(record.id, machineSecret)) : initialStatus;
         if (this.isDeleted(record.id)) {
           throw new MachineNotFoundError(record.id);
         }
