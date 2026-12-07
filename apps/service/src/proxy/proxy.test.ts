@@ -332,9 +332,11 @@ describe("machine proxy over HTTP", () => {
 
     await exchange(h, exchangeForm(code));
 
-    expect(h.logs).toHaveLength(1);
-    expect(h.logs[0]).toContain("box");
-    expect(h.logs[0]).not.toContain(code);
+    // Besides the call log's line for the request.
+    const lines = h.logs.filter((line) => !line.startsWith("T3 Code called "));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("box");
+    for (const line of h.logs) expect(line).not.toContain(code);
   });
 
   test("a token exchange with a body over 64 KiB answers 400", async () => {
@@ -1236,3 +1238,81 @@ function openPausedClient(h: Harness, pathAndQuery: string): Promise<Socket> {
     running.push(() => socket.destroy());
   });
 }
+
+describe("the proxy's call log", () => {
+  test("each socket logs its RPC methods once, in first-seen order, when it closes, without pings, payloads or ids", async () => {
+    const h = setup();
+    const ticket = await proxyTicket(h, await h.pair());
+    const upstream = h.t3.nextSocket();
+    const client = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: ticket });
+    await client.opened;
+    const frames = [
+      '{"_tag":"Request","id":"1","tag":"subscribeServerConfig","payload":{"secret":"payload-text-123"},"headers":[]}',
+      '{"_tag":"Ping"}',
+      // A batch of messages in one frame, as Effect RPC may send.
+      '[{"_tag":"Request","id":"2","tag":"orchestration.subscribeThread","payload":{"threadId":"thread-xyz-789"},"headers":[]},{"_tag":"Ack","requestId":"1"}]',
+      '{"_tag":"Request","id":"3","tag":"subscribeServerConfig","payload":{},"headers":[]}',
+      '{"_tag":"Ping"}',
+      "not json {",
+      '{"_tag":"Request","id":"4","tag":"server.probe","payload":{},"headers":[]}',
+      // Neither names a method: a request without a tag, and an ack that carries one.
+      '{"_tag":"Request","id":"5","payload":{}}',
+      '[{"_tag":"Ack","requestId":"1","tag":"not-a-method"},{"_tag":"Request","id":"6","tag":"server.probe","payload":{}}]',
+    ];
+    for (const frame of frames) client.ws.send(frame);
+    const socket = await upstream;
+    await eventually(() => expect(socket.received).toHaveLength(frames.length));
+    expect(h.logs.filter((line) => line.includes("subscribeServerConfig"))).toEqual([]);
+    client.ws.close();
+    await eventually(() => expect(h.logs.some((line) => line.includes("methods"))).toBe(true));
+    const lines = h.logs.filter((line) => line.includes("methods"));
+    expect(lines).toEqual(["T3 Code's socket /ws on box closed after the methods subscribeServerConfig, orchestration.subscribeThread, server.probe"]);
+    for (const line of h.logs) {
+      expect(line).not.toContain("payload-text-123");
+      expect(line).not.toContain("thread-xyz-789");
+      expect(line).not.toContain(ticket);
+    }
+  });
+
+  test("a socket that sent no request logs that it called no methods", async () => {
+    const h = setup();
+    const ticket = await proxyTicket(h, await h.pair());
+    const upstream = h.t3.nextSocket();
+    const client = openClient(h, "/ws", { ...T3_SOCKET_PARAMS, wsTicket: ticket });
+    await client.opened;
+    await upstream;
+    client.ws.close();
+    await eventually(() => expect(h.logs).toContain("T3 Code's socket /ws on box closed after no methods"));
+  });
+
+  test.each([
+    ["GET", "/api/orchestration/threads/3f2a9c1e-0b7d-4c55-9d1e-2a7b6c4d8e90/bounded?limit=5", "GET /api/orchestration/threads/:id/bounded"],
+    ["GET", "/api/orchestration/shell", "GET /api/orchestration/shell"],
+    ["POST", "/api/auth/websocket-ticket/rpc", "POST /api/auth/websocket-ticket/rpc"],
+    ["GET", "/.well-known/t3/environment", "GET /.well-known/t3/environment"],
+    ["GET", "/api/hooks/hook-abc/token-secret-xyz", "GET /api/hooks/:id/:id"],
+    ["GET", "/attachments/thread-xyz/image.png", "GET /attachments/:id/:id"],
+  ])("a %s to %s logs %s, with ids and the query left out", async (method, path, expected) => {
+    const h = setup();
+    const token = await h.pair();
+    await fetch(`${h.base}${path}`, { method, headers: { Authorization: `Bearer ${token}`, Origin: "t3code://app" } });
+    expect(h.logs).toContain(`T3 Code called ${expected} on box`);
+    for (const line of h.logs) {
+      expect(line).not.toContain("3f2a9c1e");
+      expect(line).not.toContain("secret");
+      expect(line).not.toContain("thread-xyz");
+      expect(line).not.toContain("limit=");
+    }
+  });
+
+  test("a socket's own path is logged with ids left out", async () => {
+    const h = setup();
+    const ticket = await proxyTicket(h, await h.pair(), "/api/auth/websocket-ticket/media");
+    const upstream = h.t3.nextSocket();
+    const client = openClient(h, "/voice/session-abc-123", { wsTicket: ticket });
+    await client.opened;
+    await upstream;
+    client.ws.close();
+    await eventually(() => expect(h.logs).toContain("T3 Code's socket /voice/:id on box closed after no methods"));
+  });
+});
