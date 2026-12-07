@@ -305,7 +305,7 @@ The behaviour is a per-machine setting, on by default. `t3modal settings <name> 
 
 ## 5. Architecture
 
-The proxy's wakes, its capture and `~/.t3modal/venv` aren't built yet (#25, #29, #30). The README lists what works today.
+The proxy's wakes, its answers from the capture and `~/.t3modal/venv` aren't built yet (#25, #30). The README lists what works today.
 
 ```
                   User's Mac                                        User's Modal workspace
@@ -668,7 +668,7 @@ Provisioning installs only the daemon that `/opt/t3modal` holds. A machine that 
 ### 8.1 Parts
 
 One Bun process, started at login by a launchd agent, `~/Library/LaunchAgents/dev.t3modal.service.plist`. It holds:
-- The **proxy**, with one localhost port per machine (§10). T3 Code pairs with it and chats through it while the machine is awake. It tells Modal's answers apart from T3's (§9.4). Saving the capture, answering from it and waking a machine come in #29 and #30.
+- The **proxy**, with one localhost port per machine (§10). T3 Code pairs with it and chats through it while the machine is awake. It tells Modal's answers apart from T3's (§9.4). It saves a capture at every drain (§10.4). Answering from the capture and waking a machine come in #30.
 - The **machine runtime**: power states, wake, sleep, resize, polling (§9).
 - The **local API** on `127.0.0.1`, used by the CLI and the MCP server, and later by the tray.
 - The **MCP server**.
@@ -688,7 +688,7 @@ The `t3modal` binary is both the service and the CLI. `t3modal --help` lists the
 | `t3modal setup` | Setup and upgrades (§14). Not built yet, #25 |
 | `t3modal create <name> [--size small\|default\|large] [--t3-version <ver>] [--force]` | Creates a machine. `--t3-version` overrides the T3 version from `state.json`, 0.1.10 by default. `--force` overrides the budget block. It prints the new machine's pairing link and copies it, as `pair` does. A failed pairing never fails the create, and the CLI then says to run `t3modal pair <name>` |
 | `t3modal list` | Power state, size, URLs, "restarts in X h" |
-| `t3modal status [name]` | What `list` shows, plus each machine's cost this month from `GET /usage`. That cost is the reported stats plus the estimate. Without a name, it ends with the controller's total for the month. That total counts deleted machines, and `status` names their share and the share of machines this laptop doesn't list. A last line gives the controller's own cost as an estimate outside the budget, or says it is unavailable. If the controller can't report usage, it still shows the machines and says the cost is unavailable |
+| `t3modal status [name]` | What `list` shows, plus each machine's cost this month from `GET /usage`. That cost is the reported stats plus the estimate. Without a name, it ends with the controller's total for the month. That total counts deleted machines, and `status` names their share and the share of machines this laptop doesn't list. A last line gives the controller's own cost as an estimate outside the budget, or says it is unavailable. If the controller can't report usage, it still shows the machines and says the cost is unavailable. Each machine's row adds `capture fresh`, `capture stale` or `capture none`. With a name, `status` adds a line `Capture: fresh`, `Capture: stale` or `Capture: none`, as `wake` and `sleep` do (§10.4) |
 | `t3modal wake <name> [--force]` | Wakes a machine. `--force` overrides the budget block. A refused wake names the budget, the spend this month and the `--force` command. A refused create does the same |
 | `t3modal sleep <name>` | Asks the daemon to drain now |
 | `t3modal resize <name> <size>` | §9.5 |
@@ -1055,7 +1055,18 @@ Writing a capture first deletes the machine's `.tmp` folders of every sequence, 
 
 No clocks are compared. t3boat compared the controller's `stoppedAt` with the capture's time, which clock skew can break. Its rule also counted a capture as fresh after a wake, a run and a crash, because Cleanup keeps `lastSleep`. A crash or a takeover ends the sandbox without a sleep and clears `lastSleepOpId`, so the capture goes stale. Freshness is computed when needed and never stored.
 
-The drain hook, the ack and `t3modal status`'s capture line come in #29's second PR.
+**When it runs.** Every drain gets a capture and an ack, in memory, disk and rollover sleeps alike. The runtime starts it the first time it sees the daemon in `draining` with a drain sequence. That is usually the 5 s daemon poll. For `t3modal sleep` and a resize, it is the answer to `POST /drain`. Each sequence gets 1 capture. A daemon seen only in `quiescing` or later gets none, because it no longer waits. The controller's takeover has no drain, so it leaves the capture stale.
+
+**The ack.** The order is:
+1. The capture is written to `.tmp` in full and fsynced.
+2. The laptop sends `POST /sleep-ack {sequence}`.
+3. The `.tmp` folder replaces the capture, unless the daemon answered 409 `stale_sequence`.
+
+That 409 means a person's use cancelled the drain, so the new capture is discarded and the old one stays. An ack with no answer still commits, because the controller's `lastSleep.acked` decides freshness. A capture that fails or runs out of time sends no ack. The daemon then sleeps after its 30 s wait with `acked: false`, and the capture is stale. An ack ends the daemon's wait at once, so a sleep can be up to 30 s faster.
+
+**Abandoning a capture.** A daemon status with no drain, or with another sequence, aborts the running capture. So do deleting the machine and stopping the service. An aborted capture sends no ack and leaves nothing on disk. `t3modal delete` removes the machine's capture folder.
+
+**Status.** Freshness is computed for each view from the controller's last answer. `t3modal status` shows it (§8.2).
 
 - **Answering from the capture.** When T3 Code connects to a sleeping machine with a fresh capture, the proxy answers those reads from it. Subscriptions get the captured state and no updates.
 - **Calls that wake the machine.** Any other call holds its messages for up to 90 seconds. Those include sending a message, opening a terminal and opening a thread the capture doesn't include. During the hold, the proxy wakes the machine and then forwards them in order. If the wake fails or takes too long, the proxy returns an error that T3 Code shows.
