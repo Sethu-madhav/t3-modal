@@ -1,8 +1,10 @@
 /**
  * The capture on disk, and whether it is fresh (implementation.md §10.4). A capture lives in
- * `<stateDir>/captures/<machineId>/`, holding `capture.json` and `threads/<threadId>.json`.
+ * `<stateDir>/captures/<machineId>/`, holding `capture.json` and `threads/<threadId>.json`. A
+ * capture being written lives in `<machineId>.<sequence>.tmp/`, and a commit moves the old one to
+ * `<machineId>.old/` for a moment.
  */
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import type {
   AuthAccessStreamSnapshotEvent,
@@ -52,13 +54,16 @@ export type Capture = {
   threads: CapturedThread[];
 };
 
-/** A capture written in full to `<machineId>.tmp/`, waiting for the daemon's answer to the ack. */
+/** A capture written in full to `<machineId>.<sequence>.tmp/`, waiting for the daemon's answer to the ack. */
 export type PendingCapture = {
   /** The bytes written, for the log. */
   readonly bytes: number;
-  /** Replaces the machine's capture with this one. */
+  /**
+   * Replaces the machine's capture with this one. Throws, and changes nothing, when a newer
+   * capture's write has deleted this one's folder.
+   */
   commit(): void;
-  /** Deletes this capture and keeps the old one. */
+  /** Deletes this capture's folder and keeps the machine's capture. Nothing else is touched. */
   discard(): void;
 };
 
@@ -82,6 +87,20 @@ function captureDir(stateDir: string, machineId: string, suffix = ""): string {
     throw new Error(`machine id ${JSON.stringify(machineId)} can't name a capture folder`);
   }
   return join(capturesDir(stateDir), machineId + suffix);
+}
+
+/**
+ * The machine's pending capture folders of every sequence. A machine id holds no ".", so the
+ * prefix names this machine's folders only. Callers check the id with `captureDir` first.
+ */
+function pendingDirs(stateDir: string, machineId: string): string[] {
+  let names: string[];
+  try {
+    names = readdirSync(capturesDir(stateDir));
+  } catch {
+    return [];
+  }
+  return names.filter((name) => name.startsWith(`${machineId}.`) && name.endsWith(".tmp")).map((name) => join(capturesDir(stateDir), name));
 }
 
 /** A thread id as a file name. Escaping `/` keeps every file inside the threads folder. */
@@ -113,13 +132,18 @@ function fsyncDir(path: string): void {
 }
 
 /**
- * Writes the capture to `captures/<machineId>.tmp/` and fsyncs every file, after deleting any
- * leftover `.tmp` folder. Nothing reads it until `commit()`.
+ * Writes the capture to `captures/<machineId>.<sequence>.tmp/` and fsyncs every file. It first
+ * deletes the machine's leftover `.tmp` folders of every sequence, and a leftover `.old` folder
+ * when the capture folder exists. An `.old` folder alone is the capture after a crash, so it stays.
+ * Nothing reads the new folder until `commit()`.
  */
 export function writePendingCapture(stateDir: string, capture: Capture): PendingCapture {
-  const tmp = captureDir(stateDir, capture.machineId, ".tmp");
+  const tmp = captureDir(stateDir, capture.machineId, `.${capture.sequence}.tmp`);
+  const final = captureDir(stateDir, capture.machineId);
+  const old = captureDir(stateDir, capture.machineId, ".old");
   mkdirSync(capturesDir(stateDir), { recursive: true, mode: 0o700 });
-  rmSync(tmp, { recursive: true, force: true });
+  for (const leftover of pendingDirs(stateDir, capture.machineId)) rmSync(leftover, { recursive: true, force: true });
+  if (existsSync(final)) rmSync(old, { recursive: true, force: true });
   mkdirSync(join(tmp, "threads"), { recursive: true, mode: 0o700 });
   let bytes = 0;
   for (const thread of capture.threads) {
@@ -142,8 +166,7 @@ export function writePendingCapture(stateDir: string, capture: Capture): Pending
     commit() {
       if (settled) return;
       settled = true;
-      const final = captureDir(stateDir, capture.machineId);
-      const old = captureDir(stateDir, capture.machineId, ".old");
+      if (!existsSync(tmp)) throw new Error("the capture's folder is gone, since a newer capture was written");
       // A folder can't be renamed over a full one, so the old capture moves aside first. Both renames
       // run in one synchronous step, so nothing else in the service reads between them.
       rmSync(old, { recursive: true, force: true });
@@ -160,9 +183,14 @@ export function writePendingCapture(stateDir: string, capture: Capture): Pending
   };
 }
 
-/** The machine's committed capture, or null when it has none or it can't be read whole. */
+/**
+ * The machine's committed capture, or null when it has none or it can't be read whole. When the
+ * capture folder is missing, it reads `.old`, which holds the capture after a crash between a
+ * commit's 2 renames.
+ */
 export function readCapture(stateDir: string, machineId: string): Capture | null {
-  const folder = captureDir(stateDir, machineId);
+  const final = captureDir(stateDir, machineId);
+  const folder = existsSync(final) ? final : captureDir(stateDir, machineId, ".old");
   try {
     const file = JSON.parse(readFileSync(join(folder, "capture.json"), "utf8")) as Partial<CaptureFile> | null;
     if (
@@ -196,8 +224,8 @@ export function readCapture(stateDir: string, machineId: string): Capture | null
 
 /** Deletes the machine's capture and any capture still being written. */
 export function removeCapture(stateDir: string, machineId: string): void {
-  for (const suffix of ["", ".tmp", ".old"]) {
-    rmSync(captureDir(stateDir, machineId, suffix), { recursive: true, force: true });
+  for (const folder of [captureDir(stateDir, machineId), captureDir(stateDir, machineId, ".old"), ...pendingDirs(stateDir, machineId)]) {
+    rmSync(folder, { recursive: true, force: true });
   }
 }
 

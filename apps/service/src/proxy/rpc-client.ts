@@ -115,6 +115,8 @@ export function rpcConnection(socket: WebSocket): RpcConnection {
       const frame = message as { _tag?: unknown };
       if (frame._tag === "Chunk") onChunk(frame as ChunkFrame);
       else if (frame._tag === "Exit") onExit(frame as ExitFrame);
+      // A Defect names no request, so it fails every call on the socket rather than leave them to the deadline.
+      else if (frame._tag === "Defect") failAll("T3 sent a defect");
     }
   });
   socket.addEventListener("close", () => failAll("the RPC socket closed"));

@@ -96,6 +96,10 @@ function setup(
     /** The connect token the upstream starts with, and the one a refresh gives. */
     connectToken?: string;
     refreshedToken?: string;
+    /** New connect tokens can't be had. */
+    refreshFails?: boolean;
+    shellText?: string;
+    ticketText?: string;
   } = {},
 ): Harness {
   const t3 = startFakeT3({
@@ -106,6 +110,8 @@ function setup(
     ...(opts.shellDelayMs === undefined ? {} : { shellDelayMs: opts.shellDelayMs }),
     ...(opts.ticketUses === undefined ? {} : { ticketUses: opts.ticketUses }),
     ...(opts.ticketRefusal === undefined ? {} : { ticketRefusal: opts.ticketRefusal }),
+    ...(opts.shellText === undefined ? {} : { shellText: opts.shellText }),
+    ...(opts.ticketText === undefined ? {} : { ticketText: opts.ticketText }),
     rpc: { streams: STREAMS, ...opts.rpc },
   });
   const stateDir = mkdtempSync(join(tmpdir(), "t3modal-capture-"));
@@ -116,6 +122,7 @@ function setup(
     upstreamToken: UPSTREAM_TOKEN,
     async refresh() {
       refreshes += 1;
+      if (opts.refreshFails) throw new Error(`refresh failed for ${PRIVATE_TEXT}`);
       return upstreamWith(opts.refreshedToken ?? CONNECT_TOKEN);
     },
     check: async () => ({ state: "same" }),
@@ -177,7 +184,7 @@ describe("capture", () => {
     await captureMachine(h.options);
     const payloads = Object.fromEntries(h.t3.rpcRequests.filter((r) => !r.tag.includes("Thread")).map((r) => [r.tag, r.payload]));
     expect(payloads).toEqual({
-      subscribeServerConfig: { environmentThemes: true, usageLimitSources: true, usageLimitsCommand: true },
+      subscribeServerConfig: { environmentThemes: true, usageLimitSources: true, usageLimitsCommand: true, workspaceSnapshotsOnDemand: true },
       subscribeServerLifecycle: {},
       subscribeAuthAccess: {},
       subscribeTerminalMetadata: {},
@@ -203,6 +210,7 @@ describe("capture", () => {
     expect(h.t3.sockets).toHaveLength(1);
     expect(h.t3.sockets[0]!.path).toBe("/ws");
     expect(h.t3.sockets[0]!.query.get("orchestrationProtocol")).toBe("2");
+    expect(h.t3.sockets[0]!.query.get("clientCapabilities")).toBe("settingsSecretReferences");
     expect(h.t3.ticketUses).toEqual(["rpc"]);
   });
 
@@ -243,13 +251,89 @@ describe("capture", () => {
   test("a capture whose other parts miss the deadline fails and saves nothing", async () => {
     const h = setup({ deadlineMs: 300, rpc: { delayMs: (tag) => (tag === "subscribeServerLifecycle" ? 60_000 : 0) } });
     await expect(captureMachine(h.options)).rejects.toThrow("the capture ran out of time");
-    expect(existsSync(join(h.stateDir, "captures", "m_1"))).toBe(false);
-    expect(existsSync(join(h.stateDir, "captures", "m_1.tmp"))).toBe(false);
+    expect(existsSync(join(h.stateDir, "captures")) ? readdirSync(join(h.stateDir, "captures")) : []).toEqual([]);
   });
 
-  test("a stream that ends before its items come fails the capture", async () => {
+  test("a stream T3 fails before its first item fails the capture", async () => {
     const h = setup({ rpc: { streams: { ...STREAMS, subscribeAuthAccess: () => undefined } } });
-    await expect(captureMachine(h.options)).rejects.toBeInstanceOf(CaptureFailedError);
+    await expect(captureMachine(h.options)).rejects.toThrow(new CaptureFailedError("T3 didn't send a stream's first items"));
+  });
+
+  test("a stream that ends with a Success Exit before its items come fails the capture", async () => {
+    const h = setup({
+      rpc: {
+        streams: { ...STREAMS, subscribeServerLifecycle: () => LIFECYCLE.slice(0, 2) },
+        endsAfterItems: (tag) => tag === "subscribeServerLifecycle",
+      },
+    });
+    await expect(captureMachine(h.options)).rejects.toThrow(new CaptureFailedError("T3 didn't send a stream's first items"));
+  });
+
+  test("a Defect from T3 fails the capture at once rather than at the deadline", async () => {
+    const h = setup({ deadlineMs: 20_000, rpc: { defectFor: (tag) => tag === "subscribeAuthAccess" } });
+    const started = Date.now();
+    await expect(captureMachine(h.options)).rejects.toThrow(new CaptureFailedError("T3 didn't send a stream's first items"));
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  test("lifecycle events and thread items T3 sends several to a Chunk are read up to ready and synchronized", async () => {
+    const h = setup({ rpc: { chunkSize: () => 3 } });
+    (await captureMachine(h.options)).commit();
+    const capture = readCapture(h.stateDir, "m_1")!;
+    expect(capture.parts.lifecycle).toEqual(LIFECYCLE.slice(0, 3) as never);
+    expect(capture.threads).toHaveLength(10);
+    for (const thread of capture.threads) expect(thread.items).toEqual(threadItems(thread.threadId).slice(0, 2) as never);
+    // ready and synchronized came mid-Chunk, so no stream needed an Ack.
+    expect(h.t3.rpcControl.filter((c) => c.startsWith("Ack "))).toEqual([]);
+  });
+
+  test("the capture asks T3 for secret references, and keeps T3's config with its sensitive values empty", async () => {
+    const reference = { provider: "personal", reference: "op://Private/OpenAI/credential" };
+    // T3 v0.1.10 empties every sensitive value, and sends a reference as is only to a client that
+    // says it reads references (serverSettings.ts redactServerSettingsForClient).
+    const config = (query: URLSearchParams) => ({
+      version: 1,
+      type: "snapshot",
+      config: {
+        settings: {
+          providerInstances: {
+            codex: {
+              environment: [
+                query.get("clientCapabilities")?.split(",").includes("settingsSecretReferences")
+                  ? { name: "OPENAI_API_KEY", sensitive: true, value: reference }
+                  : { name: "OPENAI_API_KEY", sensitive: true, value: "__redacted__" },
+                { name: "ANTHROPIC_API_KEY", sensitive: true, value: "", valueRedacted: true },
+              ],
+            },
+          },
+        },
+      },
+    });
+    const h = setup({ rpc: { streams: { ...STREAMS, subscribeServerConfig: (_payload, query) => [config(query)] } } });
+    (await captureMachine(h.options)).commit();
+    const captured = readCapture(h.stateDir, "m_1")!.parts.config as unknown as ReturnType<typeof config>;
+    expect(captured.config.settings.providerInstances.codex.environment).toEqual([
+      { name: "OPENAI_API_KEY", sensitive: true, value: reference },
+      { name: "ANTHROPIC_API_KEY", sensitive: true, value: "", valueRedacted: true },
+    ]);
+  });
+
+  test("new connect tokens that can't be had fail the capture with a fixed reason", async () => {
+    const h = setup({ connectToken: "stale-connect-token", refreshFails: true });
+    await expect(captureMachine(h.options)).rejects.toThrow(new CaptureFailedError("new connect tokens for the capture couldn't be had"));
+    expect(h.logs.join("\n")).not.toContain(PRIVATE_TEXT);
+  });
+
+  test("a socket ticket that isn't JSON fails the capture with a fixed reason", async () => {
+    const h = setup({ ticketText: `{ ${PRIVATE_TEXT}` });
+    await expect(captureMachine(h.options)).rejects.toThrow(new CaptureFailedError("T3 sent a socket ticket that isn't JSON"));
+    expect(h.logs.join("\n")).not.toContain(PRIVATE_TEXT);
+  });
+
+  test("a shell that isn't JSON fails the capture with a fixed reason", async () => {
+    const h = setup({ shellText: `{ ${PRIVATE_TEXT}` });
+    await expect(captureMachine(h.options)).rejects.toThrow(new CaptureFailedError("T3 sent the shell that isn't JSON"));
+    expect(h.logs.join("\n")).not.toContain(PRIVATE_TEXT);
   });
 
   test("an aborted capture saves nothing, leaves no .tmp folder and closes its socket", async () => {
@@ -282,7 +366,7 @@ describe("capture", () => {
 
   test("a second Modal 401 after new connect tokens fails the capture", async () => {
     const h = setup({ connectToken: "stale-connect-token", refreshedToken: "still-stale-token" });
-    await expect(captureMachine(h.options)).rejects.toBeInstanceOf(CaptureFailedError);
+    await expect(captureMachine(h.options)).rejects.toThrow(new CaptureFailedError("Modal refused the capture again after new connect tokens"));
     expect(h.refreshes()).toBe(1);
   });
 

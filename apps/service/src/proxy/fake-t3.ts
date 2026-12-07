@@ -29,23 +29,37 @@ export type FakeT3Options = {
   ticketGate?: Promise<void>;
   /** Makes T3 refuse every ticket with its own auth error and this status. */
   ticketRefusal?: number;
+  /** Answers the socket ticket with this text and status 200. */
+  ticketText?: string;
   /** When set, /ws speaks Effect RPC and answers these streams. Otherwise sockets only record frames. */
   rpc?: FakeRpc;
   /** The answer to GET /api/orchestration/shell. */
   shell?: unknown;
   /** The shell's status, 200 by default. */
   shellStatus?: number;
+  /** Answers the shell with this text and status 200, in place of `shell`'s JSON. */
+  shellText?: string;
   /** How long the shell takes to answer. A request the client cancels meanwhile lands in `cancelled`. */
   shellDelayMs?: number;
 };
 
 /**
- * The RPC streams the fake answers on /ws, as T3 v0.1.10 does: each item goes as its own Chunk,
- * the next waits for the client's Ack, and the stream then stays open until an Interrupt.
+ * The RPC streams the fake answers on /ws, as T3 v0.1.10 does: the items go in Chunks of
+ * `chunkSize` items, 1 by default, the next Chunk waits for the client's Ack, and the stream then
+ * stays open until an Interrupt, or ends with a Success Exit when `endsAfterItems` says so.
  */
 export type FakeRpc = {
-  /** The items of each stream method, by its tag. A tag not here fails with a defect-free Exit. */
-  streams: Record<string, (payload: Record<string, unknown>) => unknown[] | undefined>;
+  /**
+   * The items of each stream method, by its tag, given the request's payload and the socket's
+   * query. A tag not here, or an answer of undefined, fails with a defect-free Exit.
+   */
+  streams: Record<string, (payload: Record<string, unknown>, query: URLSearchParams) => unknown[] | undefined>;
+  /** How many items go in one Chunk, by tag. */
+  chunkSize?: (tag: string) => number;
+  /** Whether the stream ends with a Success Exit once its items are sent, by tag. */
+  endsAfterItems?: (tag: string) => boolean;
+  /** Answers a request for these tags with a Defect frame, which carries no request id. */
+  defectFor?: (tag: string) => boolean;
   /** How long each stream waits before its first chunk, by tag. */
   delayMs?: (tag: string, payload: Record<string, unknown>) => number;
   /** Sends every message inside a JSON array, as Effect RPC may batch them. */
@@ -127,10 +141,17 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
   let maxOpenThreadStreams = 0;
 
   const sendChunk = (ws: ServerWebSocket<SocketData>, id: string, stream: FakeStream): void => {
-    if (stream.next >= stream.items.length) return;
-    const chunk = { _tag: "Chunk", requestId: id, values: [stream.items[stream.next]] };
+    if (stream.next >= stream.items.length) {
+      if (opts.rpc?.endsAfterItems?.(stream.tag)) {
+        endStream(ws, id);
+        ws.send(JSON.stringify({ _tag: "Exit", requestId: id, exit: { _tag: "Success", value: null } }));
+      }
+      return;
+    }
+    const size = opts.rpc?.chunkSize?.(stream.tag) ?? 1;
+    const chunk = { _tag: "Chunk", requestId: id, values: stream.items.slice(stream.next, stream.next + size) };
     ws.send(JSON.stringify(opts.rpc?.batch ? [chunk] : chunk));
-    stream.next += 1;
+    stream.next += size;
   };
   const endStream = (ws: ServerWebSocket<SocketData>, id: string): void => {
     const stream = ws.data.streams.get(id);
@@ -148,7 +169,11 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
         const tag = String(message.tag);
         const payload = (message.payload ?? {}) as Record<string, unknown>;
         rpcRequests.push({ id, tag, payload, headers: message.headers });
-        const items = rpc.streams[tag]?.(payload);
+        if (rpc.defectFor?.(tag)) {
+          ws.send(JSON.stringify({ _tag: "Defect", defect: "fake defect" }));
+          return;
+        }
+        const items = rpc.streams[tag]?.(payload, ws.data.socket.query);
         if (items === undefined) {
           ws.send(JSON.stringify({ _tag: "Exit", requestId: id, exit: { _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "FakeNotFound" } }] } }));
           return;
@@ -259,6 +284,9 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
       if (req.method === "POST" && ticketMatch !== null && ticketMatch[1] !== undefined && opts.ticketUses === false) {
         return json(404, { error: "not_found" });
       }
+      if (req.method === "POST" && ticketMatch !== null && opts.ticketText !== undefined) {
+        return new Response(opts.ticketText, { status: 200, headers: { "Content-Type": "application/json" } });
+      }
       if (req.method === "POST" && ticketMatch !== null && opts.ticketRefusal !== undefined) {
         return json(opts.ticketRefusal, T3_AUTH_INVALID);
       }
@@ -289,6 +317,7 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
             return new Response(null, { status: 499 });
           }
         }
+        if (opts.shellText !== undefined) return new Response(opts.shellText, { status: 200, headers: { "Content-Type": "application/json" } });
         return json(opts.shellStatus ?? 200, opts.shell);
       }
 

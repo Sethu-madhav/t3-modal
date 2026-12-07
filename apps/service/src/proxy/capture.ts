@@ -7,7 +7,7 @@ import type { OrchestrationV2ShellHttpSnapshot } from "@t3tools/contracts";
 import { buildConnectUrl } from "../daemon/index.ts";
 import { writePendingCapture, type CapturedThread, type CaptureParts, type PendingCapture } from "./capture-store.ts";
 import { isJsonObject, isT3AuthError, withoutDirectEndpoints, type T3Upstream } from "./index.ts";
-import { rpcConnection, type RpcConnection } from "./rpc-client.ts";
+import { rpcConnection, RpcStreamError, type RpcConnection } from "./rpc-client.ts";
 
 /** How many threads a capture holds at most (decision 8 on #29). */
 export const CAPTURE_THREAD_LIMIT = 10;
@@ -16,8 +16,17 @@ export const CAPTURE_THREAD_CONCURRENCY = 4;
 /** How long the capture has from the moment the laptop sees `draining`. */
 export const CAPTURE_BUDGET_MS = 20_000;
 
-/** The flags T3 Code v0.1.10's desktop app subscribes to its config with (`apps/web/src/state/server.ts`). */
-const CONFIG_FLAGS = { environmentThemes: true, usageLimitSources: true, usageLimitsCommand: true } as const;
+/**
+ * The flags T3 Code v0.1.10's desktop app subscribes to its config with (`apps/web/src/state/server.ts`).
+ * Its RPC session adds `workspaceSnapshotsOnDemand` to every config subscription (`rpc/session.ts`).
+ */
+const CONFIG_FLAGS = { environmentThemes: true, usageLimitSources: true, usageLimitsCommand: true, workspaceSnapshotsOnDemand: true } as const;
+
+/**
+ * The capability T3 Code v0.1.10 puts in its socket's query (`connection/compatibility.ts`). With it,
+ * T3 sends a saved secret as its reference, and empties every sensitive value either way.
+ */
+const CLIENT_CAPABILITIES = "settingsSecretReferences";
 
 /**
  * The flags T3 Code v0.1.10 sends on a cold, socket-only thread open, when the server pages
@@ -66,7 +75,7 @@ export class CaptureAbortedError extends Error {
 class ModalRefusedError extends Error {}
 
 /**
- * Makes the capture's calls and writes them to `captures/<machineId>.tmp/` with every file fsynced.
+ * Makes the capture's calls and writes them to `captures/<machineId>.<sequence>.tmp/` with every file fsynced.
  * The caller acks the drain, then commits or discards the pending capture. Throws CaptureFailedError
  * or CaptureAbortedError and leaves nothing on disk when it fails.
  */
@@ -104,7 +113,18 @@ export async function captureMachine(opts: CaptureOptions): Promise<PendingCaptu
       if (!(err instanceof ModalRefusedError)) throw err;
       log(`Modal refused the capture of ${name}, so it gets new connect tokens`);
       refreshing ??= opts.upstream.refresh().then((renewed) => (upstream = renewed));
-      return run(await refreshing);
+      let renewed: T3Upstream;
+      try {
+        renewed = await refreshing;
+      } catch {
+        throw new CaptureFailedError("new connect tokens for the capture couldn't be had");
+      }
+      try {
+        return await run(renewed);
+      } catch (again) {
+        if (again instanceof ModalRefusedError) throw new CaptureFailedError("Modal refused the capture again after new connect tokens");
+        throw again;
+      }
     }
   };
 
@@ -123,7 +143,11 @@ export async function captureMachine(opts: CaptureOptions): Promise<PendingCaptu
       }
       if (res.status === 401 && !isT3AuthError(text)) throw new ModalRefusedError();
       if (!res.ok) throw new CaptureFailedError(`T3 answered ${res.status} for ${what}`);
-      return JSON.parse(text) as T;
+      try {
+        return JSON.parse(text) as T;
+      } catch {
+        throw new CaptureFailedError(`T3 sent ${what} that isn't JSON`);
+      }
     });
 
   const openSocket = (): Promise<WebSocket> =>
@@ -135,8 +159,13 @@ export async function captureMachine(opts: CaptureOptions): Promise<PendingCaptu
       }
       if (ticket.status === 401 && !isT3AuthError(ticket.text)) throw new ModalRefusedError();
       if (ticket.status !== 200) throw new CaptureFailedError(`T3 answered ${ticket.status} for a socket ticket`);
-      const value = (JSON.parse(ticket.text) as { ticket: string }).ticket;
-      const params = new URLSearchParams({ orchestrationProtocol: "2", wsTicket: value });
+      let value: string;
+      try {
+        value = (JSON.parse(ticket.text) as { ticket: string }).ticket;
+      } catch {
+        throw new CaptureFailedError("T3 sent a socket ticket that isn't JSON");
+      }
+      const params = new URLSearchParams({ orchestrationProtocol: "2", wsTicket: value, clientCapabilities: CLIENT_CAPABILITIES });
       const url = new URL(buildConnectUrl(to.endpoint, `/ws?${params}`));
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
       return openWebSocket(url.toString(), stop.signal);
@@ -225,10 +254,13 @@ export async function captureMachine(opts: CaptureOptions): Promise<PendingCaptu
   }
 }
 
-/** Keeps the capture's own failures, and turns any other error into a fixed one, so no text leaks. */
+/**
+ * Gives a stream that failed before its items its own fixed reason. Any other error goes on as it
+ * is, and the capture's catch turns an unknown one into a fixed reason, so no text leaks.
+ */
 function rethrowAsFailure(err: unknown): never {
-  if (err instanceof CaptureFailedError || err instanceof CaptureAbortedError) throw err;
-  throw new CaptureFailedError("T3 didn't send a stream's first items");
+  if (err instanceof RpcStreamError) throw new CaptureFailedError("T3 didn't send a stream's first items");
+  throw err;
 }
 
 /** The ids of the most recently updated threads that aren't archived, newest first. */

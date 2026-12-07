@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -148,14 +148,82 @@ describe("capture store", () => {
     expect(mode(join(folder, "threads", "thread-a.json"))).toBe(0o600);
   });
 
-  test("a leftover .tmp folder is deleted when the next capture is written", () => {
+  test("a leftover .tmp folder of any sequence is deleted when the next capture is written", () => {
     const dir = tempStateDir();
-    const leftover = join(dir, "captures", "m_1.tmp", "threads");
-    mkdirSync(leftover, { recursive: true });
-    writeFileSync(join(leftover, "thread-gone.json"), "{}");
+    for (const name of ["m_1.5.tmp", "m_1.7.tmp"]) {
+      mkdirSync(join(dir, "captures", name, "threads"), { recursive: true });
+      writeFileSync(join(dir, "captures", name, "threads", "thread-gone.json"), "{}");
+    }
+    writePendingCapture(dir, { ...sampleCapture(3), machineId: "m_2" });
     writePendingCapture(dir, sampleCapture(7, ["thread-a"])).commit();
-    expect(existsSync(join(dir, "captures", "m_1.tmp"))).toBe(false);
+    expect(readdirSync(join(dir, "captures")).sort()).toEqual(["m_1", "m_2.3.tmp"]);
     expect(readdirSync(join(dir, "captures", "m_1", "threads"))).toEqual(["thread-a.json"]);
+  });
+
+  test("a pending capture is written to a folder named after its sequence", () => {
+    const dir = tempStateDir();
+    writePendingCapture(dir, sampleCapture(7));
+    expect(readdirSync(join(dir, "captures"))).toEqual(["m_1.7.tmp"]);
+  });
+
+  test("an older capture's discard after a newer capture was written leaves the newer one whole", () => {
+    const dir = tempStateDir();
+    writePendingCapture(dir, sampleCapture(6)).commit();
+    const older = writePendingCapture(dir, sampleCapture(7));
+    const newer = writePendingCapture(dir, sampleCapture(8));
+    older.discard();
+    newer.commit();
+    expect(readCapture(dir, "m_1")).toEqual(sampleCapture(8));
+    expect(readdirSync(join(dir, "captures"))).toEqual(["m_1"]);
+  });
+
+  test("an older capture's commit after a newer capture was written fails and keeps the capture on disk", () => {
+    const dir = tempStateDir();
+    writePendingCapture(dir, sampleCapture(6)).commit();
+    const older = writePendingCapture(dir, sampleCapture(7));
+    const newer = writePendingCapture(dir, sampleCapture(8));
+    expect(() => older.commit()).toThrow("the capture's folder is gone");
+    expect(readCapture(dir, "m_1")).toEqual(sampleCapture(6));
+    newer.commit();
+    expect(readCapture(dir, "m_1")).toEqual(sampleCapture(8));
+    expect(readdirSync(join(dir, "captures"))).toEqual(["m_1"]);
+  });
+
+  test("a capture left in .old by a crash between the 2 renames still reads", () => {
+    const dir = tempStateDir();
+    writePendingCapture(dir, sampleCapture(7)).commit();
+    renameSync(join(dir, "captures", "m_1"), join(dir, "captures", "m_1.old"));
+    expect(readCapture(dir, "m_1")).toEqual(sampleCapture(7));
+  });
+
+  test("a capture in .old still reads while the next one is pending, and the commit replaces it", () => {
+    const dir = tempStateDir();
+    writePendingCapture(dir, sampleCapture(7)).commit();
+    renameSync(join(dir, "captures", "m_1"), join(dir, "captures", "m_1.old"));
+    const pending = writePendingCapture(dir, sampleCapture(8));
+    expect(readCapture(dir, "m_1")).toEqual(sampleCapture(7));
+    pending.commit();
+    expect(readCapture(dir, "m_1")).toEqual(sampleCapture(8));
+    expect(readdirSync(join(dir, "captures"))).toEqual(["m_1"]);
+  });
+
+  test("a leftover .old folder is never read while the capture folder exists", () => {
+    const dir = tempStateDir();
+    const other = tempStateDir();
+    writePendingCapture(other, sampleCapture(7)).commit();
+    writePendingCapture(dir, sampleCapture(8)).commit();
+    cpSync(join(other, "captures", "m_1"), join(dir, "captures", "m_1.old"), { recursive: true });
+    expect(readCapture(dir, "m_1")).toEqual(sampleCapture(8));
+    writeFileSync(join(dir, "captures", "m_1", "capture.json"), "{ not json");
+    expect(readCapture(dir, "m_1")).toBeNull();
+  });
+
+  test("another machine whose id starts with this one's keeps its pending capture", () => {
+    const dir = tempStateDir();
+    writePendingCapture(dir, { ...sampleCapture(3), machineId: "m_10" });
+    writePendingCapture(dir, sampleCapture(7)).commit();
+    removeCapture(dir, "m_1");
+    expect(readdirSync(join(dir, "captures"))).toEqual(["m_10.3.tmp"]);
   });
 
   test("a thread id that looks like a path stays inside the threads folder and reads back", () => {
@@ -189,6 +257,14 @@ describe("capture store", () => {
     writePendingCapture(dir, sampleCapture(8)).commit();
     expect(readCapture(dir, "m_1")).toEqual(sampleCapture(8));
     expect(readdirSync(join(dir, "captures"))).toEqual(["m_1"]);
+  });
+
+  test("a leftover .old folder beside a capture is deleted when the next capture is written", () => {
+    const dir = tempStateDir();
+    writePendingCapture(dir, sampleCapture(7)).commit();
+    mkdirSync(join(dir, "captures", "m_1.old"));
+    writePendingCapture(dir, sampleCapture(8));
+    expect(readdirSync(join(dir, "captures")).sort()).toEqual(["m_1", "m_1.8.tmp"]);
   });
 
   test("a pending capture settles once, so a commit after a discard keeps the old capture", () => {
