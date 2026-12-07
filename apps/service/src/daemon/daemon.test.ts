@@ -437,6 +437,25 @@ describe("HttpDaemonClient", () => {
     }
   });
 
+  test("sleepAck sends POST /sleep-ack with the sequence, and maps 409 stale_sequence to stale", async () => {
+    const seen: Array<{ path: string; auth: string | null; body: unknown }> = [];
+    const answers = [
+      () => Response.json({ ok: true }),
+      () => Response.json({ error: "stale_sequence" }, { status: 409 }),
+      () => Response.json({ error: "busy" }, { status: 409 }),
+    ];
+    const baseUrl = startFakeServer(async (req, url) => {
+      seen.push({ path: url.pathname, auth: req.headers.get("authorization"), body: await req.json() });
+      return answers[seen.length - 1]!();
+    });
+    const client = new HttpDaemonClient();
+    const target = { endpoint: { url: baseUrl, token: "tok" }, machineSecret: "secret-ack" };
+    expect(await client.sleepAck(target, 7)).toBe("acked");
+    expect(seen[0]).toEqual({ path: "/sleep-ack", auth: "Bearer secret-ack", body: { sequence: 7 } });
+    expect(await client.sleepAck(target, 8)).toBe("stale");
+    await expect(client.sleepAck(target, 9)).rejects.toBeInstanceOf(DaemonError);
+  });
+
   test("drain sends POST /drain with wakeAfter, refreshes token on 401, maps 409 busy and 404 ended, and redacts secrets", async () => {
     const seen: Array<{ method: string; path: string; tok: string | null; auth: string | null; body: unknown }> = [];
     let attempt = 0;

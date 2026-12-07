@@ -184,22 +184,37 @@ export function writePendingCapture(stateDir: string, capture: Capture): Pending
 }
 
 /**
- * The machine's committed capture, or null when it has none or it can't be read whole. When the
- * capture folder is missing, it reads `.old`, which holds the capture after a crash between a
- * commit's 2 renames.
+ * The machine's committed capture folder. When it is missing, that is `.old`, which holds the
+ * capture after a crash between a commit's 2 renames.
  */
-export function readCapture(stateDir: string, machineId: string): Capture | null {
+function committedDir(stateDir: string, machineId: string): string {
   const final = captureDir(stateDir, machineId);
-  const folder = existsSync(final) ? final : captureDir(stateDir, machineId, ".old");
+  return existsSync(final) ? final : captureDir(stateDir, machineId, ".old");
+}
+
+/** Reads `capture.json`, or null when it isn't a capture of this machine. Throws when it can't be read. */
+function readCaptureFile(folder: string, machineId: string): Partial<CaptureFile> | null {
+  const file = JSON.parse(readFileSync(join(folder, "capture.json"), "utf8")) as Partial<CaptureFile> | null;
+  if (
+    file === null ||
+    typeof file !== "object" ||
+    file.version !== CAPTURE_VERSION ||
+    file.machineId !== machineId ||
+    !Number.isSafeInteger(file.sequence) ||
+    (file.sequence as number) < 1
+  ) {
+    return null;
+  }
+  return file;
+}
+
+/** The machine's committed capture, or null when it has none or it can't be read whole. */
+export function readCapture(stateDir: string, machineId: string): Capture | null {
+  const folder = committedDir(stateDir, machineId);
   try {
-    const file = JSON.parse(readFileSync(join(folder, "capture.json"), "utf8")) as Partial<CaptureFile> | null;
+    const file = readCaptureFile(folder, machineId);
     if (
       file === null ||
-      typeof file !== "object" ||
-      file.version !== CAPTURE_VERSION ||
-      file.machineId !== machineId ||
-      !Number.isSafeInteger(file.sequence) ||
-      (file.sequence as number) < 1 ||
       typeof file.capturedAt !== "number" ||
       typeof file.parts !== "object" ||
       file.parts === null ||
@@ -217,6 +232,19 @@ export function readCapture(stateDir: string, machineId: string): Capture | null
       threads.push({ threadId, items: thread.items });
     }
     return { machineId, sequence: file.sequence as number, capturedAt: file.capturedAt, parts: file.parts, threads };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The committed capture's sequence, from `capture.json` alone, or null when there is none. Status
+ * reads only this, so it never parses a capture's threads.
+ */
+export function readCaptureSequence(stateDir: string, machineId: string): number | null {
+  const folder = committedDir(stateDir, machineId);
+  try {
+    return readCaptureFile(folder, machineId)?.sequence ?? null;
   } catch {
     return null;
   }

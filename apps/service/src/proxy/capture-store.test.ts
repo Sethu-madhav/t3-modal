@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   captureFreshness,
   readCapture,
+  readCaptureSequence,
   removeCapture,
   writePendingCapture,
   type Capture,
@@ -308,6 +309,49 @@ describe("capture store", () => {
     expect(() => readCapture(dir, "../m_1")).toThrow();
     expect(() => removeCapture(dir, "a/b")).toThrow();
     expect(existsSync(join(dir, "captures"))).toBe(false);
+  });
+});
+
+describe("capture sequence", () => {
+  test("a committed capture's sequence reads from capture.json alone, without its thread files", () => {
+    const dir = tempStateDir();
+    writePendingCapture(dir, sampleCapture(7)).commit();
+    rmSync(join(dir, "captures", "m_1", "threads"), { recursive: true });
+    expect(readCaptureSequence(dir, "m_1")).toBe(7);
+  });
+
+  test("a machine without a capture, or with only a pending one, has no sequence", () => {
+    const dir = tempStateDir();
+    expect(readCaptureSequence(dir, "m_1")).toBeNull();
+    writePendingCapture(dir, sampleCapture(7));
+    expect(readCaptureSequence(dir, "m_1")).toBeNull();
+  });
+
+  test("a capture left in .old by a crash has its sequence read from there", () => {
+    const dir = tempStateDir();
+    writePendingCapture(dir, sampleCapture(7)).commit();
+    renameSync(join(dir, "captures", "m_1"), join(dir, "captures", "m_1.old"));
+    expect(readCaptureSequence(dir, "m_1")).toBe(7);
+  });
+
+  test.each<[string, (doc: Record<string, unknown>) => unknown]>([
+    ["isn't JSON", () => undefined],
+    ["is null", () => null],
+    ["has another version", (doc) => ({ ...doc, version: 2 })],
+    ["names another machine", (doc) => ({ ...doc, machineId: "m_2" })],
+    ["has a sequence that isn't an integer", (doc) => ({ ...doc, sequence: "7" })],
+    ["has sequence 0", (doc) => ({ ...doc, sequence: 0 })],
+  ])("a capture.json that %s has no sequence", (_why, edit) => {
+    const dir = tempStateDir();
+    writePendingCapture(dir, sampleCapture(7)).commit();
+    const path = join(dir, "captures", "m_1", "capture.json");
+    const edited = edit(JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>);
+    writeFileSync(path, edited === undefined ? "{ not json" : JSON.stringify(edited));
+    expect(readCaptureSequence(dir, "m_1")).toBeNull();
+  });
+
+  test("a machine id that isn't a plain id names no folder", () => {
+    expect(() => readCaptureSequence(tempStateDir(), "../m_1")).toThrow();
   });
 });
 

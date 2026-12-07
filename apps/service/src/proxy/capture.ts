@@ -13,8 +13,6 @@ import { rpcConnection, RpcStreamError, type RpcConnection } from "./rpc-client.
 export const CAPTURE_THREAD_LIMIT = 10;
 /** How many threads are fetched at once. */
 export const CAPTURE_THREAD_CONCURRENCY = 4;
-/** How long the capture has from the moment the laptop sees `draining`. */
-export const CAPTURE_BUDGET_MS = 20_000;
 
 /**
  * The flags T3 Code v0.1.10's desktop app subscribes to its config with (`apps/web/src/state/server.ts`).

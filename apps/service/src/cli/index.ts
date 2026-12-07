@@ -199,11 +199,11 @@ export async function runCli(argv: readonly string[], opts: CliOptions = {}): Pr
         const res = await client.request<{ machines: MachineView[] }>("GET", "/machines?refresh=1");
         const usage = await readUsage(client);
         if (usage instanceof Error) {
-          io.stdout(formatMachineList(res.machines, clock()));
+          io.stdout(formatMachineList(res.machines, clock(), undefined, { capture: true }));
           io.stdout(formatUsageUnavailable(usage));
           return 0;
         }
-        io.stdout(formatMachineList(res.machines, clock(), usage));
+        io.stdout(formatMachineList(res.machines, clock(), usage, { capture: true }));
         io.stdout(formatCostTotal(usage, res.machines));
         io.stdout(formatControllerCost(usage));
         return 0;
@@ -1160,7 +1160,12 @@ function formatCostTotal(usage: UsageReport, machines: readonly MachineView[]): 
   return `Total this month: ${formatUsd(usage.totalUsd)}${including}\n`;
 }
 
-function formatMachineList(machines: readonly MachineView[], nowMs: number, usage?: UsageReport): string {
+function formatMachineList(
+  machines: readonly MachineView[],
+  nowMs: number,
+  usage?: UsageReport,
+  opts: { capture?: boolean } = {},
+): string {
   if (machines.length === 0) {
     return "No machines.\n";
   }
@@ -1173,6 +1178,9 @@ function formatMachineList(machines: readonly MachineView[], nowMs: number, usag
     const restarts = formatRestartsIn(m, nowMs);
     if (restarts !== null) {
       parts.push(restarts);
+    }
+    if (opts.capture) {
+      parts.push(`capture ${m.capture}`);
     }
     if (usage !== undefined) {
       parts.push(`${formatUsd(monthCost(usage, m.id))} this month`);
@@ -1205,6 +1213,8 @@ function formatMachineDetail(machine: MachineView, nowMs: number): string {
     lines.push(`Rollover: ${restarts}`);
   }
   lines.push(`Images: ${machine.imageCount}`);
+  // Fresh means T3 Code can read the machine while it sleeps, once #30 answers from the capture (§10.4).
+  lines.push(`Capture: ${machine.capture}`);
   if (machine.error !== null) {
     lines.push(`Error: ${machine.error}`);
   }

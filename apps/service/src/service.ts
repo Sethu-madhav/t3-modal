@@ -14,6 +14,8 @@ import type { GitHubClient } from "./github/index.ts";
 import { BunKeychain, DEFAULT_KEYCHAIN_SERVICE, secretKeys, type SecretStore } from "./keychain/index.ts";
 import { MachineRuntime } from "./machines/index.ts";
 import { Notices, serviceNotifier, type Notifier } from "./notices/index.ts";
+import { captureMachine } from "./proxy/capture.ts";
+import { readCaptureSequence, removeCapture } from "./proxy/capture-store.ts";
 import { ProxyHub } from "./proxy/hub.ts";
 import { ProxyTokens } from "./proxy/tokens.ts";
 import {
@@ -121,6 +123,12 @@ export async function startService(opts: StartServiceOptions = {}): Promise<Runn
     defaultT3Version: config.t3Version,
     log,
     onControllerPoll: (machines) => notices.observeMachines(machines),
+    // Each drain refreshes the capture in ~/.t3modal/captures (§10.4).
+    captures: {
+      run: (req) => captureMachine({ ...req, stateDir, log }),
+      sequence: (machineId) => readCaptureSequence(stateDir, machineId),
+      remove: (machineId) => removeCapture(stateDir, machineId),
+    },
   });
 
   const accounts = new Accounts({ cloud, log, stateStore, notices, ...(opts.github ? { github: opts.github } : {}) });

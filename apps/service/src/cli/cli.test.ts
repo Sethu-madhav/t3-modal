@@ -16,6 +16,7 @@ import type {
   WakeMachineResponse,
 } from "@t3modal/shared";
 import { startLocalApi, type LocalApiProxies, type LocalApiServer } from "../api/index.ts";
+import { readCaptureSequence, removeCapture, writePendingCapture, type CaptureParts } from "../proxy/capture-store.ts";
 import { ProxyNotRunningError } from "../proxy/hub.ts";
 import type { RevokeResult } from "../proxy/tokens.ts";
 import {
@@ -282,6 +283,9 @@ describe("CLI commands against a live loopback local API", () => {
         }
         return { ...(await daemon.status({ endpoint: { url: "", token: "" }, machineSecret: "" })), phase: "draining" };
       },
+      async sleepAck() {
+        return "acked" as const;
+      },
       async t3Environment(): Promise<T3EnvironmentDescriptor> {
         return { environmentId: "env_1" };
       },
@@ -295,6 +299,11 @@ describe("CLI commands against a live loopback local API", () => {
       bootPollMs: 5,
       bootTimeoutMs: 500,
       clock: () => now,
+      captures: {
+        run: () => Promise.reject(new Error("no capture runs in the CLI tests")),
+        sequence: (machineId) => readCaptureSequence(dir, machineId),
+        remove: (machineId) => removeCapture(dir, machineId),
+      },
     });
 
     const proxies: LocalApiProxies = {
@@ -485,6 +494,50 @@ describe("CLI commands against a live loopback local API", () => {
     const saving = captureIo();
     expect(await runCli(["status", "dev"], { env: cliEnv(), io: saving.io, clock: () => now })).toBe(0);
     expect(saving.stdout()).toContain("saving");
+  });
+
+  test.each<[string, Partial<ControllerMachine>, number | null, string]>([
+    ["fresh", { lastSleep: { sequence: 5, acked: true }, lastSleepOpId: "op_sleep" }, 5, "Capture: fresh"],
+    ["stale", { lastSleep: { sequence: 5, acked: false }, lastSleepOpId: "op_sleep" }, 5, "Capture: stale"],
+    ["none", { lastSleep: { sequence: 5, acked: true }, lastSleepOpId: "op_sleep" }, null, "Capture: none"],
+  ])("status with a name says the capture is %s", async (_state, controller, sequence, line) => {
+    // The runtime reads a capture from disk once, so the capture is there before the machine is.
+    if (sequence !== null) writeSampleCapture(dir, "m_1", sequence);
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
+    const m = machines.get("m_1")!;
+    machines.set("m_1", { ...m, power: "stopped", sandboxId: null, endpoints: null, ...controller });
+    const s = captureIo();
+    expect(await runCli(["status", "dev"], { env: cliEnv(), io: s.io, clock: () => now })).toBe(0);
+    expect(s.stdout().split("\n")).toContain(line);
+  });
+
+  test("status without a name gives each machine's capture in its row, and list doesn't", async () => {
+    writeSampleCapture(dir, "m_1", 5);
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
+    expect(await runCli(["create", "ci"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
+    const m = machines.get("m_1")!;
+    machines.set("m_1", { ...m, power: "stopped", sandboxId: null, endpoints: null, lastSleep: { sequence: 5, acked: true }, lastSleepOpId: "op_sleep" });
+    const s = captureIo();
+    expect(await runCli(["status"], { env: cliEnv(), io: s.io, clock: () => now })).toBe(0);
+    const lines = s.stdout().split("\n");
+    expect(lines.find((l) => l.startsWith("dev "))).toContain("  capture fresh");
+    expect(lines.find((l) => l.startsWith("ci "))).toContain("  capture none");
+
+    usageReport = new Error("usage is down");
+    const unavailable = captureIo();
+    expect(await runCli(["status"], { env: cliEnv(), io: unavailable.io, clock: () => now })).toBe(0);
+    expect(unavailable.stdout().split("\n").find((l) => l.startsWith("dev "))).toContain("  capture fresh");
+
+    const l = captureIo();
+    expect(await runCli(["list"], { env: cliEnv(), io: l.io, clock: () => now })).toBe(0);
+    expect(l.stdout()).not.toContain("capture");
+  });
+
+  test("sleep shows the capture line too", async () => {
+    expect(await runCli(["create", "dev"], { env: cliEnv(), io: captureIo().io, clock: () => now, clipboard: noClipboard })).toBe(0);
+    const s = captureIo();
+    expect(await runCli(["sleep", "dev"], { env: cliEnv(), io: s.io, clock: () => now })).toBe(0);
+    expect(s.stdout().split("\n")).toContain("Capture: none");
   });
 
   test("wake handles budget_exceeded with --force hint and succeeds with --force", async () => {
@@ -683,7 +736,7 @@ describe("CLI commands against a live loopback local API", () => {
     expect(await runCli(["status"], { env: cliEnv(), io: s.io, clock: () => now })).toBe(0);
     expect(s.stdout()).toStartWith("dev  running");
     expect(s.stdout()).not.toContain("this month\n");
-    expect(s.stdout()).toEndWith("restarts in 22 h\nCost this month is unavailable. controller did not answer\n");
+    expect(s.stdout()).toEndWith("restarts in 22 h  capture none\nCost this month is unavailable. controller did not answer\n");
 
     const d = captureIo();
     expect(await runCli(["status", "dev"], { env: cliEnv(), io: d.io, clock: () => now })).toBe(0);
@@ -1199,3 +1252,14 @@ describe("t3modal mcp", () => {
     expect(extra.stderr()).toBe('Unknown mcp command "headers --json". Run "t3modal mcp" or "t3modal mcp headers".\n');
   });
 });
+
+/** Writes a committed capture with stand-in parts, as the store keeps it. */
+function writeSampleCapture(stateDir: string, machineId: string, sequence: number): void {
+  writePendingCapture(stateDir, {
+    machineId,
+    sequence,
+    capturedAt: 1,
+    parts: { descriptor: {}, config: {}, shell: {}, lifecycle: [], authAccess: {}, terminalMetadata: {} } as unknown as CaptureParts,
+    threads: [],
+  }).commit();
+}

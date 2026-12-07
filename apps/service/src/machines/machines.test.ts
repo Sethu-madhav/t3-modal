@@ -52,6 +52,8 @@ import {
   MachineStartingError,
   MachineValidationError,
   ResizeQueuedError,
+  type CaptureRequest,
+  type RuntimeCaptures,
   SETTLED_POLL_MS,
   TRANSITION_POLL_MS,
   stripConnectUrl,
@@ -324,6 +326,8 @@ class FakeDaemon implements DaemonClient {
   provisionHandler?: (target: DaemonTarget, req: ProvisionOptions) => Promise<ProvisionAnswer>;
   activityHandler?: (target: DaemonTarget) => Promise<DaemonStatus>;
   drainHandler?: (target: DaemonTarget, opts: DrainOptions) => Promise<DaemonStatus>;
+  sleepAckHandler?: (target: DaemonTarget, sequence: number) => Promise<"acked" | "stale">;
+  sleepAckCalls: number[] = [];
   t3EnvHandler?: (target: T3Target) => Promise<T3EnvironmentDescriptor>;
 
   provisionCalls: ProvisionOptions[] = [];
@@ -358,10 +362,73 @@ class FakeDaemon implements DaemonClient {
     return makeDaemonStatus({ phase: "draining" });
   }
 
+  async sleepAck(target: DaemonTarget, sequence: number): Promise<"acked" | "stale"> {
+    this.sleepAckCalls.push(sequence);
+    if (this.sleepAckHandler) return this.sleepAckHandler(target, sequence);
+    return "acked";
+  }
+
   async t3Environment(target: T3Target): Promise<T3EnvironmentDescriptor> {
     if (this.t3EnvHandler) return this.t3EnvHandler(target);
     return { environmentId: "env_1" };
   }
+}
+
+/** One capture the runtime started, which the test finishes by hand. */
+type FakeCaptureRun = CaptureRequest & {
+  finish(): void;
+  fail(err?: Error): void;
+};
+
+/** Captures that run until the test finishes them, and record what happened in order. */
+class FakeCaptures implements RuntimeCaptures {
+  runs: FakeCaptureRun[] = [];
+  events: string[] = [];
+  committed = new Map<string, number>();
+  removed: string[] = [];
+
+  private resolvers: Array<(pending: { bytes: number; commit(): void; discard(): void }) => void> = [];
+
+  /** Ends run `index` with this pending capture. */
+  resolveWith(index: number, pending: { bytes: number; commit(): void; discard(): void }): void {
+    this.resolvers[index]!(pending);
+  }
+
+  run(req: CaptureRequest) {
+    return new Promise<{ bytes: number; commit(): void; discard(): void }>((resolve, reject) => {
+      this.resolvers.push(resolve);
+      this.runs.push({
+        ...req,
+        finish: () =>
+          resolve({
+            bytes: 10,
+            commit: () => {
+              this.events.push(`commit ${req.sequence}`);
+              this.committed.set(req.machine.id, req.sequence);
+            },
+            discard: () => this.events.push(`discard ${req.sequence}`),
+          }),
+        fail: (err = new Error("capture failed")) => reject(err),
+      });
+    });
+  }
+
+  sequenceCalls: string[] = [];
+
+  sequence(machineId: string): number | null {
+    this.sequenceCalls.push(machineId);
+    return this.committed.get(machineId) ?? null;
+  }
+
+  remove(machineId: string): void {
+    this.removed.push(machineId);
+    this.committed.delete(machineId);
+  }
+}
+
+/** Lets the runtime's background capture work run. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 5; i++) await Bun.sleep(0);
 }
 
 type FakeTimer = { id: number; delayMs: number; fn: () => void; cleared: boolean };
@@ -2117,6 +2184,473 @@ describe("MachineRuntime", () => {
       expect(retriedResize.size).toBe("large");
       expect(retriedResize.sandboxId).toBe("sb-r500-new");
       expect(resizePolls).toBe(2);
+    });
+  });
+
+  describe("capture at a drain", () => {
+    let captures: FakeCaptures;
+
+    beforeEach(() => {
+      captures = new FakeCaptures();
+      daemon.sleepAckHandler = async (_target, sequence) => {
+        captures.events.push(`ack ${sequence}`);
+        return "acked";
+      };
+    });
+
+    const draining = (sequence: number) =>
+      makeDaemonStatus({ phase: "draining", drain: { sequence, mode: "disk", wakeAfter: false, startedAt: 0, deadlineAt: 0, acked: false } });
+
+    /** One daemon poll, and the capture work it starts. */
+    async function poll(runtime: MachineRuntime): Promise<void> {
+      await runtime.pollDaemonsOnce();
+      await settle();
+    }
+
+    /** A running machine whose daemon reports `status` at the next poll. */
+    async function runningMachine(runtime: MachineRuntime) {
+      const created = await runtime.create({ name: "dev" });
+      return created;
+    }
+
+    test("draining seen by a daemon poll starts 1 capture, and later polls of the same sequence start none", async () => {
+      const runtime = makeRuntime({ captures });
+      const created = await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      await poll(runtime);
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "quiescing", drain: draining(5).drain! });
+      await poll(runtime);
+      expect(captures.runs).toHaveLength(1);
+      const run = captures.runs[0]!;
+      expect(run.machine).toEqual({ id: created.id, name: "dev" });
+      expect(run.sequence).toBe(5);
+      expect(run.deadlineAt).toBe(now + 20_000);
+      expect(run.upstream.endpoint.url).toBe("https://t3-1.modal.host");
+      expect(run.signal.aborted).toBe(false);
+    });
+
+    test("t3modal sleep starts the capture from the drain's answer", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.drainHandler = async () => draining(9);
+      cloud.onStatus = async (id) => {
+        const m = cloud.machines.get(id)!;
+        if (captures.runs.length === 0) return m;
+        const stopped: ControllerMachine = { ...m, power: "stopped", sandboxId: null, endpoints: null, stoppedAt: now };
+        cloud.machines.set(id, stopped);
+        return stopped;
+      };
+      // The sleep's own daemon polls say quiescing, which never starts a capture, so only the drain's answer can.
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "quiescing", drain: draining(9).drain! });
+      await runtime.sleep("dev");
+      await settle();
+      expect(captures.runs.map((r) => r.sequence)).toEqual([9]);
+    });
+
+    test("a saved capture acks its sequence, and is committed after the ack", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      expect(captures.events).toEqual([]);
+      captures.runs[0]!.finish();
+      await settle();
+      expect(captures.events).toEqual(["ack 5", "commit 5"]);
+    });
+
+    test("a failed capture sends no ack and commits nothing", async () => {
+      const logs: string[] = [];
+      const runtime = makeRuntime({ captures, log: (line) => logs.push(line) });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      captures.runs[0]!.fail();
+      await settle();
+      expect(daemon.sleepAckCalls).toEqual([]);
+      expect(captures.events).toEqual([]);
+    });
+
+    test("an ack the daemon refuses as stale_sequence discards the new capture and keeps the old one", async () => {
+      const runtime = makeRuntime({ captures });
+      const created = await runningMachine(runtime);
+      captures.committed.set(created.id, 4);
+      daemon.sleepAckHandler = async (_target, sequence) => {
+        captures.events.push(`ack ${sequence}`);
+        return "stale";
+      };
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      captures.runs[0]!.finish();
+      await settle();
+      expect(captures.events).toEqual(["ack 5", "discard 5"]);
+      expect(captures.sequence(created.id)).toBe(4);
+    });
+
+    test("an ack that gets no answer still commits, since the controller's acked flag decides freshness", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.sleepAckHandler = async () => {
+        throw new DaemonError(502, "unreachable", "no answer");
+      };
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      captures.runs[0]!.finish();
+      await settle();
+      expect(captures.events).toEqual(["commit 5"]);
+    });
+
+    test("a cancelled drain aborts the running capture, which then sends no ack", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "active", drain: null });
+      await poll(runtime);
+      const run = captures.runs[0]!;
+      expect(run.signal.aborted).toBe(true);
+      run.finish();
+      await settle();
+      expect(captures.events).toEqual(["discard 5"]);
+      expect(daemon.sleepAckCalls).toEqual([]);
+    });
+
+    test("a drain with a new sequence aborts the old capture, and starts the new one once the old one settles", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      daemon.statusHandler = async () => draining(6);
+      await poll(runtime);
+      expect(captures.runs.map((r) => [r.sequence, r.signal.aborted])).toEqual([[5, true]]);
+      captures.runs[0]!.finish();
+      await settle();
+      expect(captures.runs.map((r) => [r.sequence, r.signal.aborted])).toEqual([
+        [5, true],
+        [6, false],
+      ]);
+      captures.runs[1]!.finish();
+      await settle();
+      expect(captures.events).toEqual(["discard 5", "ack 6", "commit 6"]);
+      expect(daemon.sleepAckCalls).toEqual([6]);
+    });
+
+    test("a third drain waits for the second capture too, after the first one settled", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      daemon.statusHandler = async () => draining(6);
+      await poll(runtime);
+      captures.runs[0]!.finish();
+      await settle();
+      daemon.statusHandler = async () => draining(7);
+      await poll(runtime);
+      expect(captures.runs.map((r) => r.sequence)).toEqual([5, 6]);
+      captures.runs[1]!.finish();
+      await settle();
+      expect(captures.runs.map((r) => [r.sequence, r.signal.aborted])).toEqual([
+        [5, true],
+        [6, true],
+        [7, false],
+      ]);
+    });
+
+    test("a late answer with no drain aborts the capture, and a later draining sighting restarts it within the first 20 s", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      const seen = now;
+      // A status the daemon answered just before the drain, which arrives after the drain's answer.
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "active", drain: null });
+      await poll(runtime);
+      expect(captures.runs[0]!.signal.aborted).toBe(true);
+      now += 3_000;
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      captures.runs[0]!.finish();
+      await settle();
+      expect(captures.runs.map((r) => [r.sequence, r.signal.aborted, r.deadlineAt])).toEqual([
+        [5, true, seen + 20_000],
+        [5, false, seen + 20_000],
+      ]);
+      captures.runs[1]!.finish();
+      await settle();
+      expect(captures.events).toEqual(["discard 5", "ack 5", "commit 5"]);
+    });
+
+    test("a late draining answer for a sequence the daemon has left behind starts no capture", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "quiescing", drain: draining(6).drain! });
+      await poll(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      captures.runs[0]!.finish();
+      await settle();
+      expect(captures.runs.map((r) => r.sequence)).toEqual([5]);
+    });
+
+    test("a new drain sequence gets its own 20 s, not an aborted one's", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "active", drain: null });
+      await poll(runtime);
+      now += 60_000;
+      daemon.statusHandler = async () => draining(6);
+      await poll(runtime);
+      captures.runs[0]!.finish();
+      await settle();
+      expect(captures.runs[1]!.deadlineAt).toBe(now + 20_000);
+    });
+
+    test("a resize starts the capture from the drain's answer", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.drainHandler = async () => draining(11);
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "active", busy: true });
+      await runtime.resize("dev", "large");
+      await settle();
+      expect(captures.runs.map((r) => r.sequence)).toEqual([11]);
+    });
+
+    test("a sleep that waits for the stop starts the capture from the daemon status it reads", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      // The drain's own answer is past draining, so only the wait's status can start the capture.
+      daemon.drainHandler = async () => makeDaemonStatus({ phase: "quiescing", drain: draining(9).drain! });
+      daemon.statusHandler = async () => draining(9);
+      cloud.onStatus = async (id) => {
+        const m = cloud.machines.get(id)!;
+        if (captures.runs.length === 0) return m;
+        const stopped: ControllerMachine = { ...m, power: "stopped", sandboxId: null, endpoints: null, stoppedAt: now };
+        cloud.machines.set(id, stopped);
+        return stopped;
+      };
+      await runtime.sleep("dev");
+      await settle();
+      expect(captures.runs.map((r) => r.sequence)).toEqual([9]);
+    });
+
+    test("the runtime reads each machine's capture sequence from disk once, and keeps it from its own commits", async () => {
+      const runtime = makeRuntime({ captures });
+      const created = await runningMachine(runtime);
+      runtime.list();
+      runtime.list();
+      runtime.get("dev");
+      expect(captures.sequenceCalls).toEqual([created.id]);
+      expect(runtime.get("dev").capture).toBe("none");
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      captures.runs[0]!.finish();
+      await settle();
+      expect(captures.events).toEqual(["ack 5", "commit 5"]);
+      expect(runtime.get("dev").capture).toBe("stale");
+      expect(captures.sequenceCalls).toEqual([created.id]);
+    });
+
+    test("a commit that fails leaves the runtime's capture sequence as it was", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      expect(runtime.get("dev").capture).toBe("none");
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      captures.resolveWith(0, { bytes: 1, commit: () => { throw new Error("disk full"); }, discard: () => {} });
+      await settle();
+      expect(runtime.get("dev").capture).toBe("none");
+    });
+
+    test("a new drain's capture starts after an old capture that failed", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      daemon.statusHandler = async () => draining(6);
+      await poll(runtime);
+      captures.runs[0]!.fail();
+      await settle();
+      expect(captures.runs.map((r) => r.sequence)).toEqual([5, 6]);
+    });
+
+    test("a waiting capture keeps the budget from when the laptop saw its drain", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      const seen = now;
+      daemon.statusHandler = async () => draining(6);
+      await poll(runtime);
+      now += 3_000;
+      captures.runs[0]!.finish();
+      await settle();
+      expect(captures.runs[1]!.deadlineAt).toBe(seen + 20_000);
+    });
+
+    test("a third drain aborts a capture still waiting for the first, which then never runs", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      daemon.statusHandler = async () => draining(6);
+      await poll(runtime);
+      daemon.statusHandler = async () => draining(7);
+      await poll(runtime);
+      captures.runs[0]!.finish();
+      await settle();
+      expect(captures.runs.map((r) => [r.sequence, r.signal.aborted])).toEqual([
+        [5, true],
+        [7, false],
+      ]);
+    });
+
+    test("deleting a machine aborts a capture still waiting for an old one, which then never runs", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      daemon.statusHandler = async () => draining(6);
+      await poll(runtime);
+      await runtime.delete("dev");
+      captures.runs[0]!.finish();
+      await settle();
+      expect(captures.runs.map((r) => r.sequence)).toEqual([5]);
+    });
+
+    test("a capture that finishes after the daemon left draining for the same sleep still acks and commits", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "stopping", drain: draining(5).drain! });
+      await poll(runtime);
+      expect(captures.runs[0]!.signal.aborted).toBe(false);
+      captures.runs[0]!.finish();
+      await settle();
+      expect(captures.events).toEqual(["ack 5", "commit 5"]);
+    });
+
+    test("a drain seen first in quiescing starts no capture, since the daemon no longer waits for one", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "quiescing", drain: draining(5).drain! });
+      await poll(runtime);
+      expect(captures.runs).toEqual([]);
+    });
+
+    test("deleting a machine aborts its capture and removes its capture", async () => {
+      const runtime = makeRuntime({ captures });
+      const created = await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      await runtime.delete("dev", { anyway: true });
+      expect(captures.runs[0]!.signal.aborted).toBe(true);
+      expect(captures.removed).toEqual([created.id]);
+      captures.runs[0]!.finish();
+      await settle();
+      expect(captures.events).toEqual(["discard 5"]);
+      expect(daemon.sleepAckCalls).toEqual([]);
+    });
+
+    test("deleting a machine while the ack is on its way discards the capture", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      let answerAck!: () => void;
+      daemon.sleepAckHandler = (_target, sequence) =>
+        new Promise((resolve) => {
+          captures.events.push(`ack ${sequence}`);
+          answerAck = () => resolve("acked");
+        });
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      captures.runs[0]!.finish();
+      await settle();
+      await runtime.delete("dev", { anyway: true });
+      answerAck();
+      await settle();
+      expect(captures.events).toEqual(["ack 5", "discard 5"]);
+    });
+
+    test("a commit that fails discards the pending capture and logs the error's name only", async () => {
+      const logs: string[] = [];
+      const runtime = makeRuntime({ captures, log: (line) => logs.push(line) });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      // Finish with a pending capture whose commit throws, as a full disk would.
+      const failing = { bytes: 1, commit: () => { throw new Error("ENOSPC /private/path"); }, discard: () => captures.events.push("discard 5") };
+      captures.resolveWith(0, failing);
+      await settle();
+      expect(captures.events).toEqual(["ack 5", "discard 5"]);
+      expect(logs.some((line) => line.includes("dev") && line.includes("Error"))).toBe(true);
+      expect(logs.join("\n")).not.toContain("/private/path");
+    });
+
+    test("an old capture that ends after a newer one started never stops the newer one being aborted", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      daemon.statusHandler = async () => draining(6);
+      await poll(runtime);
+      captures.runs[0]!.finish();
+      await settle();
+      daemon.statusHandler = async () => makeDaemonStatus({ phase: "active", drain: null });
+      await poll(runtime);
+      expect(captures.runs[1]!.signal.aborted).toBe(true);
+    });
+
+    test("deleting a machine with no capture running still removes its capture", async () => {
+      const runtime = makeRuntime({ captures });
+      const created = await runningMachine(runtime);
+      await runtime.delete("dev", { anyway: true });
+      expect(captures.removed).toEqual([created.id]);
+    });
+
+    test("stopping the runtime's polling aborts a running capture", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      runtime.stopPolling();
+      expect(captures.runs[0]!.signal.aborted).toBe(true);
+    });
+
+    test("with the capture turned off for a test, a drain starts no capture", async () => {
+      const runtime = makeRuntime({ captures });
+      await runningMachine(runtime);
+      runtime.setCaptureEnabledForTest(false);
+      daemon.statusHandler = async () => draining(5);
+      await poll(runtime);
+      expect(captures.runs).toEqual([]);
+      runtime.setCaptureEnabledForTest(true);
+      await poll(runtime);
+      expect(captures.runs).toHaveLength(1);
+    });
+
+    test.each<[string, Partial<ControllerMachine>, number | null, "fresh" | "stale" | "none"]>([
+      ["fresh after an acked sleep at its sequence", { power: "stopped", lastSleep: { sequence: 5, acked: true }, lastSleepOpId: "op_1" }, 5, "fresh"],
+      ["stale when the sleep wasn't acked", { power: "stopped", lastSleep: { sequence: 5, acked: false }, lastSleepOpId: "op_1" }, 5, "stale"],
+      ["stale while the machine runs", { power: "running", lastSleep: { sequence: 5, acked: true }, lastSleepOpId: "op_1" }, 5, "stale"],
+      ["none without a capture", { power: "stopped", lastSleep: { sequence: 5, acked: true }, lastSleepOpId: "op_1" }, null, "none"],
+    ])("a machine's view says its capture is %s", async (_why, controller, sequence, expected) => {
+      const created = await runningMachine(makeRuntime({ captures }));
+      if (sequence !== null) captures.committed.set(created.id, sequence);
+      cloud.machines.set(created.id, { ...cloud.machines.get(created.id)!, ...controller });
+      // A runtime started after the capture was saved, as after a restart, reads it from disk.
+      const runtime = makeRuntime({ captures });
+      await runtime.pollControllerOnce();
+      expect(runtime.get("dev").capture).toBe(expected);
+    });
+
+    test("a runtime without captures shows none", async () => {
+      const runtime = makeRuntime();
+      await runningMachine(runtime);
+      expect(runtime.get("dev").capture).toBe("none");
     });
   });
 });
