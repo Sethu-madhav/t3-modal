@@ -27,7 +27,33 @@ export type FakeT3Options = {
   ticketUses?: boolean;
   /** Ticket answers wait for this, so a test can act while the proxy's socket is still opening. */
   ticketGate?: Promise<void>;
+  /** Makes T3 refuse every ticket with its own auth error and this status. */
+  ticketRefusal?: number;
+  /** When set, /ws speaks Effect RPC and answers these streams. Otherwise sockets only record frames. */
+  rpc?: FakeRpc;
+  /** The answer to GET /api/orchestration/shell. */
+  shell?: unknown;
+  /** The shell's status, 200 by default. */
+  shellStatus?: number;
+  /** How long the shell takes to answer. A request the client cancels meanwhile lands in `cancelled`. */
+  shellDelayMs?: number;
 };
+
+/**
+ * The RPC streams the fake answers on /ws, as T3 v0.1.10 does: each item goes as its own Chunk,
+ * the next waits for the client's Ack, and the stream then stays open until an Interrupt.
+ */
+export type FakeRpc = {
+  /** The items of each stream method, by its tag. A tag not here fails with a defect-free Exit. */
+  streams: Record<string, (payload: Record<string, unknown>) => unknown[] | undefined>;
+  /** How long each stream waits before its first chunk, by tag. */
+  delayMs?: (tag: string, payload: Record<string, unknown>) => number;
+  /** Sends every message inside a JSON array, as Effect RPC may batch them. */
+  batch?: boolean;
+};
+
+/** One RPC request the fake received on /ws. */
+export type FakeRpcRequest = { id: string; tag: string; payload: Record<string, unknown>; headers: unknown };
 
 export type RecordedRequest = {
   method: string;
@@ -54,6 +80,14 @@ export type FakeT3 = {
   readonly sockets: FakeSocket[];
   /** The `use` of each ticket issued, with "bare" for the path without one. */
   readonly ticketUses: string[];
+  /** RPC requests received on /ws when `rpc` is set, in order. */
+  readonly rpcRequests: FakeRpcRequest[];
+  /** RPC frames other than requests that the fake received, as `<_tag> <requestId>`. */
+  readonly rpcControl: string[];
+  /** Paths of requests the client cancelled before the fake answered. */
+  readonly cancelled: string[];
+  /** The most subscribeThread streams that were open at once. */
+  readonly maxOpenThreadStreams: number;
   /** Resolves when the next socket opens. */
   nextSocket(): Promise<FakeSocket>;
   stop(): void;
@@ -62,9 +96,21 @@ export type FakeT3 = {
 /** The ticket answer as JSON carries it. T3's HTTP API writes `expiresAt` as an ISO string. */
 type TicketWire = Omit<typeof AuthWebSocketTicketResult.Encoded, "expiresAt"> & { expiresAt: string };
 
-type SocketData = { socket: FakeSocket; closed: (value: { code: number; reason: string }) => void };
+type SocketData = {
+  socket: FakeSocket;
+  closed: (value: { code: number; reason: string }) => void;
+  /** Open RPC streams on this socket, by request id. */
+  streams: Map<string, FakeStream>;
+};
+
+type FakeStream = { tag: string; items: unknown[]; next: number; timer: ReturnType<typeof setTimeout> | null };
+
+const SUBSCRIBE_THREAD = "orchestration.subscribeThread";
 
 export const FAKE_T3_LABEL = "fake-t3-host";
+
+/** T3's own answer to a bad bearer token, as v0.1.10 writes it. */
+export const T3_AUTH_INVALID = { _tag: "EnvironmentAuthInvalidError", code: "auth_invalid", reason: "invalid_credential", traceId: "fake-trace" };
 
 export function startFakeT3(opts: FakeT3Options): FakeT3 {
   const requests: RecordedRequest[] = [];
@@ -74,6 +120,72 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
   const socketWaiters: Array<(socket: FakeSocket) => void> = [];
   let ticketSeq = 0;
   const environmentId = opts.environmentId ?? "env_fake";
+  const rpcRequests: FakeRpcRequest[] = [];
+  const cancelled: string[] = [];
+  const rpcControl: string[] = [];
+  let openThreadStreams = 0;
+  let maxOpenThreadStreams = 0;
+
+  const sendChunk = (ws: ServerWebSocket<SocketData>, id: string, stream: FakeStream): void => {
+    if (stream.next >= stream.items.length) return;
+    const chunk = { _tag: "Chunk", requestId: id, values: [stream.items[stream.next]] };
+    ws.send(JSON.stringify(opts.rpc?.batch ? [chunk] : chunk));
+    stream.next += 1;
+  };
+  const endStream = (ws: ServerWebSocket<SocketData>, id: string): void => {
+    const stream = ws.data.streams.get(id);
+    if (stream === undefined) return;
+    if (stream.timer !== null) clearTimeout(stream.timer);
+    ws.data.streams.delete(id);
+    if (stream.tag === SUBSCRIBE_THREAD) openThreadStreams -= 1;
+  };
+  /** Answers one Effect RPC message from the client. */
+  const answerRpc = (ws: ServerWebSocket<SocketData>, message: Record<string, unknown>): void => {
+    const rpc = opts.rpc!;
+    const id = String(message.id ?? message.requestId ?? "");
+    switch (message._tag) {
+      case "Request": {
+        const tag = String(message.tag);
+        const payload = (message.payload ?? {}) as Record<string, unknown>;
+        rpcRequests.push({ id, tag, payload, headers: message.headers });
+        const items = rpc.streams[tag]?.(payload);
+        if (items === undefined) {
+          ws.send(JSON.stringify({ _tag: "Exit", requestId: id, exit: { _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "FakeNotFound" } }] } }));
+          return;
+        }
+        const stream: FakeStream = { tag, items, next: 0, timer: null };
+        ws.data.streams.set(id, stream);
+        if (tag === SUBSCRIBE_THREAD) {
+          openThreadStreams += 1;
+          maxOpenThreadStreams = Math.max(maxOpenThreadStreams, openThreadStreams);
+        }
+        const delay = rpc.delayMs?.(tag, payload) ?? 0;
+        stream.timer = setTimeout(() => {
+          stream.timer = null;
+          sendChunk(ws, id, stream);
+        }, delay);
+        return;
+      }
+      case "Ack": {
+        rpcControl.push(`Ack ${id}`);
+        const stream = ws.data.streams.get(id);
+        if (stream !== undefined) sendChunk(ws, id, stream);
+        return;
+      }
+      case "Interrupt": {
+        rpcControl.push(`Interrupt ${id}`);
+        if (!ws.data.streams.has(id)) return;
+        endStream(ws, id);
+        ws.send(JSON.stringify({ _tag: "Exit", requestId: id, exit: { _tag: "Failure", cause: [{ _tag: "Interrupt" }] } }));
+        return;
+      }
+      case "Ping":
+        ws.send(JSON.stringify({ _tag: "Pong" }));
+        return;
+      default:
+        rpcControl.push(`${String(message._tag)} ${id}`);
+    }
+  };
 
   const cookies = (): Array<[string, string]> => [
     ["Set-Cookie", `_modal_connect_token=${opts.connectToken}; Path=/; HttpOnly; Secure`],
@@ -121,7 +233,7 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
           close: () => {},
           closed: closedPromise,
         };
-        if (self.upgrade(req, { data: { socket, closed } })) {
+        if (self.upgrade(req, { data: { socket, closed, streams: new Map() } })) {
           return undefined;
         }
         return json(400, { error: "upgrade_failed" });
@@ -140,18 +252,15 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
       }
 
       if (!authorized(req)) {
-        // T3's own answer to a bad bearer token, as v0.1.10 writes it.
-        return json(401, {
-          _tag: "EnvironmentAuthInvalidError",
-          code: "auth_invalid",
-          reason: "invalid_credential",
-          traceId: "fake-trace",
-        });
+        return json(401, T3_AUTH_INVALID);
       }
 
       const ticketMatch = /^\/api\/auth\/websocket-ticket(?:\/(rpc|media))?$/.exec(url.pathname);
       if (req.method === "POST" && ticketMatch !== null && ticketMatch[1] !== undefined && opts.ticketUses === false) {
         return json(404, { error: "not_found" });
+      }
+      if (req.method === "POST" && ticketMatch !== null && opts.ticketRefusal !== undefined) {
+        return json(opts.ticketRefusal, T3_AUTH_INVALID);
       }
       if (req.method === "POST" && ticketMatch !== null) {
         await opts.ticketGate;
@@ -164,6 +273,23 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
         };
         return json(200, result);
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/orchestration/shell" && opts.shell !== undefined) {
+        if (req.headers.get("x-t3-orchestration-protocol") !== "2") {
+          return json(400, { _tag: "EnvironmentRequestInvalidError", message: "missing orchestration protocol" });
+        }
+        if (opts.shellDelayMs !== undefined) {
+          const gone = await Promise.race([
+            Bun.sleep(opts.shellDelayMs).then(() => false),
+            new Promise<boolean>((resolve) => req.signal.addEventListener("abort", () => resolve(true), { once: true })),
+          ]);
+          if (gone) {
+            cancelled.push(url.pathname);
+            return new Response(null, { status: 499 });
+          }
+        }
+        return json(opts.shellStatus ?? 200, opts.shell);
       }
 
       if (req.method === "GET" && url.pathname === "/api/auth/session") {
@@ -234,8 +360,13 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
       },
       message(ws, message) {
         ws.data.socket.received.push(typeof message === "string" ? message : new Uint8Array(message));
+        if (opts.rpc !== undefined && ws.data.socket.path === "/ws" && typeof message === "string") {
+          const parsed = JSON.parse(message) as Record<string, unknown> | Array<Record<string, unknown>>;
+          for (const one of Array.isArray(parsed) ? parsed : [parsed]) answerRpc(ws, one);
+        }
       },
       close(ws, code, reason) {
+        for (const id of [...ws.data.streams.keys()]) endStream(ws, id);
         ws.data.closed({ code, reason });
       },
     },
@@ -246,6 +377,12 @@ export function startFakeT3(opts: FakeT3Options): FakeT3 {
     requests,
     sockets,
     ticketUses,
+    rpcRequests,
+    rpcControl,
+    cancelled,
+    get maxOpenThreadStreams() {
+      return maxOpenThreadStreams;
+    },
     nextSocket() {
       return new Promise((resolve) => socketWaiters.push(resolve));
     },

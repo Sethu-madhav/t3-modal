@@ -1,0 +1,221 @@
+/**
+ * The capture on disk, and whether it is fresh (implementation.md §10.4). A capture lives in
+ * `<stateDir>/captures/<machineId>/`, holding `capture.json` and `threads/<threadId>.json`.
+ */
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { join } from "node:path";
+import type {
+  AuthAccessStreamSnapshotEvent,
+  ExecutionEnvironmentDescriptor,
+  OrchestrationV2ShellHttpSnapshot,
+  OrchestrationV2ThreadStreamItem,
+  ServerConfigStreamSnapshotEvent,
+  ServerLifecycleStreamEvent,
+  TerminalMetadataStreamEvent,
+} from "@t3tools/contracts";
+import type { ControllerMachine } from "@t3modal/shared";
+
+const CAPTURE_VERSION = 1;
+const MACHINE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** T3's answers to the 6 connect calls a capture holds besides its threads, as T3 sent them. */
+export type CaptureParts = {
+  /** `GET /.well-known/t3/environment`, with T3's own label. */
+  descriptor: typeof ExecutionEnvironmentDescriptor.Encoded;
+  /** The first `subscribeServerConfig` item, without `directEndpoints`. */
+  config: typeof ServerConfigStreamSnapshotEvent.Encoded;
+  /** `GET /api/orchestration/shell`, with its `snapshotSequence`. */
+  shell: typeof OrchestrationV2ShellHttpSnapshot.Encoded;
+  /** The `subscribeServerLifecycle` events up to and including `ready`. */
+  lifecycle: Array<typeof ServerLifecycleStreamEvent.Encoded>;
+  /** The first `subscribeAuthAccess` item. */
+  authAccess: typeof AuthAccessStreamSnapshotEvent.Encoded;
+  /** The first `subscribeTerminalMetadata` item. */
+  terminalMetadata: Extract<typeof TerminalMetadataStreamEvent.Encoded, { type: "snapshot" }>;
+};
+
+/** One thread's `subscribeThread` items up to and including `synchronized`, as T3 sent them. */
+export type CapturedThread = {
+  threadId: string;
+  items: Array<typeof OrchestrationV2ThreadStreamItem.Encoded>;
+};
+
+/** What the laptop saved of a machine's T3 environment during one drain. */
+export type Capture = {
+  machineId: string;
+  /** The daemon's sleep sequence of the drain this capture was made in. */
+  sequence: number;
+  /** When the capture finished, in ms since epoch on the laptop's clock. Freshness never reads it. */
+  capturedAt: number;
+  parts: CaptureParts;
+  /** The threads in the order they were picked, most recently updated first. */
+  threads: CapturedThread[];
+};
+
+/** A capture written in full to `<machineId>.tmp/`, waiting for the daemon's answer to the ack. */
+export type PendingCapture = {
+  /** The bytes written, for the log. */
+  readonly bytes: number;
+  /** Replaces the machine's capture with this one. */
+  commit(): void;
+  /** Deletes this capture and keeps the old one. */
+  discard(): void;
+};
+
+type CaptureFile = {
+  version: number;
+  machineId: string;
+  sequence: number;
+  capturedAt: number;
+  parts: CaptureParts;
+  threadIds: string[];
+};
+
+const PART_NAMES = ["descriptor", "config", "shell", "lifecycle", "authAccess", "terminalMetadata"] as const;
+
+function capturesDir(stateDir: string): string {
+  return join(stateDir, "captures");
+}
+
+function captureDir(stateDir: string, machineId: string, suffix = ""): string {
+  if (!MACHINE_ID_RE.test(machineId)) {
+    throw new Error(`machine id ${JSON.stringify(machineId)} can't name a capture folder`);
+  }
+  return join(capturesDir(stateDir), machineId + suffix);
+}
+
+/** A thread id as a file name. Escaping `/` keeps every file inside the threads folder. */
+function threadFileName(threadId: string): string {
+  return `${encodeURIComponent(threadId)}.json`;
+}
+
+/** Writes and fsyncs a file only its owner can read. */
+function writeOwnerOnly(path: string, text: string): number {
+  const fd = openSync(path, "wx", 0o600);
+  try {
+    const bytes = Buffer.from(text, "utf8");
+    writeSync(fd, bytes);
+    fsyncSync(fd);
+    return bytes.byteLength;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Flushes a folder's entries, so a rename or a new file in it survives a crash. */
+function fsyncDir(path: string): void {
+  const fd = openSync(path, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Writes the capture to `captures/<machineId>.tmp/` and fsyncs every file, after deleting any
+ * leftover `.tmp` folder. Nothing reads it until `commit()`.
+ */
+export function writePendingCapture(stateDir: string, capture: Capture): PendingCapture {
+  const tmp = captureDir(stateDir, capture.machineId, ".tmp");
+  mkdirSync(capturesDir(stateDir), { recursive: true, mode: 0o700 });
+  rmSync(tmp, { recursive: true, force: true });
+  mkdirSync(join(tmp, "threads"), { recursive: true, mode: 0o700 });
+  let bytes = 0;
+  for (const thread of capture.threads) {
+    bytes += writeOwnerOnly(join(tmp, "threads", threadFileName(thread.threadId)), JSON.stringify(thread));
+  }
+  const file: CaptureFile = {
+    version: CAPTURE_VERSION,
+    machineId: capture.machineId,
+    sequence: capture.sequence,
+    capturedAt: capture.capturedAt,
+    parts: capture.parts,
+    threadIds: capture.threads.map((t) => t.threadId),
+  };
+  bytes += writeOwnerOnly(join(tmp, "capture.json"), JSON.stringify(file));
+  fsyncDir(join(tmp, "threads"));
+  fsyncDir(tmp);
+  let settled = false;
+  return {
+    bytes,
+    commit() {
+      if (settled) return;
+      settled = true;
+      const final = captureDir(stateDir, capture.machineId);
+      const old = captureDir(stateDir, capture.machineId, ".old");
+      // A folder can't be renamed over a full one, so the old capture moves aside first. Both renames
+      // run in one synchronous step, so nothing else in the service reads between them.
+      rmSync(old, { recursive: true, force: true });
+      if (existsSync(final)) renameSync(final, old);
+      renameSync(tmp, final);
+      fsyncDir(capturesDir(stateDir));
+      rmSync(old, { recursive: true, force: true });
+    },
+    discard() {
+      if (settled) return;
+      settled = true;
+      rmSync(tmp, { recursive: true, force: true });
+    },
+  };
+}
+
+/** The machine's committed capture, or null when it has none or it can't be read whole. */
+export function readCapture(stateDir: string, machineId: string): Capture | null {
+  const folder = captureDir(stateDir, machineId);
+  try {
+    const file = JSON.parse(readFileSync(join(folder, "capture.json"), "utf8")) as Partial<CaptureFile> | null;
+    if (
+      file === null ||
+      typeof file !== "object" ||
+      file.version !== CAPTURE_VERSION ||
+      file.machineId !== machineId ||
+      !Number.isSafeInteger(file.sequence) ||
+      (file.sequence as number) < 1 ||
+      typeof file.capturedAt !== "number" ||
+      typeof file.parts !== "object" ||
+      file.parts === null ||
+      PART_NAMES.some((name) => (file.parts as Record<string, unknown>)[name] == null)
+    ) {
+      return null;
+    }
+    const threads: CapturedThread[] = [];
+    // A thread list that isn't a list of the files' ids fails below: no such file, or another thread in it.
+    for (const threadId of file.threadIds as string[]) {
+      const thread = JSON.parse(readFileSync(join(folder, "threads", threadFileName(threadId)), "utf8")) as Partial<CapturedThread> | null;
+      if (thread === null || typeof thread !== "object" || thread.threadId !== threadId || !Array.isArray(thread.items)) {
+        return null;
+      }
+      threads.push({ threadId, items: thread.items });
+    }
+    return { machineId, sequence: file.sequence as number, capturedAt: file.capturedAt, parts: file.parts, threads };
+  } catch {
+    return null;
+  }
+}
+
+/** Deletes the machine's capture and any capture still being written. */
+export function removeCapture(stateDir: string, machineId: string): void {
+  for (const suffix of ["", ".tmp", ".old"]) {
+    rmSync(captureDir(stateDir, machineId, suffix), { recursive: true, force: true });
+  }
+}
+
+/** Whether the capture on disk answers for the machine as it is now. */
+export type CaptureFreshness = "fresh" | "stale" | "none";
+
+/** What freshness needs from the controller's view of the machine. */
+export type FreshnessMachine = Pick<ControllerMachine, "power" | "lastSleep" | "lastSleepOpId">;
+
+/**
+ * A capture is fresh only when the controller reports the machine stopped by a committed sleep
+ * (`lastSleepOpId` set) whose sequence is the capture's and which the laptop acked. No clocks are
+ * compared. A takeover or a crash ends the sandbox without a sleep and clears `lastSleepOpId`.
+ */
+export function captureFreshness(capture: { sequence: number } | null, machine: FreshnessMachine | null): CaptureFreshness {
+  if (capture === null) return "none";
+  if (machine === null || machine.power !== "stopped") return "stale";
+  const last = machine.lastSleep;
+  if (last === undefined || last === null || last.sequence !== capture.sequence || !last.acked) return "stale";
+  return machine.lastSleepOpId ? "fresh" : "stale";
+}

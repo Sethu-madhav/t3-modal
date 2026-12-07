@@ -31,6 +31,9 @@ export type ImageRecord = {
   takenAt: number;
 };
 
+/** A sleep the controller committed: the daemon's sequence for it, and whether the laptop acked a capture. */
+export type LastSleep = { sequence: number; acked: boolean };
+
 /** Controller view of one machine from GET /machines/{id}, GET /machines, wake, endpoints and terminate. */
 export type ControllerMachine = {
   id: string;
@@ -54,6 +57,8 @@ export type ControllerMachine = {
   rolloverAt?: number | null;
   startedAt?: number;
   pendingSize?: Size | null;
+  /** The sequence of the last committed sleep and whether the laptop acked its capture (§10.4). */
+  lastSleep?: LastSleep | null;
   lastSleepOpId?: string | null;
   t3Version?: string;
   /** Whether a fresh boot reruns the recorded terminal commands (§4.4). Absent from older controllers. */

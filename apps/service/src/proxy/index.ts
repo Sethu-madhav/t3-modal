@@ -124,7 +124,49 @@ type ClientSocketData = {
   pendingBytes: number;
   /** Set once T3 Code's socket closes, so a late upstream closes at once. */
   closed: boolean;
+  /** The RPC methods T3 Code called on this socket, in first-seen order, for the call log. */
+  methods: Set<string>;
 };
+
+/**
+ * The words of T3 v0.1.10's routes, from the paths in its contracts' `environmentHttp.ts`, plus
+ * its socket and attachment paths. The call log keeps these and writes every other segment as
+ * `:id`, so a word missing here only shows as `:id` and no id ever reaches the log.
+ */
+const ROUTE_WORDS = new Set(
+  (
+    ".well-known acceleration api approval approve attachments auth authorize bounded browser-session cancel client " +
+    "clients cloud connect connect-devices decision devices diff download environment environment-links environments " +
+    "guest health history hooks key keys link link-proof link-state mcp media mint-credential mobile model-unload-timeout " +
+    "models mutate oauth oauth-authorization-server oauth-protected-resource observe openrouter orchestration " +
+    "pairing-links pairing-token post-process preferences prepare projects pull-requests reachability register " +
+    "relay-config remove revoke revoke-others rpc select session shell status t3 t3-connect t3chat-link " +
+    "t3chat-link-requests threads token transcribe transcript tunnel unlink v1 v2 voice wake websocket-ticket ws"
+  ).split(" "),
+);
+
+/** The path with every segment that isn't one of T3's route words written as `:id`. */
+export function loggedPath(path: string): string {
+  return path
+    .split("/")
+    .map((segment) => (segment === "" || ROUTE_WORDS.has(segment) ? segment : ":id"))
+    .join("/");
+}
+
+/** Adds the method of each RPC request in a frame from T3 Code. Pings, acks and other frames add nothing. */
+function noteMethods(frame: string, methods: Set<string>): void {
+  if (!frame.includes('"Request"')) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(frame);
+  } catch {
+    return;
+  }
+  for (const message of Array.isArray(parsed) ? parsed : [parsed]) {
+    const { _tag, tag } = (message ?? {}) as { _tag?: unknown; tag?: unknown };
+    if (_tag === "Request" && typeof tag === "string") methods.add(tag);
+  }
+}
 
 /** Query parameters the proxy sets itself on the upstream socket, or leaves off. */
 const UPSTREAM_SOCKET_DROPPED_PARAMS = ["wsTicket", "frameParts", "_modal_connect_token"];
@@ -614,12 +656,22 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
       return new Response(null, { status: 204, headers: PREFLIGHT_HEADERS });
     }
     const url = new URL(req.url);
+    // The call log lists what T3 Code calls (decision 12 on #29): the method and path only, ids left out.
+    log(`T3 Code called ${req.method} ${loggedPath(url.pathname)} on ${opts.machine.name}`);
     if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
       // A socket can't send headers, so its ticket stands in for the proxy token.
       if (!spendTicket(url.searchParams.get("wsTicket"), url.pathname)) {
         return authInvalid("invalid_credential");
       }
-      const data: ClientSocketData = { path: url.pathname, query: url.searchParams, upstream: null, pending: [], pendingBytes: 0, closed: false };
+      const data: ClientSocketData = {
+        path: url.pathname,
+        query: url.searchParams,
+        upstream: null,
+        pending: [],
+        pendingBytes: 0,
+        closed: false,
+        methods: new Set(),
+      };
       if (server.upgrade(req, { data })) {
         return undefined;
       }
@@ -691,6 +743,7 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
       backpressureLimit: backpressureBytes,
       message(client, message) {
         const frame = typeof message === "string" ? message : new Uint8Array(message);
+        if (typeof frame === "string") noteMethods(frame, client.data.methods);
         const upstream = client.data.upstream;
         if (upstream === null) {
           client.data.pending.push(frame);
@@ -713,6 +766,8 @@ export function startMachineProxy(opts: MachineProxyOptions): MachineProxy {
       close(client) {
         clients.delete(client);
         client.data.closed = true;
+        const methods = client.data.methods.size === 0 ? "no methods" : `the methods ${[...client.data.methods].join(", ")}`;
+        log(`T3 Code's socket ${loggedPath(client.data.path)} on ${opts.machine.name} closed after ${methods}`);
         // Always 1000. T3 Code's own close code means nothing to T3, which only needs to let go.
         client.data.upstream?.close(1000);
       },
@@ -933,7 +988,7 @@ function withCors(res: Response, origin: string | null): Response {
 }
 
 /** Whether an answer's body is a JSON object, as every error T3 itself sends is. */
-function isJsonObject(text: string): boolean {
+export function isJsonObject(text: string): boolean {
   try {
     const body = JSON.parse(text) as unknown;
     return typeof body === "object" && body !== null;
@@ -948,7 +1003,7 @@ function isJsonType(type: string | null): boolean {
 }
 
 /** Whether a 401's body is T3's own auth error, as opposed to Modal's refusal. */
-function isT3AuthError(text: string): boolean {
+export function isT3AuthError(text: string): boolean {
   try {
     const body = JSON.parse(text) as unknown;
     return typeof body === "object" && body !== null && (body as { _tag?: unknown })._tag === "EnvironmentAuthInvalidError";
